@@ -1,0 +1,259 @@
+# Omni Cache Proxy versioned configuration example
+schema_version = 1
+storage_epoch = 1
+config_revision = 1
+
+# Explicit public base URL for link rewriting (never inferred from X-Forwarded-* headers)
+public_base_url = "https://cache.internal.example.com"
+
+[listeners.data_plane]
+bind = "127.0.0.1:8080"
+# Data-plane authentication mode: "open" (network-controlled) or "mtls"
+auth_mode = "open"
+# When auth_mode = "mtls", tls_cert_path, tls_key_path, and client_ca_path are required.
+
+[listeners.apt_forward]
+enabled = true
+bind = "127.0.0.1:3142"
+# Optional standard Proxy-Authorization (stripped before forwarding upstream)
+proxy_auth_required = false
+
+[listeners.admin]
+bind = "127.0.0.1:9090"
+# Admin & CI manual refresh header: defaults to "ocp-authorization" (also supports Bearer on admin port)
+auth_header = "ocp-authorization"
+
+[storage]
+endpoint = "http://127.0.0.1:9000"
+region = "us-east-1"
+bucket = "omni-cache-proxy"
+# Stateless write-path staging directory (spool files deleted immediately after PutObject/abort; NOT an L1 read cache)
+cache_dir = "/tmp/omni-cache-proxy-spool"
+# Fixed shard count and per-shard caps (changing these requires incrementing storage_epoch)
+shard_count = 1
+max_entries_per_shard = 1024
+max_bytes_per_shard = 1073741824 # 1 GiB
+max_single_object_bytes = 67108864 # 64 MiB
+max_concurrent_fill_bytes = 536870912 # 512 MiB
+
+[routes.crates_io.default]
+upstream_index_url = "https://index.crates.io/"
+upstream_download_url = "https://static.crates.io/crates"
+revalidate_after_secs = 60
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false
+
+[routes.pypi.default]
+upstream_simple_url = "https://pypi.org/simple/"
+allowed_file_hosts = ["files.pythonhosted.org"]
+revalidate_after_secs = 300
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false
+
+[routes.apt.debian]
+upstream_base_url = "https://deb.debian.org/debian/"
+keyring_path = "/etc/omni-cache-proxy/keyrings/debian-archive-keyring.gpg"
+revalidate_after_secs = 0
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+max_packages_decompressed_bytes = 134217728 # 128 MiB
+max_packages_entries = 250000
+allow_private_upstream = false
+
+[routes.apt.debian-security]
+upstream_base_url = "https://security.debian.org/debian-security/"
+keyring_path = "/etc/omni-cache-proxy/keyrings/debian-archive-keyring.gpg"
+is_security_source = true
+revalidate_after_secs = 0
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+max_packages_decompressed_bytes = 67108864 # 64 MiB
+max_packages_entries = 100000
+allow_private_upstream = false
+
+[routes.github.default]
+allowed_redirect_hosts = [
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "codeload.github.com",
+]
+allow_url_shortcut = true
+allowed_shortcut_hosts = ["github.com", "raw.githubusercontent.com", "api.github.com"]
+revalidate_after_secs = 0
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false
+
+[routes.go_proxy.default]
+upstream_base_url = "https://proxy.golang.org"
+allowed_redirect_hosts = ["storage.googleapis.com"]
+allow_sumdb_passthrough = false
+allowed_sumdb_hosts = ["sum.golang.org"]
+revalidate_after_secs = 60
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false
+
+[routes.npm.default]
+upstream_registry_url = "https://registry.npmjs.org"
+allowed_tarball_hosts = ["registry.npmjs.org"]
+revalidate_after_secs = 60
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false
+
+[routes.apk.alpine]
+upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/alpine"
+revalidate_after_secs = 60
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+max_index_decompressed_bytes = 67108864 # 64 MiB
+max_index_entries = 200000
+allow_private_upstream = false
+
+[routes.rpm.elrepo]
+upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/elrepo"
+revalidate_after_secs = 60
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+max_primary_decompressed_bytes = 134217728 # 128 MiB
+max_primary_entries = 250000
+allow_private_upstream = false
+
+[routes.pacman.archlinux]
+upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/archlinux"
+revalidate_after_secs = 60
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+max_db_decompressed_bytes = 67108864 # 64 MiB
+max_db_entries = 200000
+allow_private_upstream = false
+
+[routes.git.tuna]
+upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/git"
+revalidate_after_secs = 30
+metadata_retention_ttl_secs = 3600
+allow_private_upstream = false
+
+[routes.releases.nodejs]
+upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release"
+manifest_mode = "checksum_file"
+manifest_filenames = ["SHASUMS256.txt"]
+require_manifest_match = false
+revalidate_after_secs = 300
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false
+
+[routes.releases.rustup]
+upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/rustup"
+manifest_mode = "sidecar_sha256"
+require_manifest_match = false
+revalidate_after_secs = 60
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false
+
+[routes.conda.anaconda]
+upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/anaconda"
+revalidate_after_secs = 300
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+max_repodata_decompressed_bytes = 134217728 # 128 MiB
+max_repodata_entries = 500000
+allow_private_upstream = false
+
+[routes.maven.central]
+upstream_base_url = "https://repo1.maven.org/maven2"
+require_checksum = true
+revalidate_after_secs = 300
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false
+
+[routes.maven.clojars]
+upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/clojars"
+require_checksum = true
+revalidate_after_secs = 300
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false
+
+[routes.oci.ghcr]
+upstream_base_url = "https://ghcr.io"
+allowed_auth_hosts = ["ghcr.io"]
+allowed_redirect_hosts = ["pkg-containers.githubusercontent.com", "objects.githubusercontent.com"]
+revalidate_after_secs = 60
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+max_manifest_bytes = 10485760 # 10 MiB
+allow_private_upstream = false
+
+[routes.oci.dockerhub]
+upstream_base_url = "https://registry-1.docker.io"
+allowed_auth_hosts = ["auth.docker.io"]
+allowed_redirect_hosts = ["production.cloudflare.docker.com"]
+revalidate_after_secs = 60
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+max_manifest_bytes = 10485760 # 10 MiB
+allow_private_upstream = false
+
+[routes.rubygems.tuna]
+upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/rubygems"
+allowed_redirect_hosts = ["rubygems.org", "index.rubygems.org", "fastly.rubygems.org"]
+require_checksum = true
+max_info_bytes = 16777216 # 16 MiB
+revalidate_after_secs = 300
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false
+
+[routes.nix.nixos]
+upstream_base_url = "https://cache.nixos.org"
+trusted_public_keys = ["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]
+revalidate_after_secs = 300
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+max_narinfo_bytes = 1048576 # 1 MiB
+allow_private_upstream = false
+
+[routes.pub.tuna]
+upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/dart-pub"
+allowed_archive_hosts = ["pub.dev", "storage.googleapis.com"]
+require_sha256 = true
+max_metadata_bytes = 16777216 # 16 MiB
+revalidate_after_secs = 300
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false
+
+[routes.cran.tuna]
+upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/CRAN"
+require_md5 = true
+max_packages_decompressed_bytes = 67108864 # 64 MiB
+max_packages_entries = 250000
+revalidate_after_secs = 300
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false
+
+[routes.nuget.nugetorg]
+service_index_url = "https://api.nuget.org/v3/index.json"
+allowed_resource_hosts = ["api.nuget.org"]
+max_metadata_bytes = 16777216 # 16 MiB
+revalidate_after_secs = 300
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false
+
+[routes.helm.jetstack]
+upstream_base_url = "https://charts.jetstack.io"
+require_digest = true
+max_index_bytes = 67108864 # 64 MiB
+revalidate_after_secs = 300
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+allow_private_upstream = false

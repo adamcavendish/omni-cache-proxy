@@ -1,0 +1,326 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/adamcavendish/omni-cache-proxy
+  tag: "" # Defaults to Chart appVersion; pin an @sha256:... digest in production
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automountServiceAccountToken: false
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+
+# Stateless write-path staging directory (NEVER an L1 read cache; tmpfs emptyDir recommended)
+spool:
+  medium: Memory
+  sizeLimit: 1Gi
+
+# Graceful shutdown & readiness propagation timing
+shutdown:
+  terminationGracePeriodSeconds: 30
+  preStopSleepSecs: 5
+  preShutdownWaitSecs: 0
+  drainSecs: 15
+
+# Periodic background shard GC interval (0 disables background sweep; manual /admin/api/gc still available)
+gc:
+  intervalSecs: 300
+
+logging:
+  rustLog: "info"
+
+# Mounted Kubernetes Secret containing S3 credentials, admin tokens, and signing keys.
+# Expected keys: s3-access-key, s3-secret-key, signing-key (optional: signing-prev-key,
+# admin-read-token, admin-refresh-token, admin-scoped-tokens)
+secrets:
+  existingSecret: "omni-cache-proxy-secrets"
+  strictSecrets: true
+  signingKid: "k1"
+  signingPrevKid: ""
+  hasPrevSigningKey: false
+  hasAdminReadToken: true
+  hasAdminRefreshToken: true
+  hasAdminScopedTokens: false
+
+# Core Omni Cache Proxy configuration
+config:
+  schemaVersion: 1
+  storageEpoch: 1
+  configRevision: 1
+  publicBaseUrl: "https://cache.internal.example.com"
+
+  dataPlane:
+    port: 8080
+    # "open" (network-controlled) or "mtls"
+    authMode: "open"
+    mtls:
+      existingSecret: ""
+      certKey: "tls.crt"
+      keyKey: "tls.key"
+      clientCaKey: "ca.crt"
+
+  aptForward:
+    enabled: false
+    port: 3142
+    proxyAuthRequired: false
+
+  admin:
+    port: 9090
+    authHeader: "ocp-authorization"
+
+  storage:
+    endpoint: "http://rustfs.storage.svc.cluster.local:9000"
+    region: "us-east-1"
+    bucket: "omni-cache-proxy"
+    shardCount: 16
+    maxEntriesPerShard: 4096
+    maxBytesPerShard: 4294967296 # 4 GiB per shard (64 GiB across 16 shards)
+    maxSingleObjectBytes: 134217728 # 128 MiB
+    maxConcurrentFillBytes: 536870912 # 512 MiB
+
+  # Raw TOML route definitions rendered directly into config.toml.
+  # Override to add, remove, or customize routes across any of the 20 supported ecosystems.
+  routesToml: |
+    [routes.crates_io.default]
+    upstream_index_url = "https://index.crates.io/"
+    upstream_download_url = "https://static.crates.io/crates"
+    revalidate_after_secs = 60
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    allow_private_upstream = false
+
+    [routes.pypi.default]
+    upstream_simple_url = "https://pypi.org/simple/"
+    allowed_file_hosts = ["files.pythonhosted.org"]
+    revalidate_after_secs = 300
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    allow_private_upstream = false
+
+    [routes.github.default]
+    allowed_redirect_hosts = [
+      "objects.githubusercontent.com",
+      "release-assets.githubusercontent.com",
+      "codeload.github.com",
+    ]
+    allow_url_shortcut = true
+    allowed_shortcut_hosts = ["github.com", "raw.githubusercontent.com", "api.github.com"]
+    revalidate_after_secs = 0
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    allow_private_upstream = false
+
+    [routes.go_proxy.default]
+    upstream_base_url = "https://proxy.golang.org"
+    allowed_redirect_hosts = ["storage.googleapis.com"]
+    allow_sumdb_passthrough = false
+    allowed_sumdb_hosts = ["sum.golang.org"]
+    revalidate_after_secs = 60
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    allow_private_upstream = false
+
+    [routes.npm.default]
+    upstream_registry_url = "https://registry.npmjs.org"
+    allowed_tarball_hosts = ["registry.npmjs.org"]
+    revalidate_after_secs = 60
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    allow_private_upstream = false
+
+    [routes.apk.alpine]
+    upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/alpine"
+    revalidate_after_secs = 60
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    max_index_decompressed_bytes = 67108864
+    max_index_entries = 200000
+    allow_private_upstream = false
+
+    [routes.rpm.elrepo]
+    upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/elrepo"
+    revalidate_after_secs = 60
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    max_primary_decompressed_bytes = 134217728
+    max_primary_entries = 250000
+    allow_private_upstream = false
+
+    [routes.pacman.archlinux]
+    upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/archlinux"
+    revalidate_after_secs = 60
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    max_db_decompressed_bytes = 67108864
+    max_db_entries = 200000
+    allow_private_upstream = false
+
+    [routes.git.tuna]
+    upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/git"
+    revalidate_after_secs = 30
+    metadata_retention_ttl_secs = 3600
+    allow_private_upstream = false
+
+    [routes.releases.nodejs]
+    upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release"
+    manifest_mode = "checksum_file"
+    manifest_filenames = ["SHASUMS256.txt"]
+    require_manifest_match = false
+    revalidate_after_secs = 300
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    allow_private_upstream = false
+
+    [routes.conda.anaconda]
+    upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/anaconda"
+    revalidate_after_secs = 300
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    max_repodata_decompressed_bytes = 134217728
+    max_repodata_entries = 500000
+    allow_private_upstream = false
+
+    [routes.maven.central]
+    upstream_base_url = "https://repo1.maven.org/maven2"
+    require_checksum = true
+    revalidate_after_secs = 300
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    allow_private_upstream = false
+
+    [routes.oci.ghcr]
+    upstream_base_url = "https://ghcr.io"
+    allowed_auth_hosts = ["ghcr.io"]
+    allowed_redirect_hosts = ["pkg-containers.githubusercontent.com", "objects.githubusercontent.com"]
+    revalidate_after_secs = 60
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    max_manifest_bytes = 10485760
+    allow_private_upstream = false
+
+    [routes.rubygems.tuna]
+    upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/rubygems"
+    allowed_redirect_hosts = ["rubygems.org", "index.rubygems.org", "fastly.rubygems.org"]
+    require_checksum = true
+    max_info_bytes = 16777216
+    revalidate_after_secs = 300
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    allow_private_upstream = false
+
+    [routes.nix.nixos]
+    upstream_base_url = "https://cache.nixos.org"
+    trusted_public_keys = ["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]
+    revalidate_after_secs = 300
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    max_narinfo_bytes = 1048576
+    allow_private_upstream = false
+
+    [routes.pub.tuna]
+    upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/dart-pub"
+    allowed_archive_hosts = ["pub.dev", "storage.googleapis.com"]
+    require_sha256 = true
+    max_metadata_bytes = 16777216
+    revalidate_after_secs = 300
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    allow_private_upstream = false
+
+    [routes.cran.tuna]
+    upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/CRAN"
+    require_md5 = true
+    max_packages_decompressed_bytes = 67108864
+    max_packages_entries = 250000
+    revalidate_after_secs = 300
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    allow_private_upstream = false
+
+    [routes.nuget.nugetorg]
+    service_index_url = "https://api.nuget.org/v3/index.json"
+    allowed_resource_hosts = ["api.nuget.org"]
+    max_metadata_bytes = 16777216
+    revalidate_after_secs = 300
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    allow_private_upstream = false
+
+    [routes.helm.jetstack]
+    upstream_base_url = "https://charts.jetstack.io"
+    require_digest = true
+    max_index_bytes = 67108864
+    revalidate_after_secs = 300
+    metadata_retention_ttl_secs = 86400
+    artifact_retention_ttl_secs = 2592000
+    allow_private_upstream = false
+
+# Optional ConfigMap containing OpenPGP keyrings mounted at /etc/omni-cache-proxy/keyrings
+keyringsConfigMap: ""
+
+service:
+  type: ClusterIP
+  port: 8080
+  aptForwardPort: 3142
+  annotations: {}
+
+adminService:
+  type: ClusterIP
+  port: 9090
+  annotations: {}
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 75
+
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  scrapeTimeout: 10s
+  labels: {}
+
+networkPolicy:
+  enabled: false
+  adminAllowedNamespaces:
+    - monitoring
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

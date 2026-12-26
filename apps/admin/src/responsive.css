@@ -1,0 +1,258 @@
+@media (max-width: 1150px) {
+  :root {
+    --pad: 18px;
+  }
+  .shell {
+    width: 95%;
+  }
+  .mast {
+    gap: 22px;
+  }
+  nav {
+    gap: 14px;
+  }
+  .tools {
+    gap: 4px;
+  }
+  .tools .quiet span {
+    display: none;
+  }
+  .object {
+    grid-template-columns: minmax(0, 1fr) 17% 15% 16% 14px;
+    gap: 8px;
+  }
+  .filters {
+    flex-wrap: wrap;
+  }
+  .filters .search {
+    min-width: 180px;
+  }
+  .legend {
+    gap: 9px 18px;
+  }
+}
+@media (max-width: 959px) {
+  .shell {
+    width: 92%;
+  }
+  .mast {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 8px;
+    padding-top: 12px;
+  }
+  nav {
+    grid-column: 1/-1;
+    grid-row: 2;
+    gap: 25px;
+  }
+  nav a {
+    padding: 10px 0;
+  }
+  .workspace.selected {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .inspector {
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    grid-row: 1;
+    scroll-margin: 12px;
+  }
+  .setup {
+    grid-template-columns: 220px minmax(0, 1fr);
+  }
+  .legend a {
+    margin-left: 0;
+  }
+  .object {
+    grid-template-columns: minmax(0, 1fr) 18% 15% 17% 14px;
+  }
+}
+@media (max-width: 700px) {
+  :root {
+    --pad: 15px;
+  }
+  .brand {
+    font-size: 15px;
+    gap: 6px;
+  }
+  .brand svg {
+    width: 23px;
+    height: 23px;
+  }
+  .tools .quiet svg {
+    display: none;
+  }
+  .tools .quiet:first-child svg {
+    display: block;
+  }
+  .tools button {
+    padding: 5px 8px;
+    min-height: 35px;
+    font-size: 12px;
+  }
+  .tools button.primary svg,
+  .tools > button:last-child svg {
+    display: none;
+  }
+  .tools {
+    gap: 0;
+  }
+  .mast {
+    gap: 4px;
+  }
+  .context {
+    align-items: start;
+    gap: 3px;
+    padding: 10px;
+    font-size: 12px;
+  }
+  .context .row {
+    display: block;
+  }
+  .context svg {
+    display: none;
+  }
+  .context b {
+    display: block;
+  }
+  .context .text {
+    font-size: 12px;
+    min-height: 26px;
+  }
+  nav {
+    gap: 0;
+    justify-content: space-between;
+  }
+  nav a {
+    font-size: 13px;
+    gap: 5px;
+  }
+  main {
+    padding-top: 12px;
+  }
+  .title {
+    margin: 22px 0 16px;
+    align-items: start;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  h1 {
+    font-size: 1.65rem;
+  }
+  .title .button {
+    min-height: 34px;
+  }
+  p {
+    font-size: 13px;
+  }
+  .capacity {
+    margin-bottom: 14px;
+  }
+  .capacity .spread {
+    flex-wrap: wrap;
+  }
+  .legend {
+    font-size: 12px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .legend span {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .legend a {
+    grid-column: 1/-1;
+    justify-self: start;
+  }
+  .filters .search {
+    flex: 1 1 100%;
+  }
+  .filters select {
+    max-width: none;
+    flex: 1;
+  }
+  .filters {
+    padding: 14px var(--pad);
+  }
+  .object {
+    grid-template-columns: minmax(0, 1fr) 23% 21% 12px;
+    font-size: 12px;
+  }
+  .object > span:nth-child(4) {
+    display: none;
+  }
+  .object .row {
+    gap: 7px;
+  }
+  .object-name strong {
+    font-size: 13px;
+  }
+  .object-name small {
+    font-size: 11px;
+  }
+  .mark {
+    width: 28px;
+    height: 28px;
+    font-size: 11px;
+  }
+  .setup,
+  .ops {
+    display: block;
+  }
+  .recipe {
+    border: 0;
+    border-top: 1px solid var(--line);
+    padding: var(--pad);
+  }
+  .chooser .search,
+  .list {
+    display: none;
+  }
+  .mobile {
+    display: block;
+    width: 100%;
+  }
+  .ops section {
+    margin-bottom: 14px;
+  }
+  .steps .spread {
+    flex-wrap: wrap;
+  }
+  .fact {
+    font-size: 12px;
+  }
+  .fields {
+    gap: 10px;
+  }
+  .code pre {
+    padding: 12px;
+  }
+  .code code {
+    font-size: 12px;
+  }
+  .guide {
+    padding-left: 16px;
+  }
+  dialog {
+    padding: 20px;
+  }
+}
+@media (max-width: 380px) {
+  .brand span {
+    max-width: 85px;
+    white-space: normal;
+    font-size: 13px;
+  }
+  .object .mark,
+  nav svg {
+    display: none;
+  }
+  .legend {
+    grid-template-columns: 1fr;
+  }
+  .tools button {
+    padding-inline: 6px;
+  }
+}

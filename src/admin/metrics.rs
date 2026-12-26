@@ -1,0 +1,202 @@
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Serialize;
+
+// Keep the increment site, JSON snapshot and Prometheus label pair tied to one declaration.
+macro_rules! counters {
+    (global { $($global:ident),* $(,)? } surfaces { $($counter:ident => ($eco:literal, $kind:literal)),* $(,)? }) => {
+        #[derive(Debug, Default)]
+        pub struct ProxyMetrics {
+            $(pub $global: AtomicU64,)*
+            $(pub $counter: AtomicU64,)*
+        }
+
+        #[derive(Debug, Clone, Serialize)]
+        pub struct MetricsSnapshot {
+            $(pub $global: u64,)*
+            $(pub $counter: u64,)*
+        }
+
+        impl ProxyMetrics {
+            pub fn snapshot(&self) -> MetricsSnapshot {
+                MetricsSnapshot {
+                    $($global: self.$global.load(Ordering::Relaxed),)*
+                    $($counter: self.$counter.load(Ordering::Relaxed),)*
+                }
+            }
+        }
+
+        impl MetricsSnapshot {
+            pub fn surfaces(&self) -> impl Iterator<Item = (&'static str, &'static str, u64)> {
+                [$(($eco, $kind, self.$counter)),*].into_iter()
+            }
+        }
+    };
+}
+
+counters! {
+    global {
+        direct_hits, revalidated_hits, origin_full_fetches, pass_through,
+        integrity_failures, origin_body_bytes, cache_served_bytes,
+    }
+    surfaces {
+        cargo_index_requests => ("crates_io", "index"),
+        cargo_crate_requests => ("crates_io", "crate"),
+        pypi_index_requests => ("pypi", "index"),
+        pypi_file_requests => ("pypi", "file"),
+        pypi_metadata_requests => ("pypi", "metadata"),
+        apt_inrelease_requests => ("apt", "inrelease"),
+        apt_by_hash_requests => ("apt", "by_hash"),
+        apt_deb_requests => ("apt", "deb"),
+        apt_connect_tunnels => ("apt", "connect_tunnel"),
+        github_web_requests => ("github", "web"),
+        github_raw_requests => ("github", "raw"),
+        github_api_requests => ("github", "api"),
+        github_git_requests => ("github", "git"),
+        github_lfs_requests => ("github", "lfs"),
+        github_private_pass_through => ("github", "private_pass_through"),
+        go_proxy_metadata_requests => ("go_proxy", "metadata"),
+        go_proxy_artifact_requests => ("go_proxy", "artifact"),
+        npm_packument_requests => ("npm", "packument"),
+        npm_tarball_requests => ("npm", "tarball"),
+        apk_index_requests => ("apk", "index"),
+        apk_package_requests => ("apk", "package"),
+        rpm_repomd_requests => ("rpm", "repomd"),
+        rpm_metadata_requests => ("rpm", "metadata"),
+        rpm_package_requests => ("rpm", "package"),
+        pacman_db_requests => ("pacman", "db"),
+        pacman_package_requests => ("pacman", "package"),
+        git_info_refs_requests => ("git", "info_refs"),
+        git_upload_pack_requests => ("git", "upload_pack"),
+        releases_manifest_requests => ("releases", "manifest"),
+        releases_artifact_requests => ("releases", "artifact"),
+        conda_repodata_requests => ("conda", "repodata"),
+        conda_package_requests => ("conda", "package"),
+        maven_metadata_requests => ("maven", "metadata"),
+        maven_artifact_requests => ("maven", "artifact"),
+        oci_manifest_requests => ("oci", "manifest"),
+        oci_blob_requests => ("oci", "blob"),
+        rubygems_index_requests => ("rubygems", "index"),
+        rubygems_artifact_requests => ("rubygems", "artifact"),
+        rubygems_private_pass_through => ("rubygems", "private_pass_through"),
+        nix_narinfo_requests => ("nix", "narinfo"),
+        nix_nar_requests => ("nix", "nar"),
+        nix_private_pass_through => ("nix", "private_pass_through"),
+        pub_metadata_requests => ("pub", "metadata"),
+        pub_archive_requests => ("pub", "archive"),
+        pub_private_pass_through => ("pub", "private_pass_through"),
+        cran_index_requests => ("cran", "index"),
+        cran_package_requests => ("cran", "package"),
+        cran_private_pass_through => ("cran", "private_pass_through"),
+        nuget_metadata_requests => ("nuget", "metadata"),
+        nuget_package_requests => ("nuget", "package"),
+        nuget_private_pass_through => ("nuget", "private_pass_through"),
+        helm_index_requests => ("helm", "index"),
+        helm_chart_requests => ("helm", "chart"),
+        helm_private_pass_through => ("helm", "private_pass_through"),
+    }
+}
+
+impl ProxyMetrics {
+    pub fn render_prometheus(&self, cas_conflicts: u64, quota_rejections: u64) -> String {
+        let s = self.snapshot();
+        let mut out = format!(
+            "# HELP ocp_up Omni Cache Proxy process status\n\
+             # TYPE ocp_up gauge\n\
+             ocp_up 1\n\
+             # HELP ocp_requests_total Requests classified by cache outcome\n\
+             # TYPE ocp_requests_total counter\n\
+             ocp_requests_total{{outcome=\"direct_hit\"}} {}\n\
+             ocp_requests_total{{outcome=\"revalidated_hit\"}} {}\n\
+             ocp_requests_total{{outcome=\"origin_full_fetch\"}} {}\n\
+             ocp_requests_total{{outcome=\"pass_through\"}} {}\n\
+             # HELP ocp_integrity_failures_total Failed digest verifications rejected before publish\n\
+             # TYPE ocp_integrity_failures_total counter\n\
+             ocp_integrity_failures_total {}\n\
+             # HELP ocp_bytes_total Response body bytes by source\n\
+             # TYPE ocp_bytes_total counter\n\
+             ocp_bytes_total{{source=\"origin\"}} {}\n\
+             ocp_bytes_total{{source=\"cache\"}} {}\n\
+             # HELP ocp_cache_cas_conflicts_total Shard ledger CAS conflicts\n\
+             # TYPE ocp_cache_cas_conflicts_total counter\n\
+             ocp_cache_cas_conflicts_total {}\n\
+             # HELP ocp_cache_quota_rejections_total Cache fills skipped due to shard quota\n\
+             # TYPE ocp_cache_quota_rejections_total counter\n\
+             ocp_cache_quota_rejections_total {}\n\
+             # HELP ocp_ecosystem_requests_total Requests broken down by upstream ecosystem and surface\n\
+             # TYPE ocp_ecosystem_requests_total counter\n",
+            s.direct_hits,
+            s.revalidated_hits,
+            s.origin_full_fetches,
+            s.pass_through,
+            s.integrity_failures,
+            s.origin_body_bytes,
+            s.cache_served_bytes,
+            cas_conflicts,
+            quota_rejections,
+        );
+        for (ecosystem, surface, count) in s.surfaces() {
+            writeln!(out, "ocp_ecosystem_requests_total{{ecosystem=\"{ecosystem}\",surface=\"{surface}\"}} {count}")
+                .expect("writing to a String is infallible");
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_prometheus_with_all_ecosystems() {
+        let m = ProxyMetrics::default();
+        m.direct_hits.fetch_add(7, Ordering::Relaxed);
+        m.conda_package_requests.fetch_add(3, Ordering::Relaxed);
+        m.maven_artifact_requests.fetch_add(5, Ordering::Relaxed);
+        m.oci_blob_requests.fetch_add(11, Ordering::Relaxed);
+
+        let text = m.render_prometheus(2, 1);
+        assert!(text.contains("ocp_requests_total{outcome=\"direct_hit\"} 7\n"));
+        assert!(text.contains("ocp_cache_cas_conflicts_total 2\n"));
+        assert!(text.contains("ocp_cache_quota_rejections_total 1\n"));
+        for eco in [
+            "crates_io",
+            "pypi",
+            "apt",
+            "github",
+            "go_proxy",
+            "npm",
+            "apk",
+            "rpm",
+            "pacman",
+            "git",
+            "releases",
+            "conda",
+            "maven",
+            "oci",
+            "rubygems",
+            "nix",
+            "pub",
+            "cran",
+            "nuget",
+            "helm",
+        ] {
+            assert!(
+                text.contains(&format!("ecosystem=\"{eco}\"")),
+                "missing Prometheus metric for ecosystem `{eco}`"
+            );
+        }
+        assert!(
+            text.contains(
+                "ocp_ecosystem_requests_total{ecosystem=\"conda\",surface=\"package\"} 3\n"
+            )
+        );
+        assert!(text.contains(
+            "ocp_ecosystem_requests_total{ecosystem=\"maven\",surface=\"artifact\"} 5\n"
+        ));
+        assert!(
+            text.contains("ocp_ecosystem_requests_total{ecosystem=\"oci\",surface=\"blob\"} 11\n")
+        );
+    }
+}

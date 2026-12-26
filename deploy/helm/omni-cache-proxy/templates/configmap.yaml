@@ -1,0 +1,47 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "omni-cache-proxy.fullname" . }}-config
+  labels:
+    {{- include "omni-cache-proxy.labels" . | nindent 4 }}
+data:
+  config.toml: |
+    schema_version = {{ .Values.config.schemaVersion | int64 }}
+    storage_epoch = {{ .Values.config.storageEpoch | int64 }}
+    config_revision = {{ .Values.config.configRevision | int64 }}
+    public_base_url = {{ .Values.config.publicBaseUrl | quote }}
+
+    [listeners.data_plane]
+    bind = "0.0.0.0:{{ .Values.config.dataPlane.port | int64 }}"
+    auth_mode = {{ .Values.config.dataPlane.authMode | quote }}
+    {{- if eq .Values.config.dataPlane.authMode "mtls" }}
+    tls_cert_path = "/etc/omni-cache-proxy/tls/{{ .Values.config.dataPlane.mtls.certKey }}"
+    tls_key_path = "/etc/omni-cache-proxy/tls/{{ .Values.config.dataPlane.mtls.keyKey }}"
+    client_ca_path = "/etc/omni-cache-proxy/tls/{{ .Values.config.dataPlane.mtls.clientCaKey }}"
+    {{- end }}
+
+    [listeners.apt_forward]
+    enabled = {{ .Values.config.aptForward.enabled }}
+    {{- if .Values.config.aptForward.enabled }}
+    bind = "0.0.0.0:{{ .Values.config.aptForward.port | int64 }}"
+    {{- end }}
+    proxy_auth_required = {{ .Values.config.aptForward.proxyAuthRequired }}
+
+    [listeners.admin]
+    bind = "0.0.0.0:{{ .Values.config.admin.port | int64 }}"
+    auth_header = {{ .Values.config.admin.authHeader | quote }}
+
+    [storage]
+    endpoint = {{ .Values.config.storage.endpoint | quote }}
+    region = {{ .Values.config.storage.region | quote }}
+    bucket = {{ .Values.config.storage.bucket | quote }}
+    cache_dir = "/var/cache/omni-cache-proxy/spool"
+    shard_count = {{ .Values.config.storage.shardCount | int64 }}
+    max_entries_per_shard = {{ .Values.config.storage.maxEntriesPerShard | int64 }}
+    max_bytes_per_shard = {{ .Values.config.storage.maxBytesPerShard | int64 }}
+    max_single_object_bytes = {{ .Values.config.storage.maxSingleObjectBytes | int64 }}
+    max_concurrent_fill_bytes = {{ .Values.config.storage.maxConcurrentFillBytes | int64 }}
+
+    {{- if .Values.config.routesToml }}
+    {{ .Values.config.routesToml | nindent 4 }}
+    {{- end }}

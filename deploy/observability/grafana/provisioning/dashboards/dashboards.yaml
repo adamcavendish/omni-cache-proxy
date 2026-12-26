@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: Omni Cache Proxy
+    orgId: 1
+    folder: Omni Cache Proxy
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

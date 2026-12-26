@@ -1,0 +1,22 @@
+apiVersion: v2
+name: omni-cache-proxy
+description: Stateless, multi-replica software distribution cache and forwarding proxy backed by S3/RustFS
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - cache
+  - proxy
+  - registry
+  - rustfs
+  - s3
+  - cargo
+  - pypi
+  - npm
+  - apt
+  - oci
+  - helm
+  - nuget
+home: https://github.com/adamcavendish/omni-cache-proxy
+maintainers:
+  - name: Omni Cache Proxy Maintainers

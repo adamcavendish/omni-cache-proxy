@@ -1,0 +1,277 @@
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+const SPOOL_FILE_PREFIX: &str = ".ocp-spool-";
+
+#[derive(Debug, Error)]
+pub enum SpoolError {
+    #[error("object exceeds max_single_object_bytes ({limit} bytes)")]
+    ObjectTooLarge { limit: u64 },
+    #[error("concurrent fill budget exhausted ({limit} bytes)")]
+    ConcurrentBudgetExhausted { limit: u64 },
+    #[error("spool I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Manages stateless in-flight write staging files inside the configured `cache-dir`.
+///
+/// Files live only for the duration of a single upstream-to-S3 fill and are deleted
+/// immediately on completion, abort, or startup recovery. Never used as an L1 read cache.
+#[derive(Debug)]
+pub struct SpoolManager {
+    cache_dir: PathBuf,
+    max_single_object_bytes: u64,
+    max_concurrent_fill_bytes: u64,
+    in_flight_bytes: Arc<AtomicU64>,
+    next_seq: AtomicU64,
+}
+
+impl SpoolManager {
+    pub fn new(
+        cache_dir: PathBuf,
+        max_single_object_bytes: u64,
+        max_concurrent_fill_bytes: u64,
+    ) -> io::Result<Self> {
+        fs::create_dir_all(&cache_dir)?;
+        cleanup_stale_spool_files(&cache_dir)?;
+        Ok(Self {
+            cache_dir,
+            max_single_object_bytes,
+            max_concurrent_fill_bytes,
+            in_flight_bytes: Arc::new(AtomicU64::new(0)),
+            next_seq: AtomicU64::new(1),
+        })
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    pub fn in_flight_bytes(&self) -> u64 {
+        self.in_flight_bytes.load(Ordering::Acquire)
+    }
+
+    /// Starts a new staging file. If `expected_len` is already known to exceed the single-object
+    /// cap, fails immediately without creating a file on disk.
+    pub fn begin(&self, expected_len: Option<u64>) -> Result<SpoolWriter, SpoolError> {
+        if let Some(len) = expected_len
+            && len > self.max_single_object_bytes
+        {
+            return Err(SpoolError::ObjectTooLarge {
+                limit: self.max_single_object_bytes,
+            });
+        }
+
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = self
+            .cache_dir
+            .join(format!("{SPOOL_FILE_PREFIX}{pid}-{seq}.tmp"));
+        let file = File::create(&path)?;
+
+        Ok(SpoolWriter {
+            path,
+            file: Some(file),
+            hasher: Sha256::new(),
+            written_bytes: 0,
+            max_single_object_bytes: self.max_single_object_bytes,
+            max_concurrent_fill_bytes: self.max_concurrent_fill_bytes,
+            in_flight_bytes: Arc::clone(&self.in_flight_bytes),
+        })
+    }
+}
+
+pub struct SpoolWriter {
+    path: PathBuf,
+    file: Option<File>,
+    hasher: Sha256,
+    written_bytes: u64,
+    max_single_object_bytes: u64,
+    max_concurrent_fill_bytes: u64,
+    in_flight_bytes: Arc<AtomicU64>,
+}
+
+impl SpoolWriter {
+    pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), SpoolError> {
+        let len = chunk.len() as u64;
+        let next_written = self.written_bytes.saturating_add(len);
+        if next_written > self.max_single_object_bytes {
+            return Err(SpoolError::ObjectTooLarge {
+                limit: self.max_single_object_bytes,
+            });
+        }
+
+        // Reserve process-wide concurrent fill budget atomically.
+        let mut current = self.in_flight_bytes.load(Ordering::Acquire);
+        loop {
+            let next_total = current.saturating_add(len);
+            if next_total > self.max_concurrent_fill_bytes {
+                return Err(SpoolError::ConcurrentBudgetExhausted {
+                    limit: self.max_concurrent_fill_bytes,
+                });
+            }
+            match self.in_flight_bytes.compare_exchange_weak(
+                current,
+                next_total,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+
+        let write_result = match self.file.as_mut() {
+            Some(file) => file.write_all(chunk),
+            None => Err(io::Error::other("spool file already finalized")),
+        };
+        if let Err(err) = write_result {
+            self.in_flight_bytes.fetch_sub(len, Ordering::AcqRel);
+            return Err(SpoolError::Io(err));
+        }
+
+        self.hasher.update(chunk);
+        self.written_bytes = next_written;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<StagedObject, SpoolError> {
+        if let Some(mut file) = self.file.take() {
+            file.flush()?;
+        }
+        let sha256_hex = hex::encode(self.hasher.finalize_reset());
+        let path = std::mem::take(&mut self.path);
+        let size = self.written_bytes;
+        let in_flight_bytes = Arc::clone(&self.in_flight_bytes);
+        // Transfer budget ownership to StagedObject so Drop of SpoolWriter doesn't double-release.
+        self.written_bytes = 0;
+
+        Ok(StagedObject {
+            path,
+            size,
+            sha256_hex,
+            in_flight_bytes,
+        })
+    }
+}
+
+impl Drop for SpoolWriter {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
+        if self.written_bytes > 0 {
+            self.in_flight_bytes
+                .fetch_sub(self.written_bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Completed in-flight spool file with exact byte size and SHA-256 digest.
+/// Automatically deleted and accounted budget released when dropped.
+pub struct StagedObject {
+    path: PathBuf,
+    size: u64,
+    sha256_hex: String,
+    in_flight_bytes: Arc<AtomicU64>,
+}
+
+impl StagedObject {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn sha256_hex(&self) -> &str {
+        &self.sha256_hex
+    }
+}
+
+impl Drop for StagedObject {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        if self.size > 0 {
+            self.in_flight_bytes.fetch_sub(self.size, Ordering::AcqRel);
+        }
+    }
+}
+
+fn cleanup_stale_spool_files(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str()
+            && name.starts_with(SPOOL_FILE_PREFIX)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spool_writes_verifies_sha256_and_cleans_up_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = SpoolManager::new(tmp.path().to_path_buf(), 1024, 2048).unwrap();
+
+        let staged_path = {
+            let mut writer = manager.begin(Some(11)).unwrap();
+            writer.write_chunk(b"hello ").unwrap();
+            writer.write_chunk(b"world").unwrap();
+            assert_eq!(manager.in_flight_bytes(), 11);
+
+            let staged = writer.finish().unwrap();
+            assert_eq!(staged.size(), 11);
+            assert_eq!(
+                staged.sha256_hex(),
+                "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+            );
+            assert!(staged.path().exists());
+            staged.path().to_path_buf()
+        };
+
+        assert!(!staged_path.exists(), "spool file must be removed on drop");
+        assert_eq!(manager.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn spool_enforces_single_object_and_concurrent_limits_and_cleans_up_stale_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stale = tmp.path().join(".ocp-spool-999-1.tmp");
+        fs::write(&stale, b"stale").unwrap();
+
+        let manager = SpoolManager::new(tmp.path().to_path_buf(), 10, 12).unwrap();
+        assert!(!stale.exists(), "startup must clean stale spool files");
+
+        assert!(matches!(
+            manager.begin(Some(11)),
+            Err(SpoolError::ObjectTooLarge { limit: 10 })
+        ));
+
+        let mut w1 = manager.begin(None).unwrap();
+        w1.write_chunk(b"12345678").unwrap();
+        let mut w2 = manager.begin(None).unwrap();
+        assert!(matches!(
+            w2.write_chunk(b"12345"),
+            Err(SpoolError::ConcurrentBudgetExhausted { limit: 12 })
+        ));
+
+        drop(w2);
+        drop(w1);
+        assert_eq!(manager.in_flight_bytes(), 0);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+}

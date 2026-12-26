@@ -1,0 +1,109 @@
+.setup {
+  display: grid;
+  grid-template-columns: 285px minmax(0, 1fr);
+}
+.chooser h2 {
+  margin-bottom: 16px;
+}
+.chooser {
+  padding: var(--pad) 16px;
+}
+.list {
+  margin-top: 12px;
+  max-height: 65vh;
+  overflow: auto;
+}
+.list a {
+  display: flex;
+  justify-content: flex-start;
+  gap: 12px;
+  color: var(--slate);
+  padding: 8px;
+  border-radius: 8px;
+  margin: 2px 0;
+}
+.list .mark {
+  width: 29px;
+  height: 29px;
+  font-size: 11px;
+}
+.list small {
+  margin-left: auto;
+}
+.list a:hover {
+  background: var(--wash);
+}
+.list a[aria-current] {
+  color: var(--accent);
+  background: var(--soft);
+}
+.mobile {
+  display: none;
+}
+.recipe {
+  padding: 26px clamp(24px, 4vw, 58px) 36px;
+}
+.recipe select {
+  display: block;
+  margin-top: 16px;
+  width: 100%;
+}
+.policy {
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.policy dl {
+  border-top: 0;
+  margin-top: 0;
+}
+.steps h2 {
+  margin: 12px 0;
+}
+.steps p {
+  margin: 6px 0 16px;
+}
+.switch {
+  flex-wrap: wrap;
+  margin: 3px 0 12px;
+}
+.switch button[aria-pressed="true"] {
+  background: var(--soft);
+  color: var(--hover);
+  border-color: #b3acf1;
+}
+.code {
+  background: #1c233a;
+  border-radius: 10px;
+  overflow: hidden;
+  margin: 14px 0 22px;
+  color: #e5ebff;
+}
+.code > .spread {
+  background: #29314b;
+  color: #dfe5fa;
+  font-size: 13px;
+  padding: 6px 12px 6px 18px;
+}
+.code button,
+.code a {
+  color: #f4f5ff;
+  min-height: 30px;
+  font-size: 12px;
+  background: transparent;
+  border: 0;
+  padding: 3px 6px;
+}
+.code button:hover:not(:disabled),
+.code a:hover {
+  background: #424d70;
+  color: white;
+}
+.code pre {
+  padding: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.code p {
+  color: #fff;
+  padding: 0 18px;
+}

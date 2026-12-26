@@ -1,0 +1,122 @@
+services:
+  rustfs:
+    # Pin an exact image digest (rustfs/rustfs:1.0.7@sha256:...) in production deployments.
+    image: ${RUSTFS_IMAGE:-rustfs/rustfs:1.0.7}
+    container_name: omni-cache-proxy-rustfs
+    environment:
+      RUSTFS_ACCESS_KEY: ${OCP_S3_ACCESS_KEY:-omniadmin}
+      RUSTFS_SECRET_KEY: ${OCP_S3_SECRET_KEY:-omniadminsecret}
+      RUSTFS_CONSOLE_ENABLE: "true"
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - rustfs_data:/data
+    command: ["/data"]
+
+  proxy-a:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    depends_on:
+      - rustfs
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 25s
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      OCP_STRICT_SECRETS: ${OCP_STRICT_SECRETS:-1}
+      OCP_GC_INTERVAL_SECS: ${OCP_GC_INTERVAL_SECS:-300}
+      OCP_PRE_SHUTDOWN_WAIT_SECS: ${OCP_PRE_SHUTDOWN_WAIT_SECS:-2}
+      OCP_SHUTDOWN_DRAIN_SECS: ${OCP_SHUTDOWN_DRAIN_SECS:-15}
+      OCP_S3_ACCESS_KEY: ${OCP_S3_ACCESS_KEY:-omniadmin}
+      OCP_S3_SECRET_KEY: ${OCP_S3_SECRET_KEY:-omniadminsecret}
+      OCP_ADMIN_READ_TOKEN: ${OCP_ADMIN_READ_TOKEN:-change-me-read-token}
+      OCP_ADMIN_REFRESH_TOKEN: ${OCP_ADMIN_REFRESH_TOKEN:-change-me-refresh-token}
+      OCP_SIGNING_KID: ${OCP_SIGNING_KID:-k1}
+      OCP_SIGNING_KEY: ${OCP_SIGNING_KEY:-change-me-hmac-signing-key}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/omni-cache-proxy", "healthcheck", "--url", "http://127.0.0.1:9090/readyz", "--timeout-secs", "4"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    ports:
+      - "127.0.0.1:8081:8080"
+      - "127.0.0.1:3141:3142"
+      - "127.0.0.1:9091:9090"
+    volumes:
+      - ./replica-a.toml:/etc/omni-cache-proxy/config.toml:ro
+    tmpfs:
+      - /var/cache/omni-cache-proxy/spool:rw,noexec,nosuid,size=1g
+
+  proxy-b:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    depends_on:
+      - rustfs
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 25s
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      OCP_STRICT_SECRETS: ${OCP_STRICT_SECRETS:-1}
+      OCP_GC_INTERVAL_SECS: ${OCP_GC_INTERVAL_SECS:-300}
+      OCP_PRE_SHUTDOWN_WAIT_SECS: ${OCP_PRE_SHUTDOWN_WAIT_SECS:-2}
+      OCP_SHUTDOWN_DRAIN_SECS: ${OCP_SHUTDOWN_DRAIN_SECS:-15}
+      OCP_S3_ACCESS_KEY: ${OCP_S3_ACCESS_KEY:-omniadmin}
+      OCP_S3_SECRET_KEY: ${OCP_S3_SECRET_KEY:-omniadminsecret}
+      OCP_ADMIN_READ_TOKEN: ${OCP_ADMIN_READ_TOKEN:-change-me-read-token}
+      OCP_ADMIN_REFRESH_TOKEN: ${OCP_ADMIN_REFRESH_TOKEN:-change-me-refresh-token}
+      OCP_SIGNING_KID: ${OCP_SIGNING_KID:-k1}
+      OCP_SIGNING_KEY: ${OCP_SIGNING_KEY:-change-me-hmac-signing-key}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/omni-cache-proxy", "healthcheck", "--url", "http://127.0.0.1:9090/readyz", "--timeout-secs", "4"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    ports:
+      - "127.0.0.1:8082:8080"
+      - "127.0.0.1:3142:3142"
+      - "127.0.0.1:9092:9090"
+    volumes:
+      - ./replica-b.toml:/etc/omni-cache-proxy/config.toml:ro
+    tmpfs:
+      - /var/cache/omni-cache-proxy/spool:rw,noexec,nosuid,size=1g
+
+  prometheus:
+    profiles: ["observability"]
+    image: prom/prometheus:v3.2.1
+    depends_on:
+      - proxy-a
+      - proxy-b
+    ports:
+      - "127.0.0.1:9099:9090"
+    volumes:
+      - ../observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../observability/prometheus-alerts.yaml:/etc/prometheus/alerts.yaml:ro
+
+  grafana:
+    profiles: ["observability"]
+    image: grafana/grafana:11.6.0
+    depends_on:
+      - prometheus
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ../observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../observability/grafana-dashboard.json:/var/lib/grafana/dashboards/omni-cache-proxy.json:ro
+
+volumes:
+  rustfs_data:

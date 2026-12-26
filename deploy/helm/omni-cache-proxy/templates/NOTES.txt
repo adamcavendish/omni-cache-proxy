@@ -1,0 +1,12 @@
+Omni Cache Proxy has been deployed!
+
+1. Data-plane service (expose internally or via mTLS):
+   {{ include "omni-cache-proxy.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}
+
+2. Dedicated Admin UI & Prometheus /metrics service (keep off public ingress):
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "omni-cache-proxy.fullname" . }}-admin 9090:{{ .Values.adminService.port }}
+   Open http://127.0.0.1:9090/ and authenticate with your OCP-Authorization token.
+
+3. Required Kubernetes Secret (`{{ .Values.secrets.existingSecret }}`):
+   Ensure keys `s3-access-key`, `s3-secret-key`, and `signing-key` exist before pods start.
+   Optional keys: `signing-prev-key`, `admin-read-token`, `admin-refresh-token`, `admin-scoped-tokens`.

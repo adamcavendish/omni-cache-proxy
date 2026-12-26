@@ -1,0 +1,31 @@
+.ops {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+.ops section {
+  padding: var(--pad);
+}
+.ops .wide {
+  grid-column: 1/-1;
+}
+.ops p + button {
+  margin-top: 12px;
+}
+.gc-result {
+  margin-top: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.gc-result p:first-child {
+  flex-basis: 100%;
+  font-weight: 600;
+}
+.ops details {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+}
+.ops .fields label:last-child {
+  flex-grow: 2;
+}

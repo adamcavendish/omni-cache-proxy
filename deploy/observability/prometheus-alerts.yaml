@@ -1,0 +1,74 @@
+groups:
+  - name: omni_cache_proxy_recording
+    interval: 30s
+    rules:
+      - record: ocp:cache_hit_ratio:rate5m
+        expr: |
+          (
+            sum(rate(ocp_requests_total{outcome=~"direct_hit|revalidated_hit"}[5m]))
+          )
+          /
+          clamp_min(
+            sum(rate(ocp_requests_total{outcome=~"direct_hit|revalidated_hit|origin_full_fetch"}[5m])),
+            1e-9
+          )
+
+      - record: ocp:byte_offload_ratio:rate5m
+        expr: |
+          sum(rate(ocp_bytes_total{source="cache"}[5m]))
+          /
+          clamp_min(sum(rate(ocp_bytes_total[5m])), 1e-9)
+
+  - name: omni_cache_proxy_alerts
+    rules:
+      - alert: OcpReplicaDown
+        expr: up{job="omni-cache-proxy"} == 0 or ocp_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Omni Cache Proxy replica {{ $labels.instance }} is down"
+          description: "Prometheus failed to scrape /metrics on {{ $labels.instance }} for more than 1 minute."
+
+      - alert: OcpIntegrityFailureDetected
+        expr: increase(ocp_integrity_failures_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Upstream artifact integrity rejection on {{ $labels.instance }}"
+          description: "Omni Cache Proxy rejected {{ $value }} upstream payload(s) due to SHA-256/SHA-512/SHA-1/MD5/OpenPGP/Ed25519 verification failure in the last 15m. Investigate upstream corruption or MITM before clearing."
+
+      - alert: OcpShardQuotaRejections
+        expr: increase(ocp_cache_quota_rejections_total[10m]) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Shard quota rejections elevated on {{ $labels.instance }}"
+          description: "{{ $value }} cache fills were skipped due to shard capacity or quarantine limits over 10m. Run shard GC (`POST /admin/api/gc`), verify RustFS bucket versioning is disabled, or plan a storage_epoch resize."
+
+      - alert: OcpShardCasConflictsHigh
+        expr: rate(ocp_cache_cas_conflicts_total[5m]) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High shard ledger CAS conflict rate on {{ $labels.instance }}"
+          description: "Sustained CAS conflict rate ({{ $value | printf \"%.2f\" }}/s). Consider increasing storage.shard_count via a planned storage_epoch bump."
+
+      - alert: OcpLowCacheHitRatio
+        expr: |
+          sum(rate(ocp_requests_total{outcome=~"direct_hit|revalidated_hit|origin_full_fetch"}[15m])) > 1
+          and
+          (
+            sum(rate(ocp_requests_total{outcome=~"direct_hit|revalidated_hit"}[15m]))
+            /
+            sum(rate(ocp_requests_total{outcome=~"direct_hit|revalidated_hit|origin_full_fetch"}[15m]))
+          ) < 0.50
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Omni Cache Proxy cluster cache hit ratio below 50%"
+          description: "Cache hit ratio has remained below 50% for 15 minutes while serving >1 req/s. Check RustFS availability (/readyz cache_status), shard quota, or client cache busting."
