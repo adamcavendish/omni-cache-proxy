@@ -1,0 +1,9 @@
+[package]
+name = "omni-cache-proxy"
+version = "0.1.0"
+repository = "https://github.com/adamcavendish/omni-cache-proxy"
+binaries = ["omni-cache-proxy"]
+
+# Package the executable from the running container without a second Cargo build.
+out-dir = "target/image"
+build-command = ["bash", "ci/extract-linux.sh"]

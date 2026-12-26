@@ -1,0 +1,17 @@
+[workspace]
+members = ["dist:."]
+
+[dist]
+cargo-dist-version = "0.34.0"
+hosting = "github"
+targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+unix-archive = ".tar.gz"
+installers = ["shell"]
+include = ["config.example.toml", "apps/admin/public/third-party-notices.txt"]
+# The installer verifies the hashes embedded from the local manifests.
+checksum = "false"
+source-tarball = false
+
+# Test this baseline in CI instead of inferring glibc from the Ubuntu runner.
+[dist.min-glibc-version]
+"*" = "2.36"
