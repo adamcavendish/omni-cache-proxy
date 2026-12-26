@@ -33,6 +33,41 @@ Stateless, multi-replica software distribution cache and forwarding proxy writte
   - Production container & Kubernetes ergonomics: built-in `omni-cache-proxy healthcheck` CLI probe (no `curl` required), `*_FILE` secret mounts, `OCP_STRICT_SECRETS=1`, least-privilege `OCP_ADMIN_SCOPED_TOKENS`, graceful `SIGTERM`/`SIGINT` draining, Kubernetes Helm Chart ([`deploy/helm/omni-cache-proxy/`](deploy/helm/omni-cache-proxy/)), Prometheus/Grafana observability pack ([`deploy/observability/`](deploy/observability/)), and [Production Operations Runbook](docs/PRODUCTION_RUNBOOK.md).
   - SSRF protection blocks loopback, RFC 1918/ULA, link-local, and cloud metadata IPs at every redirect hop with IP-pinned outbound dialing (`force_addr`).
 
+## Linux releases
+
+[CI and release](.github/workflows/ci.yml) tests a read-only container against
+RustFS on each native Linux architecture. [cargo-dist](dist-workspace.toml)
+packages the executable from each running container, then builds a shell
+installer from both manifests. Pull requests and pushes to `main` exercise the
+installer with the local archives and retain the artifacts for seven days.
+
+Prepare a release by updating the version in `Cargo.toml`, `Cargo.lock`,
+[`dist.toml`](dist.toml), the console package and lockfile, the Helm chart and
+the examples below. Preview the files with `dist plan --tag 0.1.0`. Use the
+exact package version as the Git tag, for example `0.1.0`. The tagged commit
+must be reachable from `main`.
+The tag workflow publishes its tested artifacts without rebuilding them.
+
+| Artifact | Location for `0.1.0` |
+| --- | --- |
+| Linux executable, sample configuration and notices | [GitHub Releases](https://github.com/adamcavendish/omni-cache-proxy/releases) · `omni-cache-proxy-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` |
+| Shell installer and cargo-dist manifest | GitHub Releases · `omni-cache-proxy-installer.sh` and `dist-manifest.json` |
+| Kubernetes image for both architectures | `ghcr.io/adamcavendish/omni-cache-proxy:0.1.0` |
+| Helm chart | GitHub Releases · `omni-cache-proxy-0.1.0.tgz` |
+
+After publication, install the executable on Linux with glibc 2.36 or newer,
+CA certificates and liblzma. The installer selects the archive for your CPU.
+
+```sh
+curl -fsSL https://github.com/adamcavendish/omni-cache-proxy/releases/download/0.1.0/omni-cache-proxy-installer.sh -o install.sh
+sh install.sh
+```
+
+The chart uses the same version as the image tag. Before deploying, set
+your public URL, storage endpoint and existing Secret as described in the
+[operations runbook](docs/PRODUCTION_RUNBOOK.md). Check GHCR package visibility
+on first publication and configure `imagePullSecrets` for private pulls.
+
 ## Quickstart
 
 ### 1. Build UI & Release Binary
@@ -155,6 +190,13 @@ A refresh accepts an optional `Idempotency-Key` (1–256 bytes). Reusing a key w
 
 ## Testing
 
+CI runs Clippy, rustdoc and the integration suite on stable Rust. It uses
+Clang and mold for Linux linking and caches Cargo dependencies with
+`rust-cache`. The Docker build uses Node.js LTS, the npm version in the
+console package, and stable Rust on Debian 13. Each architecture has its own
+BuildKit cache for Cargo and npm dependencies. The console and release tests
+run on every CI build.
+
 ```bash
 just ci
 # Live RustFS integration & storage probes (single-node or multi-node cluster):
@@ -164,3 +206,6 @@ RUSTFS_ACCESS_KEY=omniadmin RUSTFS_SECRET_KEY=omniadminsecret \
 RUSTFS_TEST_ACCESS_KEY=omniadmin RUSTFS_TEST_SECRET_KEY=omniadminsecret \
 just test-rustfs
 ```
+
+With the same RustFS environment exported, run the integration suite as CI
+does with `cargo nextest run --locked --test integration --run-ignored all --test-threads 1 --no-tests fail`.
