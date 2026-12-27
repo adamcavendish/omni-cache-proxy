@@ -35,16 +35,17 @@ Stateless, multi-replica software distribution cache and forwarding proxy writte
 
 ## Linux releases
 
-[CI and release](.github/workflows/ci.yml) tests a read-only container against
-RustFS on each native Linux architecture. [cargo-dist](dist-workspace.toml)
-packages the executable from each running container, then builds a shell
-installer from both manifests. Pull requests and pushes to `main` exercise the
-installer with the local archives and retain the artifacts for seven days.
+[CI and release](.github/workflows/ci.yml) tests read-only containers against
+RustFS on native Linux runners. On full builds, [cargo-dist](dist-workspace.toml)
+packages the executable from each running container and builds a shell
+installer from both manifests. CI exercises the installer against the local
+archives and retains the release packages for seven days.
 
 Prepare a release by updating the version in `Cargo.toml`, `Cargo.lock`,
-[`dist.toml`](dist.toml), the console package and lockfile, the Helm chart and
-the examples below. Preview the files with `dist plan --tag 0.1.0`. Use the
-exact package version as the Git tag, for example `0.1.0`. The tagged commit
+[`dist.toml`](dist.toml), the console package and lockfile, the Compose image,
+the Helm chart and the examples below. Preview the files with
+`dist plan --tag 0.1.0`. Use the exact package version as the Git tag,
+for example `0.1.0`. The tagged commit
 must be reachable from `main`.
 The tag workflow publishes its tested artifacts without rebuilding them.
 
@@ -55,8 +56,10 @@ The tag workflow publishes its tested artifacts without rebuilding them.
 | Kubernetes image for both architectures | `ghcr.io/adamcavendish/omni-cache-proxy:0.1.0` |
 | Helm chart | GitHub Releases · `omni-cache-proxy-0.1.0.tgz` |
 
-After publication, install the executable on Linux with glibc 2.36 or newer,
-CA certificates and liblzma. The installer selects the archive for your CPU.
+Install CA certificates and liblzma before running the installer. It selects
+the archive for your CPU and checks glibc compatibility. Release builds target
+GitHub's current Ubuntu runners. The minimum glibc version can change between
+releases. Use the container image if your host has an older glibc.
 
 ```sh
 curl -fsSL https://github.com/adamcavendish/omni-cache-proxy/releases/download/0.1.0/omni-cache-proxy-installer.sh -o install.sh
@@ -101,12 +104,15 @@ OCP_SIGNING_KEY=replace-with-random-secret \
 
 ### 3. Dual-Replica Compose, Kubernetes Helm Chart & Observability
 
+Compose uses the published image by default. To run a local Linux release
+build, follow the [Compose guide](deploy/compose/README.md).
+
 ```bash
 # Local dual-replica Compose (all 20 upstreams + hardened read-only containers)
-docker compose -f deploy/compose/docker-compose.yml up --build
+docker compose -f deploy/compose/docker-compose.yml up
 
 # Include Prometheus + pre-provisioned Grafana dashboard (http://127.0.0.1:3000)
-docker compose -f deploy/compose/docker-compose.yml --profile observability up --build
+docker compose -f deploy/compose/docker-compose.yml --profile observability up
 
 # Kubernetes deployment via Helm Chart (see docs/PRODUCTION_RUNBOOK.md)
 helm upgrade --install omni-cache-proxy deploy/helm/omni-cache-proxy \
@@ -196,17 +202,20 @@ A refresh accepts an optional `Idempotency-Key` (1–256 bytes). Reusing a key w
 
 ## Testing
 
-CI runs Clippy, rustdoc and the integration suite on the latest stable Rust
-release. It uses Clang and mold for Linux linking and caches dependencies
-with `rust-cache`.
+Rust formatting, Clippy and rustdoc run in parallel with the unit and RustFS
+integration tests, the console checks and the deployment checks. CI uses
+the latest stable Rust, Clang and mold, with separate dependency caches for
+each job and architecture. The console runs once on Node.js LTS with the npm
+version from its package manifest. Each Linux runner embeds the same console
+artifact in its release binary. Docker only assembles the runtime image.
 
-CI passes the exact stable Rust version to both Linux image builds. Each
-architecture has its own BuildKit cache, and a new Rust release invalidates
-the compiler and Cargo dependency layers. Docker builds use Debian 13,
-Node.js LTS and the npm version in the console package. The console and
-release tests run on every CI build.
+| Trigger | Linux checks |
+| --- | --- |
+| Every pull request to `main` | AMD64 release build and read-only image smoke test against RustFS |
+| PRs touching CI, build inputs, packaging or deployment | Full AMD64 and ARM64 builds, release unit tests, image smoke tests, archives and installer |
+| Push to `main` or a numeric release tag | Same full checks. Only a matching release tag reachable from `main` can publish. |
 
-CI and Docker treat local lint warnings as errors. To run tests with the same
+CI treats local lint warnings as errors. To run tests with the same
 policy, use `CARGO_BUILD_WARNINGS=deny cargo test --locked`. This keeps the
 dependency cache reusable when switching between regular and strict tests.
 

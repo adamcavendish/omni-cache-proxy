@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# cargo-dist calls this on a native runner with RustFS on the job's network.
+# Run directly for image smoke tests or via cargo-dist for packaging.
 set -euo pipefail
 
 # Never leave a previous build for cargo-dist to collect after a failed probe.
@@ -27,8 +27,9 @@ trap 'docker rm -fv "$proxy" >/dev/null' EXIT
 admin=http://127.0.0.1:19090
 curl -fsS --retry 10 --retry-all-errors --retry-delay 1 "$admin/readyz" |
     jq -e '.proxy_ready and .cache_status == "ok"'
-curl -fsS "$admin/" | grep -F 'Omni Cache Proxy Admin'
+curl -fsS "$admin/" | cmp apps/admin/dist/index.html -
 test "$(curl -sS -o /dev/null -w '%{http_code}' "$admin/assets/missing.js")" = 404
 
 mkdir -p target/image
 docker cp "$proxy:/usr/local/bin/omni-cache-proxy" target/image/
+cmp target/release/omni-cache-proxy target/image/omni-cache-proxy

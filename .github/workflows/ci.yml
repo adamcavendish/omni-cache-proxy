@@ -31,18 +31,33 @@ jobs:
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
-      rust: ${{ steps.version.outputs.rust }}
+      full: ${{ steps.scope.outputs.full }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@v1
+      - id: scope
+        name: Select Linux build coverage
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          full=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Compare the tested merge tree to its base. Include both sides of renames.
+            changes=$(git diff --name-only --no-renames "$BASE_SHA" HEAD -- \
+              .github ci 'Dockerfile*' .dockerignore .cargo Cargo.toml Cargo.lock build.rs \
+              'dist*.toml' Justfile deploy config.example.toml src/admin/static_assets.rs \
+              'apps/admin/package*.json' apps/admin/vite.config.ts apps/admin/tsconfig.json)
+            if [[ -z "$changes" ]]; then full=false; fi
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+      - &stable
+        uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
-      - &install-dist
-        name: Install cargo-dist
-        run: |
+      - name: Install cargo-dist
+        run: &install-dist |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("dist-workspace.toml", "rb"))["dist"]["cargo-dist-version"])')
           package="cargo-dist-$(uname -m)-unknown-linux-gnu"
           mkdir -p "$RUNNER_TEMP/bin"
@@ -53,9 +68,6 @@ jobs:
       - id: version
         name: Check package versions and release ref
         run: |
-          # A new stable release must invalidate the Docker toolchain layer.
-          rust=$(rustc --version | cut -d' ' -f2)
-          echo "rust=$rust" >> "$GITHUB_OUTPUT"
           version=$(cargo metadata --locked --format-version 1 --no-deps | jq -er '.packages[0].version')
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           jq -e --arg v "$version" '.version == $v' apps/admin/package.json
@@ -71,30 +83,88 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          docker compose -f deploy/compose/docker-compose.yml config --quiet
+          docker compose -f deploy/compose/docker-compose.yml config --format json |
+            jq -e --arg image "$IMAGE:$VERSION" '.services | ."proxy-a".image == $image and ."proxy-b".image == $image'
           chart=deploy/helm/omni-cache-proxy
           helm lint "$chart" --strict
           helm package "$chart" -d "$RUNNER_TEMP"
           package="$RUNNER_TEMP/omni-cache-proxy-$VERSION.tgz"
           helm template proxy "$package" | grep -F "image: \"$IMAGE:$VERSION\""
       - uses: actions/upload-artifact@v7.0.2
+        if: steps.scope.outputs.full == 'true'
         with:
-          name: helm
+          name: release-helm
           path: ${{ runner.temp }}/omni-cache-proxy-*.tgz
           if-no-files-found: error
           retention-days: 7
 
-  test:
-    name: Rust and RustFS
+  console:
+    name: Console
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/admin
+    steps:
+      - &checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: apps/admin/package-lock.json
+      - name: Install the pinned npm and console dependencies
+        run: |
+          npm install --global "npm@$(node -p 'require("./package.json").devEngines.packageManager.version')"
+          npm ci --replace-registry-host=always --no-audit --no-fund
+      - run: npm run check -- src vite.config.ts index.html package.json tsconfig.json
+      - run: npm test
+      - run: npm run build
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: console
+          path: apps/admin/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  lint:
+    name: Rust formatting, Clippy and docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env: &rust
       CARGO_BUILD_WARNINGS: deny
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
       RUSTDOCFLAGS: -Dwarnings
       RUST_BACKTRACE: "1"
+    steps:
+      - *checkout
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - &mold
+        uses: taiki-e/install-action@v2.91.10
+        with:
+          tool: mold
+      # rust-cache isolates jobs by job ID and target architecture.
+      - &rust-cache
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          cache-bin: false
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo doc --locked --no-deps
+
+  test:
+    name: Rust tests and RustFS
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: *rust
     services: &storage
       rustfs:
         image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
@@ -104,25 +174,13 @@ jobs:
           RUSTFS_ACCESS_KEY: omniadmin
           RUSTFS_SECRET_KEY: omniadminsecret
     steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - run: cargo fmt --all -- --check
+      - *checkout
+      - *stable
       - uses: taiki-e/install-action@v2.91.10
         with:
           tool: mold,cargo-nextest
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          key: stable-mold
-          cache-bin: false
-      - name: Lint all targets and check Rust documentation
-        run: |
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo doc --locked --no-deps
+      - *rust-cache
+      - run: cargo nextest run --locked --lib --no-tests fail
       - name: Run integration tests including the live storage probes
         run: |
           curl -fsS --retry 10 --retry-all-errors --retry-delay 1 "$RUSTFS_ENDPOINT/health/ready"
@@ -130,51 +188,52 @@ jobs:
 
   linux:
     name: Linux ${{ matrix.arch }}
-    needs: chart
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    needs: [chart, console]
+    # GitHub only offers versioned labels for native Ubuntu ARM64.
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-latest
-          - arch: arm64
-            # GitHub only offers versioned labels for native Ubuntu ARM64.
-            runner: ubuntu-26.04-arm
+        arch: ${{ fromJSON(needs.chart.outputs.full == 'true' && '["amd64","arm64"]' || '["amd64"]') }}
     services: *storage
-    env:
-      ARCH: ${{ matrix.arch }}
-      VERSION: ${{ needs.chart.outputs.version }}
+    env: *rust
     steps:
-      - uses: actions/checkout@v7.0.1
+      - *checkout
+      - *stable
+      - *mold
+      - *rust-cache
+      - uses: actions/download-artifact@v8.0.2
         with:
-          persist-credentials: false
-      - *install-dist
-      - uses: docker/setup-buildx-action@v4.4.1
-      - name: Test the console and Rust release, then build the runtime image
-        uses: docker/build-push-action@v7.4.0
+          name: console
+          path: apps/admin/dist
+      - run: cargo build --release --locked --bin omni-cache-proxy
+      - if: needs.chart.outputs.full == 'true'
+        run: cargo test --release --locked --lib
+      - name: Assemble the runtime image
         env:
-          DOCKER_BUILD_RECORD_UPLOAD: "false"
-        with:
-          context: .
-          build-args: RUST_TOOLCHAIN=${{ needs.chart.outputs.rust }}
-          load: true
-          provenance: false
-          tags: ocp-ci:${{ matrix.arch }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ env.VERSION }}
-          cache-from: type=gha,scope=linux-${{ matrix.arch }}
-          cache-to: type=gha,scope=linux-${{ matrix.arch }},mode=max
-          # Reuse compiled dependencies, but run tests even on an exact cache hit.
-          no-cache-filters: ui-builder,rust-builder
-      - name: Test the image and package its executable with cargo-dist
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.chart.outputs.version }}
+        run: |
+          ubuntu=$(source /etc/os-release && echo "$VERSION_ID")
+          docker build --provenance=false --build-arg "UBUNTU_VERSION=$ubuntu" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" -t "ocp-ci:$ARCH" .
+      - name: Install cargo-dist
+        if: needs.chart.outputs.full == 'true'
+        run: *install-dist
+      - name: Test the image against RustFS and package full builds
         env:
           RUSTFS_CONTAINER: ${{ job.services.rustfs.id }}
+          VERSION: ${{ needs.chart.outputs.version }}
+          FULL: ${{ needs.chart.outputs.full }}
         run: |
           target="$(uname -m)-unknown-linux-gnu"
+          if [[ "$FULL" == false ]]; then
+            CARGO_DIST_TARGET="$target" bash ci/extract-linux.sh
+            exit 0
+          fi
           dist build --tag "$VERSION" --artifacts=local --target "$target" --no-local-paths \
             --output-format=json > "$RUNNER_TEMP/$target-dist-manifest.json"
           mv "$RUNNER_TEMP/$target-dist-manifest.json" target/distrib/
@@ -183,11 +242,11 @@ jobs:
           cd "$RUNNER_TEMP/$name"
           cmp "$GITHUB_WORKSPACE/target/image/omni-cache-proxy" omni-cache-proxy
           test "$(./omni-cache-proxy --version)" = "omni-cache-proxy $VERSION"
-          docker run --rm --read-only --network none -v "$PWD:/dist:ro" -w /dist \
-            debian:bookworm-slim ./omni-cache-proxy validate-config --config config.example.toml
+          ./omni-cache-proxy validate-config --config config.example.toml
       - uses: actions/upload-artifact@v7.0.2
+        if: needs.chart.outputs.full == 'true'
         with:
-          name: linux-${{ matrix.arch }}
+          name: release-linux-${{ matrix.arch }}
           path: |
             target/distrib/*.tar.gz
             target/distrib/*-dist-manifest.json
@@ -195,11 +254,13 @@ jobs:
           retention-days: 7
       - name: Save the tested image for publication
         if: github.ref_type == 'tag'
+        env:
+          ARCH: ${{ matrix.arch }}
         run: docker save -o "$RUNNER_TEMP/image-$ARCH.tar" "ocp-ci:$ARCH"
       - uses: actions/upload-artifact@v7.0.2
         if: github.ref_type == 'tag'
         with:
-          name: image-${{ matrix.arch }}
+          name: release-image-${{ matrix.arch }}
           path: ${{ runner.temp }}/image-${{ matrix.arch }}.tar
           if-no-files-found: error
           retention-days: 1
@@ -208,18 +269,18 @@ jobs:
   installer:
     name: Linux installer and release manifest
     needs: [chart, linux]
+    if: needs.chart.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       VERSION: ${{ needs.chart.outputs.version }}
     steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - *install-dist
+      - *checkout
+      - name: Install cargo-dist
+        run: *install-dist
       - uses: actions/download-artifact@v8.0.2
         with:
-          pattern: linux-*
+          pattern: release-linux-*
           path: target/distrib
           merge-multiple: true
       - name: Build and exercise the installer with the tested archives
@@ -234,7 +295,7 @@ jobs:
           test "$("$RUNNER_TEMP/install/omni-cache-proxy" --version)" = "omni-cache-proxy $VERSION"
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: installer
+          name: release-installer
           path: |
             target/distrib/omni-cache-proxy-installer.sh
             target/distrib/dist-manifest.json
@@ -244,7 +305,7 @@ jobs:
   publish:
     name: Publish GitHub Release and GHCR image
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'adamcavendish/omni-cache-proxy'
-    needs: [chart, test, installer]
+    needs: [chart, lint, test, installer]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -255,6 +316,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8.0.2
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
       - name: Publish the tested images and multi-platform index

@@ -1,10 +1,2 @@
 **
-!Cargo.toml
-!Cargo.lock
-!config.example.toml
-!src/**
-!apps/admin/**
-apps/admin/node_modules
-apps/admin/dist
-**/.env*
-**/.DS_Store
+!target/release/omni-cache-proxy
