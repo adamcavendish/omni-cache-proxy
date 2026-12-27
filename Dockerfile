@@ -13,11 +13,14 @@ COPY apps/admin/ ./
 RUN npm run check -- src vite.config.ts index.html package.json tsconfig.json \
     && npm test && npm run build
 
-# The official image can lag a stable Rust release.
+# CI passes the resolved stable version even if the base image lags behind.
 FROM rust:1-trixie AS rust-deps
 WORKDIR /src
-RUN rustup toolchain install stable --profile minimal && rustup default stable
-ENV RUSTFLAGS=-Dwarnings CARGO_INCREMENTAL=0 RUST_BACKTRACE=1
+ARG RUST_TOOLCHAIN=stable
+RUN rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+    && rustup default "$RUST_TOOLCHAIN" \
+    && rustc --version
+ENV CARGO_BUILD_WARNINGS=deny CARGO_INCREMENTAL=0 RUST_BACKTRACE=1
 COPY Cargo.toml Cargo.lock ./
 # Cargo needs a target for dependency resolution. Discard the placeholder
 # and its fingerprints before adding the actual source and embedded console.

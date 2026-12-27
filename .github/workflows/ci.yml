@@ -31,11 +31,15 @@ jobs:
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
+      rust: ${{ steps.version.outputs.rust }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
       - &install-dist
         name: Install cargo-dist
         run: |
@@ -49,6 +53,9 @@ jobs:
       - id: version
         name: Check package versions and release ref
         run: |
+          # A new stable release must invalidate the Docker toolchain layer.
+          rust=$(rustc --version | cut -d' ' -f2)
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
           version=$(cargo metadata --locked --format-version 1 --no-deps | jq -er '.packages[0].version')
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           jq -e --arg v "$version" '.version == $v' apps/admin/package.json
@@ -82,9 +89,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      CARGO_BUILD_WARNINGS: deny
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-      RUSTFLAGS: -Dwarnings -C link-arg=-fuse-ld=mold
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
       RUSTDOCFLAGS: -Dwarnings
       RUST_BACKTRACE: "1"
     services: &storage
@@ -150,6 +158,7 @@ jobs:
           DOCKER_BUILD_RECORD_UPLOAD: "false"
         with:
           context: .
+          build-args: RUST_TOOLCHAIN=${{ needs.chart.outputs.rust }}
           load: true
           provenance: false
           tags: ocp-ci:${{ matrix.arch }}
