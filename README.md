@@ -72,12 +72,18 @@ on first publication and configure `imagePullSecrets` for private pulls.
 
 ### 1. Build UI & Release Binary
 
+We support only the latest stable Rust release, with no fixed minimum version.
+Local Cargo and `just` commands use your active toolchain. CI checks compiler
+compatibility.
+
 ```bash
 just ui-install
 just release-build
 ```
 
 The release binary embeds `apps/admin/dist/` via `rust-embed` and runs without Node.js or any external static asset directory.
+Release builds strip symbols to reduce binary size. For profiling with function
+names, use `CARGO_PROFILE_RELEASE_STRIP=none just release-build`.
 
 ### 2. Validate Configuration & Run
 
@@ -190,12 +196,19 @@ A refresh accepts an optional `Idempotency-Key` (1–256 bytes). Reusing a key w
 
 ## Testing
 
-CI runs Clippy, rustdoc and the integration suite on stable Rust. It uses
-Clang and mold for Linux linking and caches Cargo dependencies with
-`rust-cache`. The Docker build uses Node.js LTS, the npm version in the
-console package, and stable Rust on Debian 13. Each architecture has its own
-BuildKit cache for Cargo and npm dependencies. The console and release tests
-run on every CI build.
+CI runs Clippy, rustdoc and the integration suite on the latest stable Rust
+release. It uses Clang and mold for Linux linking and caches dependencies
+with `rust-cache`.
+
+CI passes the exact stable Rust version to both Linux image builds. Each
+architecture has its own BuildKit cache, and a new Rust release invalidates
+the compiler and Cargo dependency layers. Docker builds use Debian 13,
+Node.js LTS and the npm version in the console package. The console and
+release tests run on every CI build.
+
+CI and Docker treat local lint warnings as errors. To run tests with the same
+policy, use `CARGO_BUILD_WARNINGS=deny cargo test --locked`. This keeps the
+dependency cache reusable when switching between regular and strict tests.
 
 ```bash
 just ci
