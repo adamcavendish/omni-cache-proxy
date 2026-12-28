@@ -42,6 +42,7 @@ use omni_cache_proxy::config::{
 };
 use omni_cache_proxy::server::{RunningReplica, spawn_replica};
 use omni_cache_proxy::transport::build_upstream_client;
+use omni_cache_proxy::upstreams::common::DEFAULT_PROXY_USER_AGENT;
 
 fn generate_signing_key() -> (SignedSecretKey, String) {
     let mut rng = StdRng::seed_from_u64(42);
@@ -296,6 +297,69 @@ async fn spawn_apt_replica(
         .expect("spawn APT replica")
 }
 
+#[tokio::test]
+async fn apt_identifies_the_proxy_on_index_package_and_redirect_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().fallback(|uri: http::Uri, headers: HeaderMap| async move {
+        // Some mirrors reject unidentified downloads. Never send the client's identity.
+        let mut agents = headers.get_all(http::header::USER_AGENT).iter();
+        if agents.next().map(HeaderValue::as_bytes) != Some(DEFAULT_PROXY_USER_AGENT.as_bytes())
+            || agents.next().is_some()
+            || headers.contains_key("x-client-only")
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        match uri.path() {
+            "/debian/dists/trixie/InRelease" => "index".into_response(),
+            "/debian/pool/main/t/test/test.deb" => {
+                axum::response::Redirect::temporary("/mirror/test.deb").into_response()
+            }
+            "/mirror/test.deb" => "package".into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let keyring = tmp.path().join("fixture.asc");
+    std::fs::write(&keyring, generate_signing_key().1).unwrap();
+    let replica = spawn_apt_replica(
+        addr,
+        &keyring,
+        InMemoryObjectStore::new(),
+        Arc::new(MockClock::new(1_797_600_000)),
+        tmp.path(),
+        false,
+    )
+    .await;
+    let client =
+        build_upstream_client(true, Duration::from_secs(5), Duration::from_secs(10)).unwrap();
+    for (path, expected) in [
+        ("dists/trixie/InRelease", "index"),
+        ("pool/main/t/test/test.deb", "package"),
+    ] {
+        let url = format!("http://{}/apt/debian/{path}", replica.data_plane_addr);
+        let response = client
+            .get(&url)
+            .unwrap()
+            .header(
+                http::header::USER_AGENT,
+                HeaderValue::from_static("Debian APT-HTTP/1.3 (3.0.4)"),
+            )
+            .header(
+                http::HeaderName::from_static("x-client-only"),
+                HeaderValue::from_static("private"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(response.bytes().await.unwrap(), expected);
+    }
+    replica.abort();
+}
+
 async fn run_apt_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
     let (signing_key, pub_armored) = generate_signing_key();
     let origin = MockAptOrigin::start(&signing_key).await;
@@ -446,19 +510,21 @@ async fn run_apt_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
     assert!(fwd_text.contains("x-ocp-cache: direct-hit"));
     assert_eq!(origin.saw_proxy_auth.load(Ordering::SeqCst), 0);
 
-    // Unconfigured forward host rejected with 403
-    let mut bad_fwd = TcpStream::connect(fwd_addr).await.unwrap();
-    bad_fwd
-        .write_all(b"GET http://evil.example/debian/dists/bookworm/InRelease HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let mut bad_buf = Vec::new();
-    bad_fwd.read_to_end(&mut bad_buf).await.unwrap();
-    assert!(
-        String::from_utf8(bad_buf)
-            .unwrap()
-            .starts_with("HTTP/1.1 403")
-    );
+    // A configured /debian/ route cannot serve a sibling /debian-security/ repository.
+    for (host, repo) in [
+        ("evil.example".to_owned(), "debian"),
+        (origin.addr.to_string(), "debian-security"),
+    ] {
+        let mut socket = TcpStream::connect(fwd_addr).await.unwrap();
+        let req = format!(
+            "GET http://{host}/{repo}/dists/bookworm/InRelease HTTP/1.1\r\n\
+             Host: {host}\r\nConnection: close\r\n\r\n"
+        );
+        socket.write_all(req.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 403"), "{host}/{repo}");
+    }
 
     // 4. Forward Proxy CONNECT tunnel -> allowed host opens raw tunnel (zero cache I/O)
     let mut conn_sock = TcpStream::connect(fwd_addr).await.unwrap();
