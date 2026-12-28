@@ -21,8 +21,9 @@ use crate::cache::spool::{SpoolError, SpoolManager};
 use crate::config::NpmRouteConfig;
 use crate::transport::{TargetPolicy, build_upstream_client};
 use crate::upstreams::common::{
-    build_not_modified, build_target_policy, cached_archive_head, forwarded_archive_head,
-    maybe_gunzip, send_read_following_redirects, text_error,
+    DEFAULT_PROXY_USER_AGENT, RedirectMode, build_not_modified, build_target_policy,
+    cached_archive_head, forwarded_archive_head, maybe_gunzip, send_read_following_redirects,
+    text_error,
 };
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::http_cache::{
@@ -682,9 +683,17 @@ impl NpmAdapter {
         self.metrics
             .npm_packument_origin_operations
             .fetch_add(1, Ordering::Relaxed);
-        let resp = self
-            .send_following_redirects(route, &Method::GET, &upstream_url, &policy, &req_headers)
-            .await?;
+        let resp = send_read_following_redirects(
+            self.client_for(route),
+            &Method::GET,
+            &upstream_url,
+            &policy,
+            &req_headers,
+            MAX_REDIRECT_HOPS,
+            RedirectMode::Negotiated,
+            "npm",
+        )
+        .await?;
         let status = resp.status();
         let resp_headers = resp.headers().clone();
 
@@ -1198,7 +1207,7 @@ impl NpmAdapter {
             policy,
             extra_headers,
             MAX_REDIRECT_HOPS,
-            None,
+            RedirectMode::FirstHop(Some(DEFAULT_PROXY_USER_AGENT)),
             "npm",
         )
         .await
@@ -1207,7 +1216,8 @@ impl NpmAdapter {
 
 fn packument_cache_key(route_id: &str, package: &str, variant: PackumentVariant) -> CacheKey {
     CacheKey {
-        contract_version: 1,
+        // Older entries may have lost negotiation on a redirect.
+        contract_version: 2,
         ecosystem: "npm".into(),
         route_id: route_id.into(),
         surface: "packument_raw".into(),

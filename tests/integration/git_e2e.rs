@@ -93,6 +93,14 @@ impl MockGitSmartOrigin {
         let st = state.clone();
         let app = Router::new()
             .route("/sample.git/info/refs", get(origin_info_refs))
+            .route(
+                "/redirected.git/info/refs",
+                get(|| async {
+                    axum::response::Redirect::temporary(
+                        "/sample.git/info/refs?service=git-upload-pack",
+                    )
+                }),
+            )
             .route("/sample.git/git-upload-pack", post(origin_upload_pack))
             .with_state(st);
 
@@ -389,6 +397,24 @@ async fn run_git_dual_replica_suite(store: Arc<dyn ObjectStore>) {
         "private-pass-through"
     );
     assert_eq!(origin.private_hits.load(Ordering::SeqCst), 1);
+
+    let before = origin.v2_refs_hits.load(Ordering::SeqCst);
+    let url = format!(
+        "http://{}/git/tuna/redirected.git/info/refs?service=git-upload-pack",
+        replica_a.data_plane_addr
+    );
+    let r = client
+        .get(&url)
+        .unwrap()
+        .header(
+            http::HeaderName::from_static("git-protocol"),
+            HeaderValue::from_static("version=2"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(origin.v2_refs_hits.load(Ordering::SeqCst), before + 1);
 
     replica_a.abort();
     replica_b.abort();

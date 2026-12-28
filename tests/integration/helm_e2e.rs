@@ -99,6 +99,9 @@ async fn serve_mock_helm(
             st.rel_chart_prov.clone(),
         )
             .into_response(),
+        "/cdn-releases/ext-2.0.0.tgz.prov" if uri.query() == Some("mirror=1") => {
+            "external-signature".into_response()
+        }
         "/cdn-releases/ext-2.0.0.tgz" => {
             st.chart_fetches.fetch_add(1, Ordering::Relaxed);
             (
@@ -148,7 +151,7 @@ async fn start_mock_upstream() -> (SocketAddr, MockHelmUpstream, tokio::task::Jo
          \x20\x20\x20\x20digest: {ext_sha}\n\
          \x20\x20\x20\x20name: ext\n\
          \x20\x20\x20\x20urls:\n\
-         \x20\x20\x20\x20- http://{addr}/cdn-releases/ext-2.0.0.tgz\n\
+         \x20\x20\x20\x20- http://{addr}/cdn-releases/ext-2.0.0.tgz?mirror=1\n\
          \x20\x20\x20\x20version: 2.0.0\n\
          \x20\x20evil:\n\
          \x20\x20- apiVersion: v2\n\
@@ -324,6 +327,18 @@ async fn run_helm_scenario(store: Arc<dyn ObjectStore>) {
         Bytes::from_static(b"\x1f\x8b\x08\x00")
     );
     assert_eq!(upstream.chart_fetches.load(Ordering::Relaxed), 2);
+
+    for (base, marker) in [(&base_a, "origin-fill"), (&base_b, "direct-hit")] {
+        let prov = client
+            .get(&format!("{base}/charts/ext-2.0.0.tgz.prov"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(prov.status(), StatusCode::OK);
+        assert_eq!(prov.headers()["x-ocp-cache"], marker);
+        assert_eq!(prov.bytes().await.unwrap(), "external-signature");
+    }
 
     let prov = client
         .get(&format!("{base_a}/charts/demo-1.0.0.tgz.prov"))

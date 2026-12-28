@@ -87,6 +87,30 @@ async fn serve_mock_oci(
             .into_response();
     }
 
+    if path == "/cdn/manifest" {
+        if headers.contains_key(http::header::AUTHORIZATION)
+            || headers.contains_key(http::header::COOKIE)
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let index = headers
+            .get(http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.contains("image.index.v1"));
+        let (ct, body) = if index {
+            (
+                "application/vnd.oci.image.index.v1+json",
+                st.index_v1.clone(),
+            )
+        } else {
+            (
+                "application/vnd.oci.image.manifest.v1+json",
+                st.single_manifest.clone(),
+            )
+        };
+        return (StatusCode::OK, [(http::header::CONTENT_TYPE, ct)], body).into_response();
+    }
+
     // Private client request pass-through
     if let Some(auth) = headers.get(http::header::AUTHORIZATION)
         && auth.to_str().unwrap_or("") == "Bearer user-private-pat"
@@ -122,6 +146,10 @@ async fn serve_mock_oci(
             Bytes::from_static(br#"{"errors":[{"code":"UNAUTHORIZED"}]}"#),
         )
             .into_response();
+    }
+
+    if path == "/v2/demo/app/manifests/redirected" {
+        return axum::response::Redirect::temporary("/cdn/manifest").into_response();
     }
 
     if path == "/v2/demo/app/tags/list" {
@@ -374,6 +402,22 @@ async fn run_oci_scenario(store: Arc<dyn ObjectStore>) {
         );
     }
 
+    for (base, marker) in [(&base_a, "origin-fill"), (&base_b, "direct-hit")] {
+        let r = client
+            .get(&format!("{base}/v2/ghcr/demo/app/manifests/redirected"))
+            .unwrap()
+            .header(
+                http::header::ACCEPT,
+                HeaderValue::from_static("application/vnd.oci.image.index.v1+json"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()["x-ocp-cache"], marker);
+        assert_eq!(r.bytes().await.unwrap(), upstream.index_v1);
+    }
+
     // 2. Replica A warms index tag manifest, single-arch tag manifest (Accept isolation),
     //    digest manifest, blob (via 307 redirect), and tags/list.
     let resp = client
@@ -537,7 +581,7 @@ async fn run_oci_scenario(store: Arc<dyn ObjectStore>) {
     let b_snap = rep_b.metrics.snapshot();
     assert_eq!(b_snap.origin_full_fetches, 0);
     assert_eq!(b_snap.origin_body_bytes, 0);
-    assert_eq!(b_snap.direct_hits, 6);
+    assert_eq!(b_snap.direct_hits, 7);
 
     // 4. Tampered blob and tampered digest manifest rejected 502 and never cached.
     let resp = client

@@ -94,3 +94,19 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     h.update(bytes);
     hex::encode(h.finalize())
 }
+
+// Model a mirror that requires the proxy's own identity on every hop.
+pub async fn require_proxy_agent(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use omni_cache_proxy::upstreams::common::DEFAULT_PROXY_USER_AGENT;
+    let mut agents = req.headers().get_all(http::header::USER_AGENT).iter();
+    if agents.next().map(http::HeaderValue::as_bytes) != Some(DEFAULT_PROXY_USER_AGENT.as_bytes())
+        || agents.next().is_some()
+    {
+        return http::StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
+}

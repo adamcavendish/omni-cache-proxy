@@ -149,6 +149,23 @@ impl Config {
         self.validate_listeners()?;
         self.validate_storage()?;
         self.routes.validate()?;
+        if self.listeners.apt_forward.enabled {
+            let mut roots = std::collections::HashMap::new();
+            for (id, route) in &self.routes.apt {
+                let url = Url::parse(&route.upstream_base_url)
+                    .map_err(|e| ConfigError::Validation(e.to_string()))?;
+                let root = (
+                    url.host_str().map(str::to_owned),
+                    url.port_or_known_default(),
+                    url.path().trim_end_matches('/').to_owned(),
+                );
+                if let Some(other) = roots.insert(root, id) {
+                    return Err(ConfigError::Validation(format!(
+                        "ambiguous APT forward routes {other} and {id}"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -368,6 +385,22 @@ mod tests {
         let err = Config::from_toml_str(&broken)
             .expect_err("security source with nonzero window must fail");
         assert!(err.to_string().contains("security source"));
+    }
+
+    #[test]
+    fn ambiguous_apt_roots_are_only_rejected_for_forward_proxy() {
+        let mut cfg = Config::from_toml_str(EXAMPLE_CONFIG).unwrap();
+        let mut duplicate = cfg.routes.apt["debian"].clone();
+        duplicate.upstream_base_url = "https://DEB.debian.org:443/debian".into();
+        cfg.routes.apt.insert("other".into(), duplicate);
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous APT")
+        );
+        cfg.listeners.apt_forward.enabled = false;
+        cfg.validate().unwrap();
     }
 
     #[test]

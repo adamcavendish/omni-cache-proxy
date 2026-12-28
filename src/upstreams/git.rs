@@ -18,8 +18,8 @@ use crate::cache::ledger::ObjectEnvelopeMeta;
 use crate::config::GitRouteConfig;
 use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
 use crate::upstreams::common::{
-    DEFAULT_PROXY_USER_AGENT, build_target_policy, find_header, maybe_gunzip,
-    send_get_following_redirects, text_error,
+    DEFAULT_PROXY_USER_AGENT, RedirectMode, build_target_policy, find_header, maybe_gunzip,
+    send_get_following_redirects, send_read_following_redirects, text_error,
 };
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::http_cache::{
@@ -383,7 +383,7 @@ impl GitAdapter {
         force_origin: bool,
     ) -> ProxyHttpResponse {
         let key = CacheKey {
-            contract_version: 1,
+            contract_version: 2,
             ecosystem: "git".into(),
             route_id: route_id.into(),
             surface: "info_refs".into(),
@@ -542,9 +542,17 @@ impl GitAdapter {
             }
         }
 
-        let resp = self
-            .send_get_following_redirects(route, &upstream_url, &policy, &req_headers)
-            .await?;
+        let resp = send_read_following_redirects(
+            self.client_for(route),
+            &Method::GET,
+            &upstream_url,
+            &policy,
+            &req_headers,
+            MAX_REDIRECT_HOPS,
+            RedirectMode::Negotiated,
+            "Git",
+        )
+        .await?;
         let status = resp.status();
         let resp_headers = resp.headers().clone();
 
@@ -691,7 +699,7 @@ impl GitAdapter {
         let ua = client_headers
             .get(http::header::USER_AGENT)
             .cloned()
-            .unwrap_or_else(|| HeaderValue::from_static("omni-cache-proxy/0.1"));
+            .unwrap_or_else(|| HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT));
         req = req.header(http::header::USER_AGENT, ua);
 
         for hdr_name in [
@@ -723,6 +731,11 @@ impl GitAdapter {
             }
         };
 
+        tracing::debug!(
+            surface = "git_upload_pack",
+            status = resp.status().as_u16(),
+            "origin response"
+        );
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();

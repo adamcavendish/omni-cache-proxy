@@ -267,36 +267,33 @@ pub fn rewrite_nuget_registration_json(
     let up_flat = format!("{}/", upstream_pkg_base.trim_end_matches('/'));
     let up_reg = format!("{}/", upstream_reg_base.trim_end_matches('/'));
 
-    fn rewrite_value(
-        v: &mut serde_json::Value,
-        up_flat: &str,
-        proxy_flat: &str,
-        up_reg: &str,
-        proxy_reg: &str,
-    ) {
+    // A registration endpoint can be a subdirectory of the package base (or vice versa).
+    let mut prefixes = [(up_flat, proxy_flat), (up_reg, proxy_reg)];
+    prefixes.sort_by_key(|(up, _)| std::cmp::Reverse(up.len()));
+    fn rewrite_value(v: &mut serde_json::Value, prefixes: &[(String, String)]) {
         match v {
             serde_json::Value::String(s) => {
-                if let Some(rest) = s.strip_prefix(up_flat) {
-                    *s = format!("{proxy_flat}{rest}");
-                } else if let Some(rest) = s.strip_prefix(up_reg) {
-                    *s = format!("{proxy_reg}{rest}");
+                for (up, proxy) in prefixes {
+                    if let Some(rest) = s.strip_prefix(up) {
+                        *s = format!("{proxy}{rest}");
+                        break;
+                    }
                 }
             }
             serde_json::Value::Array(arr) => {
                 for item in arr {
-                    rewrite_value(item, up_flat, proxy_flat, up_reg, proxy_reg);
+                    rewrite_value(item, prefixes);
                 }
             }
             serde_json::Value::Object(map) => {
-                for (_, val) in map.iter_mut() {
-                    rewrite_value(val, up_flat, proxy_flat, up_reg, proxy_reg);
+                for val in map.values_mut() {
+                    rewrite_value(val, prefixes);
                 }
             }
             _ => {}
         }
     }
-
-    rewrite_value(&mut val, &up_flat, &proxy_flat, &up_reg, &proxy_reg);
+    rewrite_value(&mut val, &prefixes);
     let bytes = serde_json::to_vec(&val)
         .map_err(|e| format!("failed serializing rewritten NuGet registration JSON: {e}"))?;
     Ok(Bytes::from(bytes))
@@ -1605,6 +1602,30 @@ mod tests {
         );
         assert!(parse_nuget_path("flatcontainer/../etc/passwd").is_err());
         assert!(parse_nuget_path("api/v2/package").is_err());
+    }
+
+    #[test]
+    fn nested_registration_endpoint_wins_over_flat_parent() {
+        let doc = rewrite_nuget_registration_json(
+            br#"{
+                "@id": "https://m/v3/reg/example/page/1.json",
+                "packageContent": "https://m/v3/example/1/example.1.nupkg"
+            }"#,
+            "https://m/v3/",
+            "https://m/v3/reg",
+            "https://proxy",
+            "test",
+        )
+        .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&doc).unwrap();
+        assert_eq!(
+            doc["@id"],
+            "https://proxy/nuget/test/registration/example/page/1.json"
+        );
+        assert_eq!(
+            doc["packageContent"],
+            "https://proxy/nuget/test/flatcontainer/example/1/example.1.nupkg"
+        );
     }
 
     #[test]

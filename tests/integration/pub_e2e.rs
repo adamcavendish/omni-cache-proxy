@@ -86,12 +86,21 @@ async fn serve_mock_pub(
             )
                 .into_response()
         }
-        "/api/packages/path/advisories" => (
-            StatusCode::OK,
-            [(http::header::CONTENT_TYPE, "application/vnd.pub.v2+json")],
-            st.advisories.clone(),
-        )
-            .into_response(),
+        "/api/packages/path/advisories" => {
+            axum::response::Redirect::temporary("/v2/advisories").into_response()
+        }
+        "/v2/advisories"
+            if headers
+                .get("accept")
+                .is_some_and(|v| v == "application/vnd.pub.v2+json") =>
+        {
+            (
+                StatusCode::OK,
+                [(http::header::CONTENT_TYPE, "application/vnd.pub.v2+json")],
+                st.advisories.clone(),
+            )
+                .into_response()
+        }
         "/api/archives/path-1.9.1.tar.gz" => {
             st.archive_fetches.fetch_add(1, Ordering::Relaxed);
             (

@@ -782,6 +782,11 @@ impl GitHubAdapter {
             Ok(r) => r,
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
+        tracing::debug!(
+            surface = "github_api",
+            status = resp.status().as_u16(),
+            "origin response"
+        );
         let status = resp.status();
         let resp_headers = resp.headers().clone();
 
@@ -1637,7 +1642,11 @@ impl GitHubAdapter {
         let mut out_headers = HeaderMap::new();
         for (name, val) in &resp_headers {
             if !is_hop_by_hop_or_host(name) && *name != http::header::CONTENT_LENGTH {
-                out_headers.insert(name.clone(), val.clone());
+                if name == http::header::LINK {
+                    out_headers.append(name.clone(), val.clone());
+                } else {
+                    out_headers.insert(name.clone(), val.clone());
+                }
             }
         }
         ProxyHttpResponse {
@@ -1778,19 +1787,42 @@ fn canonicalize_query(query: Option<&str>) -> String {
 }
 
 fn rewrite_api_link_header(headers: &mut HeaderMap, upstream_api_base: &str, proxy_api_base: &str) {
-    let Some(raw) = headers
-        .get(http::header::LINK)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-    else {
+    let Ok(base) = Url::parse(upstream_api_base) else {
         return;
     };
-    let rewritten = raw.replace(
-        upstream_api_base.trim_end_matches('/'),
-        proxy_api_base.trim_end_matches('/'),
-    );
-    if let Ok(val) = HeaderValue::from_str(&rewritten) {
-        headers.insert(http::header::LINK, val);
+    let prefix = base.path().trim_end_matches('/');
+    let proxy = proxy_api_base.trim_end_matches('/');
+    // Skip quoted parameters, including escaped quotes and commas. A target is
+    // the URI between angle brackets, never an arbitrary substring of a Link.
+    static PARTS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#""(?:\\.|[^"\\])*"|<([^>]*)>"#).unwrap());
+    for (name, value) in headers.iter_mut() {
+        if name != http::header::LINK {
+            continue;
+        }
+        let Ok(raw) = value.to_str() else { continue };
+        let rewritten = PARTS.replace_all(raw, |caps: &regex::Captures<'_>| {
+            let original = || caps[0].to_owned();
+            let Some(target) = caps.get(1) else {
+                return original();
+            };
+            let Ok(url) = Url::parse(target.as_str()) else {
+                return original();
+            };
+            if url.origin() != base.origin() {
+                return original();
+            }
+            let Some(rest) = url.path().strip_prefix(prefix) else {
+                return original();
+            };
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return original();
+            }
+            format!("<{proxy}{rest}{}>", &url[url::Position::AfterPath..])
+        });
+        if let Ok(new) = HeaderValue::from_str(&rewritten) {
+            *value = new;
+        }
     }
 }
 
@@ -1809,10 +1841,11 @@ fn copy_api_passthrough_headers(
     }
     for (name, val) in upstream_headers {
         let lower = name.as_str().to_ascii_lowercase();
-        if lower == "content-type"
+        if name == http::header::LINK {
+            out.append(name.clone(), val.clone());
+        } else if lower == "content-type"
             || lower == "etag"
             || lower == "last-modified"
-            || lower == "link"
             || lower == "cache-control"
             || lower == "x-github-api-version"
             || lower.starts_with("x-ratelimit-")
@@ -1922,6 +1955,34 @@ mod tests {
             "org/repo/releases/download/v1.0/app.tar.gz",
             None
         ));
+    }
+
+    #[test]
+    fn pagination_only_rewrites_matching_link_targets() {
+        let mut headers = HeaderMap::new();
+        let value = concat!(
+            r#"<https://m/api/v30/items>; rel="last", "#,
+            r#"<https://m/api/v3/items?url=https://m/api/v3/x>; title="<https://m/api/v3/>""#
+        );
+        headers.append(http::header::LINK, HeaderValue::from_static(value));
+        headers.append(
+            http::header::LINK,
+            HeaderValue::from_static("<https://m/api/v3?q=1>; rel=next"),
+        );
+        let mut out = copy_api_passthrough_headers(&headers, &[]);
+        rewrite_api_link_header(&mut out, "https://m/api/v3/", "https://proxy/api");
+        let links: Vec<_> = out
+            .get_all(http::header::LINK)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            links,
+            [
+                r#"<https://m/api/v30/items>; rel="last", <https://proxy/api/items?url=https://m/api/v3/x>; title="<https://m/api/v3/>""#,
+                "<https://proxy/api?q=1>; rel=next"
+            ]
+        );
     }
 
     #[test]
