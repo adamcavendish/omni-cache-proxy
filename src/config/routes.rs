@@ -55,6 +55,9 @@ pub struct RoutesConfig {
 pub struct CratesIoRouteConfig {
     pub upstream_index_url: String,
     pub upstream_download_url: String,
+    /// Extra CDN hosts for .crate downloads only. Never used for sparse metadata.
+    #[serde(default)]
+    pub allowed_redirect_hosts: Vec<String>,
     #[serde(default)]
     pub revalidate_after_secs: u64,
     pub metadata_retention_ttl_secs: u64,
@@ -117,6 +120,8 @@ pub struct GitHubRouteConfig {
     pub allowed_redirect_hosts: Vec<String>,
     #[serde(default)]
     pub allow_url_shortcut: bool,
+    #[serde(default)]
+    pub allow_archive_prefix: bool,
     #[serde(default)]
     pub allowed_shortcut_hosts: Vec<String>,
     #[serde(default)]
@@ -584,6 +589,13 @@ impl RoutesConfig {
         }
         check!(crates_io, c, r, upstream_index_url, {
             c.url(&r.upstream_download_url)?;
+            c.hosts(&r.allowed_redirect_hosts, false)?;
+            for host in &r.allowed_redirect_hosts {
+                c.require(
+                    url::Host::parse(host).is_ok(),
+                    "requires bare redirect hostnames",
+                )?;
+            }
         });
         check!(pypi, c, r, upstream_simple_url, {
             c.hosts(&r.allowed_file_hosts, true)?;
@@ -606,7 +618,10 @@ impl RoutesConfig {
             c.url(&r.upstream_api_base_url)?;
             c.url(&r.upstream_raw_base_url)?;
             c.hosts(&r.allowed_redirect_hosts, true)?;
-            c.hosts(&r.allowed_shortcut_hosts, r.allow_url_shortcut)?;
+            c.hosts(
+                &r.allowed_shortcut_hosts,
+                r.allow_url_shortcut || r.allow_archive_prefix,
+            )?;
         });
         check!(go_proxy, c, r, upstream_base_url, {
             c.hosts(&r.allowed_redirect_hosts, false)?;

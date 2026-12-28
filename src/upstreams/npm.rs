@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aioduct::TokioClient;
@@ -9,7 +9,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256, Sha512};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 
 use crate::admin::metrics::ProxyMetrics;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
@@ -21,7 +21,8 @@ use crate::cache::spool::{SpoolError, SpoolManager};
 use crate::config::NpmRouteConfig;
 use crate::transport::{TargetPolicy, build_upstream_client};
 use crate::upstreams::common::{
-    build_not_modified, build_target_policy, maybe_gunzip, send_get_following_redirects, text_error,
+    build_not_modified, build_target_policy, cached_archive_head, forwarded_archive_head,
+    maybe_gunzip, send_read_following_redirects, text_error,
 };
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::http_cache::{
@@ -32,6 +33,22 @@ use crate::upstreams::sha1_util::sha1_digest;
 
 const MAX_REDIRECT_HOPS: usize = 3;
 const CORGI_ACCEPT: &str = "application/vnd.npm.install-v1+json";
+
+// These markers are set by the adapter, never copied from the registry.
+const DIRECT_HIT: &str = "direct-hit";
+const REVALIDATED_HIT: &str = "revalidated-hit";
+const ORIGIN_FILL: &str = "origin-fill";
+const PASS_THROUGH: &str = "pass-through";
+const PRIVATE_PASS_THROUGH: &str = "private-pass-through";
+const OVERSIZE_PASS_THROUGH: &str = "oversize-pass-through";
+
+fn cache_marker(response: &ProxyHttpResponse) -> &str {
+    response
+        .headers
+        .get("x-ocp-cache")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("unknown")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackumentVariant {
@@ -75,8 +92,17 @@ impl PackumentVariant {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NpmSurface {
-    Packument { package: String },
-    Tarball { package: String, filename: String },
+    Packument {
+        package: String,
+    },
+    Tarball {
+        package: String,
+        filename: String,
+    },
+    Attestations {
+        package: String,
+        version: semver::Version,
+    },
 }
 
 /// Parses a path remainder under `/npm/<route_id>/` into a typed npm Registry surface.
@@ -91,6 +117,21 @@ pub fn parse_npm_path(remainder: &str) -> Result<NpmSurface, String> {
     }
     if trimmed.contains('\\') || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("invalid control or backslash character in npm path".into());
+    }
+
+    if let Some(spec) = trimmed.strip_prefix("-/npm/v1/attestations/") {
+        if remainder != trimmed {
+            return Err("invalid npm attestation path".into());
+        }
+        let (name, version) = spec
+            .rsplit_once('@')
+            .ok_or("missing npm attestation version")?;
+        return Ok(NpmSurface::Attestations {
+            package: normalize_npm_package_name(name)?,
+            version: version
+                .parse()
+                .map_err(|_| "invalid npm attestation version")?,
+        });
     }
 
     if let Some(tb_rest) = trimmed.strip_prefix("tarballs/") {
@@ -184,14 +225,95 @@ struct TrustedTarballSpec {
     digest_tag: String,
 }
 
-type PackumentFlightRx = watch::Receiver<Option<Result<PackumentFetchOutcome, String>>>;
+type PackumentResult = Result<PackumentFetchOutcome, String>;
+type PackumentFlights = Mutex<HashMap<String, watch::Receiver<Option<PackumentResult>>>>;
+
+// Never hold the map lock across I/O. If the leading request is dropped,
+// remove its receiver before a retry can join an abandoned download.
+struct PackumentLeader<'a> {
+    flights: &'a PackumentFlights,
+    key: String,
+    tx: watch::Sender<Option<PackumentResult>>,
+}
+
+impl Drop for PackumentLeader<'_> {
+    fn drop(&mut self) {
+        self.flights.lock().unwrap().remove(&self.key);
+    }
+}
 
 #[derive(Debug, Clone)]
-struct PackumentFetchOutcome {
-    status: StatusCode,
-    raw_body: Bytes,
-    last_modified: Option<String>,
-    cache_status: &'static str,
+enum PackumentFetchOutcome {
+    Ready {
+        raw_body: Bytes,
+        last_modified: Option<String>,
+        cache_status: &'static str,
+    },
+    RegistryError(ProxyHttpResponse),
+}
+
+#[derive(Debug)]
+enum TarballLookupError {
+    Missing,
+    Registry(StatusCode, Option<HeaderValue>),
+    InvalidMetadata,
+}
+
+impl TarballLookupError {
+    fn into_response(self) -> ProxyHttpResponse {
+        match self {
+            Self::Missing => text_error(StatusCode::NOT_FOUND, "tarball not found in npm metadata"),
+            Self::Registry(status, retry_after) => {
+                let mut response = text_error(status, "upstream npm metadata lookup failed");
+                if let Some(delay) = retry_after {
+                    response.headers.insert(http::header::RETRY_AFTER, delay);
+                }
+                response
+            }
+            Self::InvalidMetadata => text_error(
+                StatusCode::BAD_GATEWAY,
+                "could not obtain trusted npm metadata",
+            ),
+        }
+    }
+}
+
+fn retry_after(headers: &HeaderMap) -> Option<HeaderValue> {
+    let value = headers.get(http::header::RETRY_AFTER)?;
+    let text = value.to_str().ok()?;
+    (!text.is_empty()
+        && (text.bytes().all(|b| b.is_ascii_digit()) || httpdate::parse_http_date(text).is_ok()))
+    .then(|| value.clone())
+}
+
+// Only forward representation headers when returning the original bytes.
+fn registry_response_headers(upstream: &HeaderMap, private: bool) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for name in [http::header::CONTENT_TYPE, http::header::CONTENT_ENCODING] {
+        if let Some(value) = upstream.get(&name) {
+            headers.insert(name, value.clone());
+        }
+    }
+    if let Some(delay) = retry_after(upstream) {
+        headers.insert(http::header::RETRY_AFTER, delay);
+    }
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static(if private {
+            "private, no-store"
+        } else {
+            "no-store"
+        }),
+    );
+    headers.insert(
+        "x-ocp-cache",
+        HeaderValue::from_static(if private {
+            PRIVATE_PASS_THROUGH
+        } else {
+            PASS_THROUGH
+        }),
+    );
+    headers
 }
 
 pub struct NpmAdapter {
@@ -204,7 +326,7 @@ pub struct NpmAdapter {
     metrics: Arc<ProxyMetrics>,
     public_client: TokioClient,
     private_client: TokioClient,
-    in_flight_packuments: Mutex<HashMap<String, PackumentFlightRx>>,
+    in_flight_packuments: PackumentFlights,
 }
 
 impl NpmAdapter {
@@ -297,43 +419,68 @@ impl NpmAdapter {
             Err(msg) => return text_error(StatusCode::NOT_FOUND, &msg),
         };
 
-        let is_head = *method == Method::HEAD;
-
-        // Private/authenticated requests bypass shared cache completely.
-        let is_private_req = client_headers.contains_key(http::header::AUTHORIZATION)
+        let counter = match &surface {
+            NpmSurface::Packument { .. } => &self.metrics.npm_packument_requests,
+            NpmSurface::Tarball { .. } => &self.metrics.npm_tarball_requests,
+            NpmSurface::Attestations { .. } => &self.metrics.npm_attestation_requests,
+        };
+        let private = client_headers.contains_key(http::header::AUTHORIZATION)
             || client_headers.contains_key(http::header::COOKIE);
-        if is_private_req {
-            let mut resp = self
-                .private_pass_through(route_id, route, &surface, client_headers)
-                .await;
-            if is_head {
-                resp.body = Bytes::new();
-            }
-            return resp;
-        }
-
-        let mut resp = match surface {
-            NpmSurface::Packument { package } => {
-                self.metrics
-                    .npm_packument_requests
-                    .fetch_add(1, Ordering::Relaxed);
+        let mut resp = match &surface {
+            NpmSurface::Packument { package } if !private => {
                 let variant = PackumentVariant::from_accept_headers(client_headers);
-                self.handle_packument(route_id, route, &package, variant, client_headers, false)
+                self.handle_packument(route_id, route, package, variant, client_headers, false)
                     .await
             }
-            NpmSurface::Tarball { package, filename } => {
-                self.metrics
-                    .npm_tarball_requests
-                    .fetch_add(1, Ordering::Relaxed);
-                self.handle_tarball(route_id, route, &package, &filename, client_headers)
+            NpmSurface::Tarball { package, filename } if !private => {
+                self.handle_tarball(route_id, route, package, filename, method, client_headers)
+                    .await
+            }
+            // Attestations are always fetched from the configured registry, including 404s.
+            _ => {
+                self.pass_through(route_id, route, &surface, method, client_headers, private)
                     .await
             }
         };
-
-        if is_head {
+        if *method == Method::HEAD {
             resp.body = Bytes::new();
         }
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.record_client_response(&resp);
         resp
+    }
+
+    // Only the outer request gets a terminal outcome. Refreshes skip this path.
+    fn record_client_response(&self, response: &ProxyHttpResponse) {
+        let metrics = &self.metrics;
+        let outcome = if response.status.is_client_error() || response.status.is_server_error() {
+            &metrics.npm_errors
+        } else {
+            match cache_marker(response) {
+                marker @ (DIRECT_HIT | REVALIDATED_HIT) => {
+                    metrics
+                        .cache_served_bytes
+                        .fetch_add(response.body.len() as u64, Ordering::Relaxed);
+                    if marker == DIRECT_HIT {
+                        &metrics.direct_hits
+                    } else {
+                        &metrics.revalidated_hits
+                    }
+                }
+                ORIGIN_FILL => &metrics.origin_full_fetches,
+                other => {
+                    debug_assert!(
+                        matches!(
+                            other,
+                            PASS_THROUGH | PRIVATE_PASS_THROUGH | OVERSIZE_PASS_THROUGH
+                        ),
+                        "unexpected npm cache marker {other}"
+                    );
+                    &metrics.pass_through
+                }
+            }
+        };
+        outcome.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Forces fresh origin revalidation of both `corgi` and `full` packuments for `package`.
@@ -383,20 +530,14 @@ impl NpmAdapter {
             .await;
 
         if corgi.status == StatusCode::OK && full.status == StatusCode::OK {
-            let cs = corgi
-                .headers
-                .get("x-ocp-cache")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("unknown");
-            let fs = full
-                .headers
-                .get("x-ocp-cache")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("unknown");
-            let outcome = if cs == "revalidated-hit" && fs == "revalidated-hit" {
-                ResourceRefreshOutcome::Unchanged
-            } else {
-                ResourceRefreshOutcome::Updated
+            let cs = cache_marker(&corgi);
+            let fs = cache_marker(&full);
+            let outcome = match (cs, fs) {
+                (REVALIDATED_HIT, REVALIDATED_HIT) => ResourceRefreshOutcome::Unchanged,
+                (ORIGIN_FILL | REVALIDATED_HIT, ORIGIN_FILL | REVALIDATED_HIT) => {
+                    ResourceRefreshOutcome::Updated
+                }
+                _ => ResourceRefreshOutcome::Failed,
             };
             ResourceRefreshResult {
                 resource: package,
@@ -443,108 +584,64 @@ impl NpmAdapter {
             && let Ok((rewritten, downstream_etag)) =
                 self.rewrite_packument(route_id, package, &opened.body)
         {
-            self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-            self.metrics
-                .cache_served_bytes
-                .fetch_add(rewritten.len() as u64, Ordering::Relaxed);
             return build_packument_response(
                 variant,
                 rewritten,
                 &downstream_etag,
                 entry.validator.last_modified.as_deref(),
                 client_headers,
-                "direct-hit",
+                DIRECT_HIT,
             );
         }
 
         let flight_key = format!("{route_id}:{}:{package}", variant.representation());
-        let (is_leader, mut rx, tx_opt) = {
-            let mut guard = self.in_flight_packuments.lock().await;
-            if let Some(existing) = guard.get(&flight_key) {
-                (false, existing.clone(), None)
+        let (mut rx, leader) = {
+            let mut flights = self.in_flight_packuments.lock().unwrap();
+            if let Some(existing) = flights.get(&flight_key) {
+                (existing.clone(), None)
             } else {
                 let (tx, rx) = watch::channel(None);
-                guard.insert(flight_key.clone(), rx.clone());
-                (true, rx, Some(tx))
+                flights.insert(flight_key.clone(), rx.clone());
+                (
+                    rx,
+                    Some(PackumentLeader {
+                        flights: &self.in_flight_packuments,
+                        key: flight_key,
+                        tx,
+                    }),
+                )
             }
         };
-
-        if !is_leader {
+        let result = if let Some(leader) = leader {
+            let result = self
+                .fetch_packument_from_origin(route, &key, cached.as_ref(), package, variant)
+                .await;
+            let _ = leader.tx.send(Some(result.clone()));
+            result
+        } else {
             let _ = rx.changed().await;
-            let borrowed = rx.borrow().clone();
-            return match borrowed {
-                Some(Ok(outcome)) => {
-                    if outcome.status != StatusCode::OK {
-                        return ProxyHttpResponse {
-                            status: outcome.status,
-                            headers: HeaderMap::new(),
-                            body: outcome.raw_body,
-                        };
-                    }
-                    match self.rewrite_packument(route_id, package, &outcome.raw_body) {
-                        Ok((rewritten, downstream_etag)) => {
-                            self.metrics
-                                .cache_served_bytes
-                                .fetch_add(rewritten.len() as u64, Ordering::Relaxed);
-                            build_packument_response(
-                                variant,
-                                rewritten,
-                                &downstream_etag,
-                                outcome.last_modified.as_deref(),
-                                client_headers,
-                                outcome.cache_status,
-                            )
-                        }
-                        Err(msg) => text_error(StatusCode::BAD_GATEWAY, &msg),
-                    }
-                }
-                Some(Err(msg)) => text_error(StatusCode::BAD_GATEWAY, &msg),
-                None => text_error(StatusCode::BAD_GATEWAY, "packument singleflight aborted"),
-            };
-        }
-
-        let result = self
-            .fetch_packument_from_origin(route, &key, cached.as_ref(), package, variant)
-            .await;
-
-        {
-            let mut guard = self.in_flight_packuments.lock().await;
-            guard.remove(&flight_key);
-        }
-        if let Some(tx) = tx_opt {
-            let _ = tx.send(Some(result.clone()));
-        }
+            rx.borrow()
+                .clone()
+                .unwrap_or_else(|| Err("packument singleflight aborted".into()))
+        };
 
         match result {
-            Ok(outcome) => {
-                if outcome.status != StatusCode::OK {
-                    let mut headers = HeaderMap::new();
-                    headers.insert(
-                        http::header::CONTENT_TYPE,
-                        HeaderValue::from_static("application/json"),
-                    );
-                    headers.insert(
-                        HeaderName::from_static("x-ocp-cache"),
-                        HeaderValue::from_static("pass-through"),
-                    );
-                    return ProxyHttpResponse {
-                        status: outcome.status,
-                        headers,
-                        body: outcome.raw_body,
-                    };
-                }
-                match self.rewrite_packument(route_id, package, &outcome.raw_body) {
-                    Ok((rewritten, downstream_etag)) => build_packument_response(
-                        variant,
-                        rewritten,
-                        &downstream_etag,
-                        outcome.last_modified.as_deref(),
-                        client_headers,
-                        outcome.cache_status,
-                    ),
-                    Err(msg) => text_error(StatusCode::BAD_GATEWAY, &msg),
-                }
-            }
+            Ok(PackumentFetchOutcome::RegistryError(response)) => response,
+            Ok(PackumentFetchOutcome::Ready {
+                raw_body,
+                last_modified,
+                cache_status,
+            }) => match self.rewrite_packument(route_id, package, &raw_body) {
+                Ok((rewritten, downstream_etag)) => build_packument_response(
+                    variant,
+                    rewritten,
+                    &downstream_etag,
+                    last_modified.as_deref(),
+                    client_headers,
+                    cache_status,
+                ),
+                Err(msg) => text_error(StatusCode::BAD_GATEWAY, &msg),
+            },
             Err(msg) => text_error(StatusCode::BAD_GATEWAY, &msg),
         }
     }
@@ -582,8 +679,11 @@ impl NpmAdapter {
             }
         }
 
+        self.metrics
+            .npm_packument_origin_operations
+            .fetch_add(1, Ordering::Relaxed);
         let resp = self
-            .send_following_redirects(route, &upstream_url, &policy, &req_headers)
+            .send_following_redirects(route, &Method::GET, &upstream_url, &policy, &req_headers)
             .await?;
         let status = resp.status();
         let resp_headers = resp.headers().clone();
@@ -604,14 +704,10 @@ impl NpmAdapter {
             let _ = self.cache.revise_revalidated(key, entry, validator).await;
 
             if let OpenResult::Hit(opened) = self.cache.open_full(key, entry).await {
-                self.metrics
-                    .revalidated_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(PackumentFetchOutcome {
-                    status: StatusCode::OK,
+                return Ok(PackumentFetchOutcome::Ready {
                     raw_body: opened.body,
                     last_modified: entry.validator.last_modified.clone(),
-                    cache_status: "revalidated-hit",
+                    cache_status: REVALIDATED_HIT,
                 });
             }
         }
@@ -621,22 +717,18 @@ impl NpmAdapter {
             .await
             .map_err(|e| format!("failed reading npm packument: {e}"))?;
         self.metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.metrics
             .origin_body_bytes
             .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
 
-        let decoded = maybe_gunzip(&resp_headers, &raw_bytes)?;
         if status != StatusCode::OK {
-            return Ok(PackumentFetchOutcome {
+            return Ok(PackumentFetchOutcome::RegistryError(ProxyHttpResponse {
                 status,
-                raw_body: decoded,
-                last_modified: None,
-                cache_status: "pass-through",
-            });
+                headers: registry_response_headers(&resp_headers, false),
+                body: raw_bytes,
+            }));
         }
 
+        let decoded = maybe_gunzip(&resp_headers, &raw_bytes)?;
         // Validate that the packument is a valid JSON object before caching.
         let parsed: serde_json::Value = serde_json::from_slice(&decoded)
             .map_err(|e| format!("upstream npm packument is not valid JSON: {e}"))?;
@@ -649,7 +741,7 @@ impl NpmAdapter {
 
         let validator = extract_validator_summary(&resp_headers);
         let cc = CacheControl::parse_headers(&resp_headers);
-        if !cc.forbids_shared_storage() && !has_vary_star(&resp_headers) {
+        let published = if !cc.forbids_shared_storage() && !has_vary_star(&resp_headers) {
             let sha = hex::encode(Sha256::digest(&decoded));
             let meta = ObjectEnvelopeMeta {
                 status_code: 200,
@@ -661,7 +753,7 @@ impl NpmAdapter {
                 content_length: decoded.len() as u64,
                 config_revision: self.config_revision,
             };
-            let _ = self
+            match self
                 .cache
                 .fill_bytes(
                     key,
@@ -670,14 +762,26 @@ impl NpmAdapter {
                     validator.clone(),
                     route.metadata_retention_ttl_secs as i64,
                 )
-                .await;
-        }
+                .await
+            {
+                FillOutcome::Published(_) => true,
+                FillOutcome::Skipped(reason) => {
+                    tracing::debug!(?variant, ?reason, "npm metadata publication skipped");
+                    false
+                }
+                FillOutcome::Unavailable(_) => {
+                    tracing::debug!(?variant, "npm metadata publication unavailable");
+                    false
+                }
+            }
+        } else {
+            false
+        };
 
-        Ok(PackumentFetchOutcome {
-            status: StatusCode::OK,
+        Ok(PackumentFetchOutcome::Ready {
             raw_body: decoded,
             last_modified: validator.last_modified,
-            cache_status: "origin-fill",
+            cache_status: if published { ORIGIN_FILL } else { PASS_THROUGH },
         })
     }
 
@@ -687,13 +791,13 @@ impl NpmAdapter {
         route: &NpmRouteConfig,
         package: &str,
         filename: &str,
-    ) -> Result<TrustedTarballSpec, String> {
+    ) -> Result<TrustedTarballSpec, TarballLookupError> {
         // 1. Try cached Corgi or Full packuments first.
         for variant in [PackumentVariant::Corgi, PackumentVariant::Full] {
             let key = packument_cache_key(route_id, package, variant);
             if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
                 && let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await
-                && let Some(spec) = extract_tarball_spec(&opened.body, filename)
+                && let Ok(spec) = extract_tarball_spec(&opened.body, filename)
             {
                 return Ok(spec);
             }
@@ -703,16 +807,22 @@ impl NpmAdapter {
         let key = packument_cache_key(route_id, package, PackumentVariant::Corgi);
         let outcome = self
             .fetch_packument_from_origin(route, &key, None, package, PackumentVariant::Corgi)
-            .await?;
-        if outcome.status != StatusCode::OK {
-            return Err(format!(
-                "upstream packument lookup for `{package}` returned HTTP {}",
-                outcome.status
-            ));
+            .await
+            .map_err(|_| TarballLookupError::InvalidMetadata)?;
+        match outcome {
+            PackumentFetchOutcome::Ready { raw_body, .. } => {
+                extract_tarball_spec(&raw_body, filename)
+            }
+            PackumentFetchOutcome::RegistryError(response)
+                if response.status.is_client_error() || response.status.is_server_error() =>
+            {
+                Err(TarballLookupError::Registry(
+                    response.status,
+                    response.headers.get(http::header::RETRY_AFTER).cloned(),
+                ))
+            }
+            PackumentFetchOutcome::RegistryError(_) => Err(TarballLookupError::InvalidMetadata),
         }
-        extract_tarball_spec(&outcome.raw_body, filename).ok_or_else(|| {
-            format!("tarball `{filename}` not found in trusted packument for `{package}`")
-        })
     }
 
     async fn handle_tarball(
@@ -721,6 +831,7 @@ impl NpmAdapter {
         route: &NpmRouteConfig,
         package: &str,
         filename: &str,
+        method: &Method,
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
         let spec = match self
@@ -728,7 +839,7 @@ impl NpmAdapter {
             .await
         {
             Ok(s) => s,
-            Err(msg) => return text_error(StatusCode::NOT_FOUND, &msg),
+            Err(error) => return error.into_response(),
         };
 
         let key = CacheKey {
@@ -748,10 +859,12 @@ impl NpmAdapter {
             let etag = entry.validator.etag.as_deref();
             let last_modified = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                return build_not_modified(etag, "direct-hit");
+                return build_not_modified(etag, DIRECT_HIT);
             }
-            if let Some((range_resp, served)) = try_serve_cached_range(
+            if *method == Method::HEAD {
+                return cached_archive_head(&entry, "application/octet-stream");
+            }
+            if let Some((range_resp, _)) = try_serve_cached_range(
                 &self.cache,
                 &key,
                 &entry,
@@ -759,22 +872,14 @@ impl NpmAdapter {
                 "application/octet-stream",
                 etag,
                 last_modified,
-                "direct-hit",
+                DIRECT_HIT,
             )
             .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
-                    .cache_served_bytes
-                    .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
             if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
-                    .cache_served_bytes
-                    .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
-                return build_tarball_response(etag, last_modified, opened.body, "direct-hit");
+                return build_tarball_response(etag, last_modified, opened.body, DIRECT_HIT);
             }
         }
 
@@ -783,27 +888,30 @@ impl NpmAdapter {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let empty = HeaderMap::new();
+        self.metrics
+            .npm_tarball_origin_operations
+            .fetch_add(1, Ordering::Relaxed);
         let resp = match self
-            .send_following_redirects(route, &spec.upstream_url, &policy, &empty)
+            .send_following_redirects(route, method, &spec.upstream_url, &policy, &empty)
             .await
         {
             Ok(r) => r,
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
 
+        if *method == Method::HEAD {
+            return forwarded_archive_head(&resp);
+        }
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         if status != StatusCode::OK {
             let body = resp.bytes().await.unwrap_or_default();
             self.metrics
-                .origin_full_fetches
-                .fetch_add(1, Ordering::Relaxed);
-            self.metrics
                 .origin_body_bytes
                 .fetch_add(body.len() as u64, Ordering::Relaxed);
             return ProxyHttpResponse {
                 status,
-                headers: HeaderMap::new(),
+                headers: registry_response_headers(&resp_headers, false),
                 body,
             };
         }
@@ -826,11 +934,10 @@ impl NpmAdapter {
                         );
                     }
                 };
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
                 self.metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
-                return build_tarball_response(None, None, body, "oversize-pass-through");
+                return build_tarball_response(None, None, body, OVERSIZE_PASS_THROUGH);
             }
             Err(e) => {
                 return text_error(
@@ -880,9 +987,6 @@ impl NpmAdapter {
         let sha256_hex = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
         self.metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
@@ -934,12 +1038,12 @@ impl NpmAdapter {
                 )
                 .await
             {
-                "origin-fill"
+                ORIGIN_FILL
             } else {
-                "pass-through"
+                PASS_THROUGH
             }
         } else {
-            "pass-through"
+            PASS_THROUGH
         };
 
         if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
@@ -966,25 +1070,34 @@ impl NpmAdapter {
         )
     }
 
-    async fn private_pass_through(
+    async fn pass_through(
         &self,
         route_id: &str,
         route: &NpmRouteConfig,
         surface: &NpmSurface,
+        method: &Method,
         client_headers: &HeaderMap,
+        private: bool,
     ) -> ProxyHttpResponse {
         let base = route.upstream_registry_url.trim_end_matches('/');
-        let (upstream_url, is_packument) = match surface {
+        let (upstream_url, counter, policy) = match surface {
             NpmSurface::Packument { package } => (
                 format!("{base}/{}", encode_package_for_upstream(package)),
-                true,
+                &self.metrics.npm_packument_origin_operations,
+                build_tarball_policy(route),
             ),
-            NpmSurface::Tarball { package, filename } => {
-                (format!("{base}/{package}/-/{filename}"), false)
-            }
+            NpmSurface::Tarball { package, filename } => (
+                format!("{base}/{package}/-/{filename}"),
+                &self.metrics.npm_tarball_origin_operations,
+                build_tarball_policy(route),
+            ),
+            NpmSurface::Attestations { package, version } => (
+                format!("{base}/-/npm/v1/attestations/{package}@{version}"),
+                &self.metrics.npm_attestation_origin_operations,
+                build_registry_policy(route),
+            ),
         };
-
-        let policy = match build_tarball_policy(route) {
+        let policy = match policy {
             Ok(p) => p,
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
@@ -999,8 +1112,9 @@ impl NpmAdapter {
             req_headers.insert(http::header::ACCEPT, accept.clone());
         }
 
+        counter.fetch_add(1, Ordering::Relaxed);
         let resp = match self
-            .send_following_redirects(route, &upstream_url, &policy, &req_headers)
+            .send_following_redirects(route, method, &upstream_url, &policy, &req_headers)
             .await
         {
             Ok(r) => r,
@@ -1008,37 +1122,32 @@ impl NpmAdapter {
         };
         let status = resp.status();
         let resp_headers = resp.headers().clone();
-        let raw_body = resp.bytes().await.unwrap_or_default();
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+        let raw_body = match resp.bytes().await {
+            Ok(bytes) => bytes,
+            Err(_) => return text_error(StatusCode::BAD_GATEWAY, "failed reading npm response"),
+        };
         self.metrics
             .origin_body_bytes
             .fetch_add(raw_body.len() as u64, Ordering::Relaxed);
 
-        let body = if is_packument && status == StatusCode::OK {
-            let decoded = maybe_gunzip(&resp_headers, &raw_body).unwrap_or(raw_body);
-            if let NpmSurface::Packument { package } = surface
-                && let Ok((rewritten, _)) = self.rewrite_packument(route_id, package, &decoded)
-            {
-                rewritten
-            } else {
-                decoded
-            }
+        let mut headers = registry_response_headers(&resp_headers, private);
+        if *method == Method::HEAD
+            && !matches!(surface, NpmSurface::Packument { .. })
+            && let Some(length) = resp_headers.get(http::header::CONTENT_LENGTH)
+        {
+            headers.insert(http::header::CONTENT_LENGTH, length.clone());
+        }
+        let body = if let NpmSurface::Packument { package } = surface
+            && *method == Method::GET
+            && status == StatusCode::OK
+            && let Ok(decoded) = maybe_gunzip(&resp_headers, &raw_body)
+            && let Ok((rewritten, _)) = self.rewrite_packument(route_id, package, &decoded)
+        {
+            headers.remove(http::header::CONTENT_ENCODING);
+            rewritten
         } else {
             raw_body
         };
-
-        let mut headers = HeaderMap::new();
-        if let Some(ct) = resp_headers.get(http::header::CONTENT_TYPE) {
-            headers.insert(http::header::CONTENT_TYPE, ct.clone());
-        }
-        headers.insert(
-            http::header::CACHE_CONTROL,
-            HeaderValue::from_static("private, no-store"),
-        );
-        headers.insert(
-            HeaderName::from_static("x-ocp-cache"),
-            HeaderValue::from_static("private-pass-through"),
-        );
         ProxyHttpResponse {
             status,
             headers,
@@ -1077,12 +1186,14 @@ impl NpmAdapter {
     async fn send_following_redirects(
         &self,
         route: &NpmRouteConfig,
+        method: &Method,
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
     ) -> Result<aioduct::Response, String> {
-        send_get_following_redirects(
+        send_read_following_redirects(
             self.client_for(route),
+            method,
             initial_url,
             policy,
             extra_headers,
@@ -1115,17 +1226,29 @@ fn extract_tarball_filename_from_url(raw_url: &str) -> Option<&str> {
     Some(file)
 }
 
-fn extract_tarball_spec(raw_packument: &[u8], filename: &str) -> Option<TrustedTarballSpec> {
-    let val: serde_json::Value = serde_json::from_slice(raw_packument).ok()?;
-    let versions = val.get("versions")?.as_object()?;
+fn extract_tarball_spec(
+    raw_packument: &[u8],
+    filename: &str,
+) -> Result<TrustedTarballSpec, TarballLookupError> {
+    let val: serde_json::Value =
+        serde_json::from_slice(raw_packument).map_err(|_| TarballLookupError::InvalidMetadata)?;
+    let versions = val
+        .get("versions")
+        .and_then(serde_json::Value::as_object)
+        .ok_or(TarballLookupError::InvalidMetadata)?;
+    // An incomplete entry cannot prove absence. Still accept a matching
+    // version when an unrelated entry in the same packument is malformed.
+    let mut missing = TarballLookupError::Missing;
     for ver_obj in versions.values() {
-        let Some(dist) = ver_obj.get("dist").and_then(|d| d.as_object()) else {
+        let dist = &ver_obj["dist"];
+        let Some((tarball_url, candidate)) = dist["tarball"]
+            .as_str()
+            .and_then(|url| extract_tarball_filename_from_url(url).map(|name| (url, name)))
+        else {
+            missing = TarballLookupError::InvalidMetadata;
             continue;
         };
-        let Some(tarball_url) = dist.get("tarball").and_then(|t| t.as_str()) else {
-            continue;
-        };
-        if extract_tarball_filename_from_url(tarball_url) != Some(filename) {
+        if candidate != filename {
             continue;
         }
         let integrity_sha512 = dist
@@ -1144,18 +1267,17 @@ fn extract_tarball_spec(raw_packument: &[u8], filename: &str) -> Option<TrustedT
         } else if let Some(ref s1) = shasum_sha1_hex {
             format!("sha1-{}", &s1[..16])
         } else {
-            // Refuse untrusted tarballs without any digest in packument.
-            return None;
+            return Err(TarballLookupError::InvalidMetadata);
         };
 
-        return Some(TrustedTarballSpec {
+        return Ok(TrustedTarballSpec {
             upstream_url: tarball_url.to_owned(),
             integrity_sha512,
             shasum_sha1_hex,
             digest_tag,
         });
     }
-    None
+    Err(missing)
 }
 
 fn parse_sri_sha512(integrity: &str) -> Option<Vec<u8>> {
@@ -1221,6 +1343,12 @@ fn build_packument_response(
         HeaderValue::from_static(variant.response_content_type()),
     );
     headers.insert(http::header::VARY, HeaderValue::from_static("Accept"));
+    if cache_status == PASS_THROUGH {
+        headers.insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
     if let Ok(v) = HeaderValue::from_str(etag) {
         headers.insert(http::header::ETAG, v);
     }

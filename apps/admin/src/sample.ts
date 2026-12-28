@@ -136,6 +136,7 @@ export const sample: Summary = {
     revalidated_hits: 153,
     origin_full_fetches: 89,
     pass_through: 22,
+    npm_errors: 3,
     integrity_failures: 0,
     origin_body_bytes: 14122866,
     cache_served_bytes: 89753232,

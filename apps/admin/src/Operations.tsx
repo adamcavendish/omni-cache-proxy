@@ -107,14 +107,14 @@ export function Operations({
       setBusy(false);
     }
   }
-  const hits = m.direct_hits + m.revalidated_hits,
-    total = hits + m.origin_full_fetches + m.pass_through;
   const outcomes = [
     [t("Direct hits", "直接命中"), m.direct_hits],
     [t("Revalidated hits", "再验证命中"), m.revalidated_hits],
     [t("Full origin fetches", "完整回源"), m.origin_full_fetches],
     [t("Pass-through", "仅转发"), m.pass_through],
+    [t("npm errors", "npm 错误"), m.npm_errors],
   ] as const;
+  const total = outcomes.reduce((sum, [, n]) => sum + (n ?? 0), 0);
   return (
     <>
       <div className="title">
@@ -144,13 +144,13 @@ export function Operations({
               <span
                 key={k}
                 className={"s" + i}
-                style={{ width: (total ? (n / total) * 100 : 0) + "%" }}
+                style={{ width: (total && n ? (n / total) * 100 : 0) + "%" }}
               />
             ))}
           </div>
           <dl>
             {outcomes.map(([k, n]) => (
-              <Fact key={k} label={k} value={n} />
+              <Fact key={k} label={k} value={n ?? t("Unavailable", "不可用")} />
             ))}
             <Fact label={t("Cache served", "缓存返回")} value={bytes(m.cache_served_bytes)} />
             <Fact label={t("Origin body", "回源正文")} value={bytes(m.origin_body_bytes)} />

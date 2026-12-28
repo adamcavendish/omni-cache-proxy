@@ -39,6 +39,7 @@ max_concurrent_fill_bytes = 536870912 # 512 MiB
 [routes.crates_io.default]
 upstream_index_url = "https://index.crates.io/"
 upstream_download_url = "https://static.crates.io/crates"
+# allowed_redirect_hosts = [] # Extra .crate CDN hosts for this route only
 revalidate_after_secs = 60
 metadata_retention_ttl_secs = 86400
 artifact_retention_ttl_secs = 2592000
@@ -80,6 +81,7 @@ allowed_redirect_hosts = [
   "codeload.github.com",
 ]
 allow_url_shortcut = true
+# allow_archive_prefix = false # /prefix/https://github.com/owner/repo/archive/ref.tar.gz
 allowed_shortcut_hosts = ["github.com", "raw.githubusercontent.com", "api.github.com"]
 revalidate_after_secs = 0
 metadata_retention_ttl_secs = 86400

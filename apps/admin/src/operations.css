@@ -29,3 +29,9 @@
 .ops .fields label:last-child {
   flex-grow: 2;
 }
+.ops .s3 {
+  background: var(--muted);
+}
+.ops .s4 {
+  background: var(--bad);
+}

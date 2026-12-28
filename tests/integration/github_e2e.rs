@@ -219,7 +219,23 @@ async fn origin_archive_zip(State(st): State<MockGitHubOrigin>) -> Response {
         .into_response()
 }
 
-async fn origin_archive_tgz(State(st): State<MockGitHubOrigin>) -> Response {
+async fn origin_archive_tgz(State(st): State<MockGitHubOrigin>, headers: HeaderMap) -> Response {
+    if headers.contains_key(http::header::AUTHORIZATION) {
+        return (StatusCode::OK, "private archive").into_response();
+    }
+    if st.repo_private.load(Ordering::SeqCst) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if headers
+        .get(http::header::IF_NONE_MATCH)
+        .is_some_and(|tag| tag == "\"tgz-1\"")
+    {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [(http::header::ETAG, "\"tgz-1\"")],
+        )
+            .into_response();
+    }
     (
         StatusCode::OK,
         [(
@@ -493,6 +509,7 @@ async fn spawn_github_replica(
             upstream_raw_base_url: format!("http://{origin_addr}/raw"),
             allowed_redirect_hosts: vec!["127.0.0.1".into()],
             allow_url_shortcut: true,
+            allow_archive_prefix: true,
             allowed_shortcut_hosts: vec!["raw.githubusercontent.com".into(), "github.com".into()],
             revalidate_after_secs: 60,
             metadata_retention_ttl_secs: 3600,
@@ -500,6 +517,13 @@ async fn spawn_github_replica(
             allow_private_upstream: true,
         },
     );
+
+    let mut disabled = github_routes["default"].clone();
+    disabled.allow_archive_prefix = false;
+    github_routes.insert("disabled".into(), disabled);
+    let mut unlisted = github_routes["default"].clone();
+    unlisted.allowed_shortcut_hosts = vec!["raw.githubusercontent.com".into()];
+    github_routes.insert("unlisted".into(), unlisted);
 
     let data_bind: SocketAddr = match public_port_override {
         Some(p) => format!("127.0.0.1:{p}").parse().unwrap(),
@@ -560,6 +584,96 @@ async fn spawn_github_replica(
     spawn_replica_with_keys(&cfg, store, clock, tokens, signing_keys)
         .await
         .expect("spawn GitHub replica")
+}
+
+#[tokio::test]
+async fn archive_prefix_preserves_head_and_isolates_private_redirects() {
+    let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_addr = web.local_addr().unwrap();
+    let cdn = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_addr = cdn.local_addr().unwrap();
+    let redirect = get(move |headers: HeaderMap| async move {
+        let private = headers.contains_key(http::header::AUTHORIZATION)
+            && headers.contains_key(http::header::COOKIE);
+        axum::response::Redirect::temporary(&format!("http://{cdn_addr}/archive/{private}"))
+    });
+    let app = Router::new().route("/web/org/repo/archive/main.zip", redirect);
+    tokio::spawn(async move { axum::serve(web, app).await.unwrap() });
+    let app = Router::new().route(
+        "/archive/{private}",
+        get(
+            |AxumPath(private): AxumPath<bool>, headers: HeaderMap| async move {
+                if headers.contains_key(http::header::AUTHORIZATION)
+                    || headers.contains_key(http::header::COOKIE)
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                let body = if private { "private" } else { "public" };
+                ([(http::header::ETAG, r#""archive""#)], body).into_response()
+            },
+        ),
+    );
+    tokio::spawn(async move { axum::serve(cdn, app).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = InMemoryObjectStore::new();
+    let replica = spawn_github_replica(
+        web_addr,
+        store.clone(),
+        Arc::new(MockClock::new(1_797_600_000)),
+        tmp.path(),
+        Arc::new(SigningKeyRing {
+            active_kid: "k1".into(),
+            keys: BTreeMap::from([("k1".into(), b"github-lfs-key-gen-1".to_vec())]),
+        }),
+        None,
+    )
+    .await;
+    let client =
+        build_upstream_client(true, Duration::from_secs(5), Duration::from_secs(10)).unwrap();
+    let url = format!(
+        "http://{}/github/default/prefix/https://github.com/org/repo/archive/main.zip",
+        replica.data_plane_addr
+    );
+    let before = (
+        store.conditional_get_count(),
+        store.physical_object_count("").await,
+        store.total_physical_bytes("").await,
+    );
+    let private = client
+        .get(&url)
+        .unwrap()
+        .header(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer fixture"),
+        )
+        .header(
+            http::header::COOKIE,
+            HeaderValue::from_static("session=fixture"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(private.status(), StatusCode::OK);
+    assert_eq!(private.headers()["x-ocp-cache"], "private-pass-through");
+    assert_eq!(private.bytes().await.unwrap(), "private");
+    let bytes = replica.metrics.snapshot().origin_body_bytes;
+    let head = client.head(&url).unwrap().send().await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()["content-length"], "6");
+    assert!(head.bytes().await.unwrap().is_empty());
+    assert_eq!(replica.metrics.snapshot().origin_body_bytes, bytes);
+    assert_eq!(
+        (
+            store.conditional_get_count(),
+            store.physical_object_count("").await,
+            store.total_physical_bytes("").await
+        ),
+        before
+    );
+    let get = client.get(&url).unwrap().send().await.unwrap();
+    assert_eq!(get.headers()["x-ocp-cache"], "origin-fill");
+    assert_eq!(get.bytes().await.unwrap(), "public");
+    replica.abort();
 }
 
 async fn run_github_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
@@ -669,6 +783,66 @@ async fn run_github_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(r_tgz.bytes().await.unwrap(), origin.tgz_bytes);
+
+    // The opt-in archive prefix must share /web/ revalidation and privacy rules.
+    let base = format!("http://{}/github", replica_a.data_plane_addr);
+    let archive = "https://github.com/org/repo/archive/main.tar.gz";
+    let url = format!("{base}/default/prefix/{archive}");
+    let response = client.get(&url).unwrap().send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-ocp-cache"], "revalidated-hit");
+    assert_eq!(response.bytes().await.unwrap(), origin.tgz_bytes);
+    for path in [
+        "http://github.com/org/repo/archive/main.tar.gz",
+        "https:/github.com/org/repo/archive/main.tar.gz",
+        "https://example.org/org/repo/archive/main.tar.gz",
+        "https://github.com/org/repo/releases/download/v1/app.tgz",
+        "https://github.com/org/repo/archive/main.tar.gz?download=1",
+    ] {
+        let bad = client
+            .get(&format!("{base}/default/prefix/{path}"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    for (route, code) in [("disabled", 404), ("unlisted", 403)] {
+        let bad = client
+            .get(&format!("{base}/{route}/prefix/{archive}"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), code, "{route}");
+    }
+    let write = client.post(&url).unwrap().send().await.unwrap();
+    assert_eq!(write.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let old = client
+        .get(&format!("{base}/default/url/{archive}"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.status(), StatusCode::NOT_FOUND);
+    origin.repo_private.store(true, Ordering::SeqCst);
+    let private = client
+        .get(&url)
+        .unwrap()
+        .header(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer fixture"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(private.headers()["x-ocp-cache"], "private-pass-through");
+    assert_eq!(private.bytes().await.unwrap(), "private archive");
+    assert_eq!(
+        client.get(&url).unwrap().send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    origin.repo_private.store(false, Ordering::SeqCst);
 
     // 3. Raw files & repo visibility flip to private:
     let raw1 = client
