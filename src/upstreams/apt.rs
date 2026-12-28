@@ -24,6 +24,7 @@ use crate::upstreams::apt_verify::{
     AptKeyring, PackageDigest, PackagesCompression, VerifiedRelease, parse_packages_bounded,
     verify_inrelease,
 };
+use crate::upstreams::common::DEFAULT_PROXY_USER_AGENT;
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::http_cache::{
     CacheControl, can_reuse_without_revalidation, client_if_none_match_matches,
@@ -203,8 +204,11 @@ impl AptAdapter {
             if !port_compatible {
                 continue;
             }
+            // Match a complete repository path, e.g. /debian/ and /debian-security/.
             let base_prefix = base.path().trim_end_matches('/');
-            if let Some(rest) = req_path.strip_prefix(base_prefix) {
+            if let Some(rest) = req_path.strip_prefix(base_prefix)
+                && rest.starts_with('/')
+            {
                 let rel = rest.trim_start_matches('/');
                 if !rel.is_empty() && !rel.contains("..") {
                     return Some((route_id.clone(), rel.to_owned()));
@@ -1196,7 +1200,7 @@ impl AptAdapter {
             allowed_hosts.push(h.to_ascii_lowercase());
         }
 
-        for _hop in 0..=MAX_REDIRECT_HOPS {
+        for hop in 0..=MAX_REDIRECT_HOPS {
             let mut policy = TargetPolicy::default_http_https(
                 allowed_hosts.clone(),
                 route.allow_private_upstream,
@@ -1214,7 +1218,11 @@ impl AptAdapter {
                 .client_for(route)
                 .get(target.url.as_str())
                 .map_err(|e| e.to_string())?
-                .force_addr(target.peer_addr);
+                .force_addr(target.peer_addr)
+                .header(
+                    http::header::USER_AGENT,
+                    HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
+                );
             for (name, val) in extra_headers {
                 req = req.header(name.clone(), val.clone());
             }
@@ -1223,6 +1231,12 @@ impl AptAdapter {
                 .send()
                 .await
                 .map_err(|e| format!("APT upstream fetch failed: {e}"))?;
+            tracing::debug!(
+                surface = "apt",
+                hop,
+                status = resp.status().as_u16(),
+                "origin response"
+            );
 
             if resp.status().is_redirection()
                 && let Some(loc) = resp
