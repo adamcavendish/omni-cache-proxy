@@ -240,6 +240,7 @@ async fn spawn_ci_replica(
     crates_io.insert(
         "default".into(),
         CratesIoRouteConfig {
+            allowed_redirect_hosts: vec![],
             upstream_index_url: format!("http://{origin_addr}/index/"),
             upstream_download_url: format!("http://{origin_addr}/dl"),
             revalidate_after_secs: 60,

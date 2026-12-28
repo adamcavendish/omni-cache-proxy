@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { Operations } from "./Operations";
 import { resourceType } from "./i18n";
 import { createClient } from "./client";
 import { clients, bytes, duration, ecosystems, resources } from "./model";
@@ -10,6 +13,23 @@ import { identity } from "./cache/identity";
 
 const en = (text: string) => text;
 const gh = sample.routes.find((r) => r.ecosystem === "github")!;
+it("distinguishes unavailable npm error counts from a measured zero", () => {
+  const render = (metrics: typeof sample.metrics) =>
+    renderToStaticMarkup(
+      createElement(Operations, {
+        data: { ...sample, metrics },
+        client: createClient(""),
+        reload: vi.fn(),
+        eco: "npm",
+        id: "default",
+      }),
+    );
+  const previous = { ...sample.metrics };
+  delete previous.npm_errors;
+  expect(render(previous)).toContain("npm errors</dt><dd>Unavailable</dd>");
+  expect(render({ ...previous, npm_errors: 0 })).toContain("npm errors</dt><dd>0</dd>");
+});
+
 describe("Client instructions", () => {
   it("covers all 20 configured ecosystems", () => {
     expect(ecosystems.length).toBe(20);
@@ -60,6 +80,19 @@ describe("Client instructions", () => {
     "https://github.com/o/r/archive/test'file",
   ])("does not generate an unsafe GitHub command for %s", (input) => {
     expect(github(input, gh)).toBeNull();
+  });
+  it("offers a full GitHub archive prefix only when the route allows it", () => {
+    const enabled = { ...gh, details: { ...gh.details, allow_archive_prefix: true } };
+    expect(recipes(gh, sample, en)).toHaveLength(1);
+    expect(
+      recipes({ ...enabled, details: { allow_archive_prefix: true } }, sample, en),
+    ).toHaveLength(1);
+    const options = recipes(enabled, sample, en);
+    expect(options).toHaveLength(2);
+    expect(options[1].generate({})!.code).toBe(
+      `export ASCEND_GITHUB_MIRROR_URLS='${gh.endpoint}prefix/'`,
+    );
+    expect(options[1].generate({})!.verify).toContain("/prefix/https://github.com/");
   });
   it("uses functional prefixes and honors shortcut allowlists", () => {
     for (const [input, expected] of [

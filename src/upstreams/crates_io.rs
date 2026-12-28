@@ -23,6 +23,9 @@ use crate::cache::ledger::ObjectEnvelopeMeta;
 use crate::cache::spool::{SpoolError, SpoolManager};
 use crate::config::CratesIoRouteConfig;
 use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
+use crate::upstreams::common::{
+    build_target_policy, cached_archive_head, forwarded_archive_head, send_read_following_redirects,
+};
 use crate::upstreams::http_cache::{
     CacheControl, can_reuse_without_revalidation, client_if_none_match_matches,
     extract_validator_summary, has_vary_star, try_serve_cached_range,
@@ -183,7 +186,7 @@ impl CratesIoAdapter {
             self.metrics
                 .cargo_crate_requests
                 .fetch_add(1, Ordering::Relaxed);
-            self.handle_crate_download(route_id, route, crate_rest, client_headers)
+            self.handle_crate_download(route_id, route, crate_rest, method, client_headers)
                 .await
         } else {
             ProxyHttpResponse::text_error(StatusCode::NOT_FOUND, "unknown crates.io path")
@@ -282,6 +285,11 @@ impl CratesIoAdapter {
             }
         };
 
+        tracing::debug!(
+            surface = "cargo_config",
+            status = resp.status().as_u16(),
+            "origin response"
+        );
         let status = resp.status();
         let resp_headers = resp.headers().clone();
 
@@ -550,6 +558,11 @@ impl CratesIoAdapter {
             .send()
             .await
             .map_err(|e| format!("upstream index request failed: {e}"))?;
+        tracing::debug!(
+            surface = "cargo_index",
+            status = resp.status().as_u16(),
+            "origin response"
+        );
         let status = resp.status();
         let resp_headers = resp.headers().clone();
 
@@ -751,6 +764,7 @@ impl CratesIoAdapter {
         route_id: &str,
         route: &CratesIoRouteConfig,
         crate_rest: &str,
+        method: &Method,
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
         // Expect `{crate}/{version}/download`
@@ -796,6 +810,10 @@ impl CratesIoAdapter {
         if let Some(ref key) = archive_key
             && let LookupResult::Hit(entry) = self.cache.lookup(key).await
         {
+            if *method == Method::HEAD {
+                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                return cached_archive_head(&entry, "application/gzip");
+            }
             if let Some((resp, served)) = try_serve_cached_range(
                 &self.cache,
                 key,
@@ -846,13 +864,17 @@ impl CratesIoAdapter {
             route.upstream_download_url.trim_end_matches('/')
         );
         let upstream_resp = match self
-            .fetch_download_with_redirects(&initial_url, route)
+            .fetch_download_with_redirects(&initial_url, route, method)
             .await
         {
             Ok(r) => r,
             Err(msg) => return ProxyHttpResponse::text_error(StatusCode::BAD_GATEWAY, &msg),
         };
 
+        if *method == Method::HEAD {
+            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            return forwarded_archive_head(&upstream_resp);
+        }
         if upstream_resp.status() != StatusCode::OK {
             let status = upstream_resp.status();
             let body = upstream_resp.bytes().await.unwrap_or_default();
@@ -1011,60 +1033,31 @@ impl CratesIoAdapter {
         &self,
         initial_url: &str,
         route: &CratesIoRouteConfig,
+        method: &Method,
     ) -> Result<aioduct::Response, String> {
-        let mut current_url = initial_url.to_owned();
-        let mut allowed_hosts = Vec::new();
-        if let Ok(u) = Url::parse(&route.upstream_download_url)
-            && let Some(h) = u.host_str()
-        {
-            allowed_hosts.push(h.to_ascii_lowercase());
+        let mut policy = build_target_policy(
+            &route.upstream_download_url,
+            &route.allowed_redirect_hosts,
+            route.allow_private_upstream,
+        )?;
+        let index = Url::parse(&route.upstream_index_url).map_err(|e| e.to_string())?;
+        if let Some(host) = index.host_str() {
+            policy.allowed_hosts.push(host.to_owned());
         }
-        if let Ok(u) = Url::parse(&route.upstream_index_url)
-            && let Some(h) = u.host_str()
-        {
-            allowed_hosts.push(h.to_ascii_lowercase());
+        if let Some(port) = index.port() {
+            policy.allowed_ports.push(port);
         }
-
-        for _hop in 0..=MAX_REDIRECT_HOPS {
-            let mut policy = TargetPolicy::default_http_https(
-                allowed_hosts.clone(),
-                route.allow_private_upstream,
-            );
-            if let Ok(u) = Url::parse(&current_url)
-                && let Some(port) = u.port()
-            {
-                policy.allowed_ports.push(port);
-            }
-            let target = ApprovedTarget::approve(&current_url, &policy)
-                .await
-                .map_err(|e| format!("download target rejected: {e}"))?;
-
-            let resp = self
-                .client_for(route)
-                .get(target.url.as_str())
-                .map_err(|e| e.to_string())?
-                .force_addr(target.peer_addr)
-                .send()
-                .await
-                .map_err(|e| format!("upstream crate download failed: {e}"))?;
-
-            if resp.status().is_redirection()
-                && let Some(loc) = resp
-                    .headers()
-                    .get(http::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-            {
-                let next = target
-                    .url
-                    .join(loc)
-                    .map_err(|e| format!("invalid redirect location: {e}"))?;
-                current_url = next.into();
-                continue;
-            }
-            return Ok(resp);
-        }
-
-        Err("exceeded maximum redirect hops".into())
+        send_read_following_redirects(
+            self.client_for(route),
+            method,
+            initial_url,
+            &policy,
+            &HeaderMap::new(),
+            MAX_REDIRECT_HOPS,
+            None,
+            "download",
+        )
+        .await
     }
 
     async fn lookup_trusted_cksum(

@@ -137,6 +137,20 @@ impl GitHubAdapter {
                 self.handle_web(route_id, route, &remainder, method, query, client_headers)
                     .await
             }
+            GitHubSurface::ArchivePrefix { path } => {
+                if !route.allow_archive_prefix || query.is_some() {
+                    return text_error(StatusCode::NOT_FOUND, "unknown proxy route");
+                }
+                if !route
+                    .allowed_shortcut_hosts
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case("github.com"))
+                {
+                    return text_error(StatusCode::FORBIDDEN, "GitHub archive host is not allowed");
+                }
+                self.handle_web(route_id, route, &path, method, None, client_headers)
+                    .await
+            }
             GitHubSurface::UrlShortcut { host, path } => {
                 self.handle_url_shortcut(
                     route_id,
@@ -562,7 +576,13 @@ impl GitHubAdapter {
             }
         }
         let resp = match self
-            .fetch_following_allowed_redirects(route, &action.download_href, &action_headers, false)
+            .fetch_following_allowed_redirects(
+                route,
+                &Method::GET,
+                &action.download_href,
+                &action_headers,
+                false,
+            )
             .await
         {
             Ok((r, _final_url)) => r,
@@ -1018,19 +1038,23 @@ impl GitHubAdapter {
             .github_web_requests
             .fetch_add(1, Ordering::Relaxed);
 
-        // Early credential gate: authenticated requests NEVER touch shared cache!
-        if has_client_credentials(client_headers) {
-            self.metrics
-                .github_private_pass_through
-                .fetch_add(1, Ordering::Relaxed);
+        // A HEAD must follow the same redirects without downloading or publishing a body.
+        let private = has_client_credentials(client_headers);
+        if private || *method == Method::HEAD {
+            let marker = if private {
+                self.metrics
+                    .github_private_pass_through
+                    .fetch_add(1, Ordering::Relaxed);
+                "private-pass-through"
+            } else {
+                "pass-through"
+            };
             self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
             let mut resp = self
                 .fetch_following_allowed_redirects_raw(route, method, upstream_url, client_headers)
                 .await;
-            resp.headers.insert(
-                HeaderName::from_static("x-ocp-cache"),
-                HeaderValue::from_static("private-pass-through"),
-            );
+            resp.headers
+                .insert("x-ocp-cache", HeaderValue::from_static(marker));
             return resp;
         }
 
@@ -1048,7 +1072,7 @@ impl GitHubAdapter {
             .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
 
         let mut final_resp = None;
-        for _hop in 0..=MAX_REDIRECT_HOPS {
+        for hop in 0..=MAX_REDIRECT_HOPS {
             let cur_parsed = match Url::parse(&current_url) {
                 Ok(u) => u,
                 Err(e) => return text_error(StatusCode::BAD_GATEWAY, &format!("invalid URL: {e}")),
@@ -1106,6 +1130,12 @@ impl GitHubAdapter {
                 Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
             };
 
+            tracing::debug!(
+                surface = "github_web",
+                hop,
+                status = resp.status().as_u16(),
+                "origin response"
+            );
             if resp.status().is_redirection()
                 && let Some(loc) = resp
                     .headers()
@@ -1185,7 +1215,13 @@ impl GitHubAdapter {
         }
 
         let resp = match self
-            .fetch_following_allowed_redirects(route, upstream_url, &req_headers, false)
+            .fetch_following_allowed_redirects(
+                route,
+                &Method::GET,
+                upstream_url,
+                &req_headers,
+                false,
+            )
             .await
         {
             Ok((r, _)) => r,
@@ -1466,40 +1502,27 @@ impl GitHubAdapter {
     async fn fetch_following_allowed_redirects(
         &self,
         route: &GitHubRouteConfig,
+        method: &Method,
         start_url: &str,
         headers: &HeaderMap,
         allow_auth_on_first_origin: bool,
     ) -> Result<(aioduct::Response, String), String> {
         let mut current_url = start_url.to_owned();
-        let initial_host = Url::parse(start_url)
-            .ok()
-            .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
+        let mut hop_headers = headers.clone();
+        hop_headers.remove(http::header::PROXY_AUTHORIZATION);
+        hop_headers
+            .entry(http::header::USER_AGENT)
+            .or_insert(HeaderValue::from_static("omni-cache-proxy/0.1"));
+        if !allow_auth_on_first_origin {
+            hop_headers.remove(http::header::AUTHORIZATION);
+            hop_headers.remove(http::header::COOKIE);
+        }
 
         for _ in 0..=MAX_REDIRECT_HOPS {
             let cur_parsed =
                 Url::parse(&current_url).map_err(|e| format!("invalid redirect URL: {e}"))?;
-            let same_origin = initial_host.as_deref()
-                == cur_parsed
-                    .host_str()
-                    .map(|s| s.to_ascii_lowercase())
-                    .as_deref();
-
-            // Strip Authorization/Cookie if redirecting across origins (e.g. github.com -> CDN)!
-            let mut hop_headers = headers.clone();
-            if !(allow_auth_on_first_origin && same_origin) {
-                hop_headers.remove(http::header::AUTHORIZATION);
-                hop_headers.remove(http::header::COOKIE);
-            }
-            hop_headers.remove(http::header::PROXY_AUTHORIZATION);
-
             let resp = self
-                .send_single_hop(
-                    route,
-                    &Method::GET,
-                    &current_url,
-                    &hop_headers,
-                    Bytes::new(),
-                )
+                .send_single_hop(route, method, &current_url, &hop_headers, Bytes::new())
                 .await?;
             if resp.status().is_redirection()
                 && let Some(loc) = resp
@@ -1510,6 +1533,11 @@ impl GitHubAdapter {
                 let next = cur_parsed
                     .join(loc)
                     .map_err(|e| format!("invalid redirect Location: {e}"))?;
+                // Strip credentials permanently once any hop changes scheme, host or port.
+                if cur_parsed.origin() != next.origin() {
+                    hop_headers.remove(http::header::AUTHORIZATION);
+                    hop_headers.remove(http::header::COOKIE);
+                }
                 current_url = next.into();
                 continue;
             }
@@ -1526,7 +1554,7 @@ impl GitHubAdapter {
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
         let resp = match self
-            .fetch_following_allowed_redirects(route, start_url, client_headers, true)
+            .fetch_following_allowed_redirects(route, method, start_url, client_headers, true)
             .await
         {
             Ok((r, _)) => r,
@@ -1544,7 +1572,9 @@ impl GitHubAdapter {
 
         let mut headers = HeaderMap::new();
         for (name, val) in &resp_headers {
-            if !is_hop_by_hop_or_host(name) && *name != http::header::CONTENT_LENGTH {
+            if !is_hop_by_hop_or_host(name)
+                && (*method == Method::HEAD || *name != http::header::CONTENT_LENGTH)
+            {
                 headers.insert(name.clone(), val.clone());
             }
         }

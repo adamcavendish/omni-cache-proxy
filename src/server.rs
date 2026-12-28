@@ -539,10 +539,20 @@ async fn handle_apt_forward_request(
     http::Response::from_parts(parts, Full::new(body))
 }
 
-fn into_axum_response(proxy_resp: ProxyHttpResponse) -> Response {
+fn into_axum_response(method: &Method, proxy_resp: ProxyHttpResponse) -> Response {
     let http_resp = proxy_resp.into_http_response();
     let (parts, body) = http_resp.into_parts();
-    Response::from_parts(parts, Body::from(body))
+    let body = if *method == Method::HEAD
+        && body.is_empty()
+        && !parts.headers.contains_key(http::header::CONTENT_LENGTH)
+    {
+        // Axum infers Content-Length from the body size hint. An empty HEAD
+        // body says nothing about the size of the corresponding GET.
+        Body::from_stream(Body::empty().into_data_stream())
+    } else {
+        Body::from(body)
+    };
+    Response::from_parts(parts, body)
 }
 
 async fn read_post_body(method: &Method, req: Request<Body>) -> Result<Bytes, Response> {
@@ -777,5 +787,5 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
         Err(_) => return (StatusCode::NOT_FOUND, "unknown proxy route").into_response(),
     };
 
-    into_axum_response(proxy_resp)
+    into_axum_response(&method, proxy_resp)
 }

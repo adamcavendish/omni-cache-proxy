@@ -97,6 +97,7 @@ impl AdminState {
             };
         }
         add!(crates_io, id, r, sparse_registry_url, upstream_index_url, {
+            "allowed_redirect_hosts": r.allowed_redirect_hosts,
         });
         add!(pypi, id, r, simple_index_url, upstream_simple_url, {
             "allowed_file_hosts": r.allowed_file_hosts,
@@ -112,6 +113,7 @@ impl AdminState {
             {
                 "allowed_redirect_hosts": r.allowed_redirect_hosts,
                 "allow_url_shortcut": r.allow_url_shortcut,
+                "allow_archive_prefix": r.allow_archive_prefix,
                 "allowed_shortcut_hosts": r.allowed_shortcut_hosts,
             }
         );

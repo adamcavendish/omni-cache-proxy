@@ -185,8 +185,8 @@ function defaults(r: Route, data: Summary, t: Text): Recipe[] {
       }
       return choices;
     }
-    case "github":
-      return [
+    case "github": {
+      const choices = [
         basic(
           "Git / LFS · Raw · API · Releases",
           t(
@@ -204,6 +204,31 @@ function defaults(r: Route, data: Summary, t: Text): Recipe[] {
           (v) => github(v.url, r),
         ),
       ];
+      const hosts = r.details.allowed_shortcut_hosts;
+      if (
+        r.details.allow_archive_prefix === true &&
+        Array.isArray(hosts) &&
+        hosts.some((h) => typeof h === "string" && h.toLowerCase() === "github.com")
+      ) {
+        choices.push(
+          basic(
+            t("Archive prefix", "归档前缀"),
+            t(
+              "Use this prefix when a build appends a full GitHub archive URL. Keep the trailing slash and configure any reverse proxy to preserve both slashes in https://.",
+              "适用于在前缀后拼接完整 GitHub 归档地址的构建工具。保留前缀末尾的斜线，并确保反向代理保留 https:// 中的双斜线。",
+            ),
+            [],
+            () => ({
+              code: `export ASCEND_GITHUB_MIRROR_URLS='${url}prefix/'`,
+              verify: check(
+                `${url}prefix/https://github.com/octocat/Hello-World/archive/refs/heads/master.tar.gz`,
+              ),
+            }),
+          ),
+        );
+      }
+      return choices;
+    }
     case "go_proxy":
       return [
         basic(

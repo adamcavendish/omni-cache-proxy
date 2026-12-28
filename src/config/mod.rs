@@ -312,6 +312,31 @@ mod tests {
     }
 
     #[test]
+    fn cargo_redirect_hosts_are_optional_and_must_be_bare_hosts() {
+        let mut cfg = Config::from_toml_str(EXAMPLE_CONFIG).unwrap();
+        assert!(!cfg.routes.github["default"].allow_archive_prefix);
+        assert!(
+            cfg.routes.crates_io["default"]
+                .allowed_redirect_hosts
+                .is_empty()
+        );
+        for host in [
+            "",
+            "*.example.org",
+            "https://cdn.example.org",
+            "host:9000",
+            "x@y",
+        ] {
+            cfg.routes
+                .crates_io
+                .get_mut("default")
+                .unwrap()
+                .allowed_redirect_hosts = vec![host.into()];
+            assert!(cfg.validate().is_err(), "{host}");
+        }
+    }
+
+    #[test]
     fn reject_embedded_github_credentials_or_signed_urls() {
         for url in [
             "https://example.com/?token=private",

@@ -8,7 +8,7 @@ Stateless, multi-replica software distribution cache and forwarding proxy writte
   - **crates.io** (`/cargo/<route>/index/`): Cargo sparse index + per-replica `config.json` `dl` rewriting + SHA-256 verified `.crate` caching.
   - **PyPI** (`/pypi/<route>/simple/`): PEP 503 HTML & PEP 691 JSON `Vary: Accept` separation, PEP 658/714 `.metadata` sidecars, and HMAC-SHA256 sealed path-segment file tokens (`/pypi/<route>/files/<sealed_token>/<filename>`) with dual-key `kid` rotation.
   - **APT** (`/apt/<route>/` & dedicated `listeners.apt_forward`): Dual-mode Debian/Ubuntu caching (Rewrite URL + HTTP forward-proxy absolute-form with optional `Proxy-Authorization` stripping + controlled HTTPS `CONNECT` pass-through), pure-Rust OpenPGP `InRelease` signature & `Valid-Until` verification, bounded streaming `Packages` parsing (plain/gzip/xz/zstd, anti-decompression-bomb), and forced `0s` revalidation for security routes.
-  - **GitHub Proxy** (`/github/<route>/{git,api,raw,web,url,lfs-obj}`): Smart HTTP Git (`info/refs` & `git-upload-pack` pass-through; `git-receive-pack` blocked `403`), encrypted+HMAC sealed Git LFS actions with `kid` rotation, live visibility revalidation on Release/Archive/Raw/REST, pagination `Link` rewriting, allowlisted scheme-free `/url/<host>/<path>`, and strict early credential isolation (`Authorization`/`Cookie` -> `private-pass-through`).
+  - **GitHub Proxy** (`/github/<route>/{git,api,raw,web,url,prefix,lfs-obj}`): Smart HTTP Git (`info/refs` & `git-upload-pack` pass-through; `git-receive-pack` blocked `403`), encrypted+HMAC sealed Git LFS actions with `kid` rotation, live visibility revalidation on Release/Archive/Raw/REST, pagination `Link` rewriting, allowlisted scheme-free `/url/<host>/<path>`, and strict early credential isolation (`Authorization`/`Cookie` -> `private-pass-through`).
   - **Go Module Proxy** (`/go/<route>/`): GOPROXY protocol (`/@v/list`, `/@latest`, `/@v/<ver>.{info,mod,zip}`), JSON & ZIP magic validation, optional `sumdb` pass-through.
   - **npm Registry** (`/npm/<route>/`): Packument `Vary: Accept` separation (corgi vs full), `dist.tarball` rewriting, and SRI `sha512` / `shasum` `sha1` verification on tarballs.
   - **Alpine APK** (`/apk/<route>/`): Signed `APKINDEX.tar.gz` parsing (bounded anti-bomb caps) and `.apk` checksum verification.
@@ -199,6 +199,82 @@ A refresh accepts an optional `Idempotency-Key` (1–256 bytes). Reusing a key w
     -H "Content-Type: application/json" \
     -d '{"ecosystem":"crates_io","route_id":"default","resources":["serde","tokio"]}'
   ```
+
+### Cargo mirrors with download redirects
+
+A sparse registry can serve the index itself and redirect crate downloads to
+one or more CDNs. For example, this route allows both hops observed on SJTUG.
+
+```toml
+[routes.crates_io.sjtug]
+upstream_index_url = "https://mirror.sjtu.edu.cn/crates.io-index/"
+upstream_download_url = "https://mirror.sjtu.edu.cn/crates.io/crates"
+allowed_redirect_hosts = ["ftp.sjtu.edu.cn", "s3.jcloud.sjtu.edu.cn"]
+revalidate_after_secs = 60
+metadata_retention_ttl_secs = 86400
+artifact_retention_ttl_secs = 2592000
+```
+
+Use `sparse+https://cache.internal.example.com/cargo/sjtug/index/` in Cargo.
+The extra host list defaults to empty and applies only to crate downloads.
+Every hop must match an index, download or listed host. Permitted ports are
+80, 443 and ports explicitly configured on the two base URLs. Each hop still
+undergoes address checks. The sparse index supplies the trusted checksum.
+For Cargo and npm archive HEAD requests, the proxy returns the stored
+length on a hit or follows redirects using HEAD on a miss. Neither path
+downloads or publishes an archive body.
+
+### GitHub archive mirror prefixes
+
+For clients that concatenate a mirror prefix with a full URL, set
+`allow_archive_prefix = true` and include `"github.com"` in
+`allowed_shortcut_hosts` on the GitHub route. For example, before configuring
+a Mooncake build, run
+
+```sh
+export ASCEND_GITHUB_MIRROR_URLS='https://cache.internal.example.com/github/default/prefix/'
+```
+
+Keep the trailing slash. The data listener must receive the literal
+`/prefix/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz` or
+`.zip` path. Intermediaries must preserve repeated slashes. Use GET or HEAD,
+without query parameters or credentials in the URL. The prefix supports simple
+refs made of letters, digits, dots, underscores, plus signs, hyphens and slashes.
+It shares the web route's cache, redirect checks, credential isolation and live
+visibility checks. A HEAD follows redirects without filling the archive
+cache. A change of scheme, host or port strips credentials for the rest
+of the redirect chain. The prefix is disabled by default. The independent
+`allow_url_shortcut` setting still controls scheme-free `/url/<host>/<path>`.
+
+Upgrade all replicas before adding either new configuration field. Older
+binaries reject unknown fields. Remove them before rolling back.
+
+### npm metadata, provenance and counters
+
+A locked install can request a tarball before its package metadata. If the
+registry returns 429 or 503 during the metadata lookup, the client receives
+that status and a valid `Retry-After` when provided. Missing packages and
+files return 404. If the registry metadata is incomplete and the proxy
+cannot establish whether the file exists, it returns 502. Failed lookups
+stop before the tarball download.
+
+GET and HEAD on `/npm/<route>/-/npm/v1/attestations/<package>@<version>`
+use the configured registry, including for scoped package names. The proxy
+forwards the attestation response without shared storage or signature
+verification. A registry 404 stays a 404. Write methods remain blocked.
+
+For npm, `ocp_requests_total` counts one outcome per completed, recognized
+client read. The `error` outcome currently covers npm 4xx/5xx responses only.
+The bundled hit-rate panels count direct and revalidated hits over those
+hits plus full fetches. Pass-through requests and errors are excluded.
+A metadata response that cannot be published counts as pass-through.
+A manual refresh reports failure if either metadata variant cannot be
+published or revalidated.
+`ocp_npm_origin_operations_total` (by `packument`, `tarball` or `attestations`)
+tracks logical upstream attempts separately, including internal metadata
+reads and manual refreshes. A redirect chain counts once. A cold tarball
+followed by a direct hit can therefore produce two upstream operations,
+two client outcomes and a 50% hit rate.
 
 ## Testing
 

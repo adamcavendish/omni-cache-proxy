@@ -10,11 +10,11 @@ use aioduct::TokioClient;
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http::header::HeaderName;
-use http::{HeaderMap, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::cache::ledger::ValidatorSummary;
+use crate::cache::ledger::{PublishedEntry, ValidatorSummary};
 use crate::transport::{ApprovedTarget, TargetPolicy};
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::http_cache::extract_validator_summary;
@@ -68,15 +68,43 @@ pub async fn send_get_following_redirects(
     default_user_agent: Option<&'static str>,
     label: &str,
 ) -> Result<aioduct::Response, String> {
+    send_read_following_redirects(
+        client,
+        &Method::GET,
+        initial_url,
+        policy,
+        extra_headers,
+        max_redirect_hops,
+        default_user_agent,
+        label,
+    )
+    .await
+}
+
+/// Keep HEAD on every hop, using the same destination and header rules as GET.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn send_read_following_redirects(
+    client: &TokioClient,
+    method: &Method,
+    initial_url: &str,
+    policy: &TargetPolicy,
+    extra_headers: &HeaderMap,
+    max_redirect_hops: usize,
+    default_user_agent: Option<&'static str>,
+    label: &str,
+) -> Result<aioduct::Response, String> {
     let mut current_url = initial_url.to_owned();
     for hop in 0..=max_redirect_hops {
         let target = ApprovedTarget::approve(&current_url, policy)
             .await
             .map_err(|e| format!("{label} target rejected: {e}"))?;
-        let mut req = client
-            .get(target.url.as_str())
-            .map_err(|e| format!("{label} request build failed: {e}"))?
-            .force_addr(target.peer_addr);
+        let mut req = match *method {
+            Method::HEAD => client.head(target.url.as_str()),
+            Method::GET => client.get(target.url.as_str()),
+            _ => return Err(format!("unsupported {label} method {method}")),
+        }
+        .map_err(|e| format!("{label} request build failed: {e}"))?
+        .force_addr(target.peer_addr);
         if let Some(ua) = default_user_agent
             && (hop > 0 || !extra_headers.contains_key(http::header::USER_AGENT))
         {
@@ -91,6 +119,12 @@ pub async fn send_get_following_redirects(
             .send()
             .await
             .map_err(|e| format!("{label} upstream request failed: {e}"))?;
+        tracing::debug!(
+            surface = label,
+            hop,
+            status = resp.status().as_u16(),
+            "origin response"
+        );
         if resp.status().is_redirection()
             && let Some(loc) = resp
                 .headers()
@@ -103,13 +137,77 @@ pub async fn send_get_following_redirects(
             let next = target
                 .url
                 .join(loc)
-                .map_err(|e| format!("invalid {label} redirect URL `{loc}`: {e}"))?;
+                .map_err(|e| format!("invalid {label} redirect URL: {e}"))?;
             current_url = next.to_string();
             continue;
         }
         return Ok(resp);
     }
     Err(format!("too many redirects from {label} upstream"))
+}
+
+/// Serve metadata for a verified archive without reading or counting the body.
+pub(super) fn cached_archive_head(
+    entry: &PublishedEntry,
+    content_type: &'static str,
+) -> ProxyHttpResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-ocp-cache", HeaderValue::from_static("direct-hit"));
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type),
+    );
+    headers.insert(
+        http::header::CONTENT_LENGTH,
+        HeaderValue::from(entry.body_size),
+    );
+    headers.insert(
+        http::header::ACCEPT_RANGES,
+        HeaderValue::from_static("bytes"),
+    );
+    for (name, value) in [
+        (http::header::ETAG, &entry.validator.etag),
+        (http::header::LAST_MODIFIED, &entry.validator.last_modified),
+    ] {
+        if let Some(value) = value
+            && let Ok(value) = HeaderValue::from_str(value)
+        {
+            headers.insert(name, value);
+        }
+    }
+    ProxyHttpResponse {
+        status: StatusCode::OK,
+        headers,
+        body: Bytes::new(),
+    }
+}
+
+/// HEAD reports the upstream representation length but cannot publish a cache entry.
+pub(super) fn forwarded_archive_head(resp: &aioduct::Response) -> ProxyHttpResponse {
+    let mut headers = HeaderMap::new();
+    for name in [
+        http::header::CONTENT_TYPE,
+        http::header::CONTENT_LENGTH,
+        http::header::CONTENT_ENCODING,
+        http::header::ETAG,
+        http::header::LAST_MODIFIED,
+        http::header::ACCEPT_RANGES,
+        http::header::RETRY_AFTER,
+    ] {
+        if let Some(value) = resp.headers().get(&name) {
+            headers.insert(name, value.clone());
+        }
+    }
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    headers.insert("x-ocp-cache", HeaderValue::from_static("pass-through"));
+    ProxyHttpResponse {
+        status: resp.status(),
+        headers,
+        body: Bytes::new(),
+    }
 }
 
 /// Merges fresh `304 Not Modified` validator headers onto an existing `ValidatorSummary`.

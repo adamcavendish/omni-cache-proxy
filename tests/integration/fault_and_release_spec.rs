@@ -205,6 +205,7 @@ async fn spawn_fault_replica(
             upstream_raw_base_url: format!("http://{origin_addr}/raw"),
             allowed_redirect_hosts: vec!["127.0.0.1".into()],
             allow_url_shortcut: false,
+            allow_archive_prefix: false,
             allowed_shortcut_hosts: vec![],
             revalidate_after_secs: 60,
             metadata_retention_ttl_secs: 3600,
@@ -216,6 +217,7 @@ async fn spawn_fault_replica(
     crates_io.insert(
         "default".into(),
         CratesIoRouteConfig {
+            allowed_redirect_hosts: vec![],
             upstream_index_url: format!("http://{origin_addr}/index/"),
             upstream_download_url: format!("http://{origin_addr}/dl/"),
             revalidate_after_secs: 60,

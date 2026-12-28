@@ -188,9 +188,17 @@ async fn origin_index(State(st): State<MockCratesOrigin>, headers: HeaderMap) ->
 }
 
 async fn origin_download(
+    method: http::Method,
     State(st): State<MockCratesOrigin>,
     AxumPath((name, version)): AxumPath<(String, String)>,
 ) -> Response {
+    if method == http::Method::HEAD {
+        let map = st.crates.read().await;
+        return match map.get(&(name, version)) {
+            Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
     st.crate_downloads.fetch_add(1, Ordering::SeqCst);
     if version == "0.2.0" && st.corrupt_v020.load(Ordering::SeqCst) {
         let bad = Bytes::from_static(b"corrupted-crate-bytes-not-matching-cksum");
@@ -217,6 +225,7 @@ fn make_replica_config(
     crates_routes.insert(
         "default".to_owned(),
         CratesIoRouteConfig {
+            allowed_redirect_hosts: vec![],
             upstream_index_url: format!("http://{origin_addr}/index/"),
             upstream_download_url: format!("http://{origin_addr}/crates"),
             revalidate_after_secs,
@@ -621,4 +630,125 @@ async fn e2e_cargo_fetch_locked_dual_replica_real_rustfs() {
     s3.ensure_bucket().await.unwrap();
 
     run_dual_replica_cargo_scenario(RustFsObjectStore::new(s3)).await;
+}
+
+#[tokio::test]
+async fn crate_download_requires_each_redirect_host_and_reuses_verified_bytes() {
+    let archive = build_minimal_crate_tar_gz("tinycrate", "0.1.0");
+    let origin = MockCratesOrigin::start(archive.clone(), Bytes::new()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Distinct URL hosts on a single port. Linux routes 127/8 to loopback,
+    // macOS resolves the absolute localhost name without changing /etc/hosts.
+    let final_host = if cfg!(target_os = "linux") {
+        "127.0.0.2"
+    } else {
+        "localhost."
+    };
+    let hosts = ["localhost", final_host];
+    let app = Router::new()
+        .route(
+            "/tinycrate/0.1.0/download",
+            get(move || async move {
+                axum::response::Redirect::temporary(&format!("http://localhost:{port}/mirror"))
+            }),
+        )
+        .route(
+            "/mirror",
+            get(move || async move {
+                axum::response::Redirect::permanent(&format!(
+                    "http://{final_host}:{port}/crates/tinycrate/0.1.0/download"
+                ))
+            }),
+        )
+        .route("/crates/{name}/{version}/download", get(origin_download))
+        .with_state(origin.clone());
+    let mut listeners = vec![listener];
+    for host in hosts {
+        let addr = tokio::net::lookup_host((host, port))
+            .await
+            .unwrap()
+            .next()
+            .unwrap();
+        assert!(addr.ip().is_loopback());
+        if !listeners.iter().any(|l| l.local_addr().unwrap() == addr) {
+            listeners.push(TcpListener::bind(addr).await.unwrap());
+        }
+    }
+    for l in listeners {
+        let app = app.clone();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    }
+    let store = InMemoryObjectStore::new();
+    let client =
+        build_upstream_client(true, Duration::from_secs(5), Duration::from_secs(10)).unwrap();
+    let key = ("tinycrate".to_string(), "0.1.0".to_string());
+    for (allowed, expected) in [
+        (&hosts[..0], "rejected"),
+        (&hosts[..1], "rejected"),
+        (&hosts[1..], "rejected"),
+        (&hosts[..], "corrupt"),
+        (&hosts[..], "origin-fill"),
+        (&hosts[..], "direct-hit"),
+    ] {
+        let spool = tempfile::tempdir().unwrap();
+        let mut cfg = make_replica_config(origin.addr, "http://localhost".into(), spool.path(), 60);
+        let route = format!(
+            r#"
+            upstream_index_url = "http://{}/index/"
+            upstream_download_url = "http://127.0.0.1:{port}"
+            allowed_redirect_hosts = {allowed:?}
+            allow_private_upstream = true
+            metadata_retention_ttl_secs = 3600
+            artifact_retention_ttl_secs = 86400
+        "#,
+            origin.addr
+        );
+        cfg.routes
+            .crates_io
+            .insert("default".into(), toml::from_str(&route).unwrap());
+        let replica = spawn_replica(
+            &cfg,
+            store.clone(),
+            Arc::new(MockClock::new(50_000)),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let bytes = if expected == "corrupt" {
+            Bytes::from_static(b"bad")
+        } else {
+            archive.clone()
+        };
+        origin.crates.write().await.insert(key.clone(), bytes);
+        let url = format!(
+            "http://{}/cargo/default/crates/tinycrate/0.1.0/download",
+            replica.data_plane_addr
+        );
+        if matches!(expected, "origin-fill" | "direct-hit") {
+            let before = origin.crate_downloads.load(Ordering::SeqCst);
+            let head = client.head(&url).unwrap().send().await.unwrap();
+            assert_eq!(head.status(), StatusCode::OK);
+            assert_eq!(head.headers()["content-length"], archive.len().to_string());
+            assert_eq!(origin.crate_downloads.load(Ordering::SeqCst), before);
+        }
+        let resp = client.get(&url).unwrap().send().await.unwrap();
+        match expected {
+            "rejected" => {
+                assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+                assert_eq!(origin.crate_downloads.load(Ordering::SeqCst), 0);
+            }
+            "corrupt" => {
+                assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+                assert_eq!(replica.metrics.snapshot().integrity_failures, 1);
+            }
+            label => {
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert_eq!(resp.headers()["x-ocp-cache"], label);
+                assert_eq!(resp.bytes().await.unwrap(), archive);
+                assert_eq!(origin.crate_downloads.load(Ordering::SeqCst), 2);
+            }
+        }
+        replica.abort();
+    }
 }

@@ -39,6 +39,8 @@ counters! {
     global {
         direct_hits, revalidated_hits, origin_full_fetches, pass_through,
         integrity_failures, origin_body_bytes, cache_served_bytes,
+        npm_errors, npm_packument_origin_operations, npm_tarball_origin_operations,
+        npm_attestation_origin_operations,
     }
     surfaces {
         cargo_index_requests => ("crates_io", "index"),
@@ -60,6 +62,7 @@ counters! {
         go_proxy_artifact_requests => ("go_proxy", "artifact"),
         npm_packument_requests => ("npm", "packument"),
         npm_tarball_requests => ("npm", "tarball"),
+        npm_attestation_requests => ("npm", "attestations"),
         apk_index_requests => ("apk", "index"),
         apk_package_requests => ("apk", "package"),
         rpm_repomd_requests => ("rpm", "repomd"),
@@ -105,12 +108,18 @@ impl ProxyMetrics {
             "# HELP ocp_up Omni Cache Proxy process status\n\
              # TYPE ocp_up gauge\n\
              ocp_up 1\n\
-             # HELP ocp_requests_total Requests classified by cache outcome\n\
+             # HELP ocp_requests_total Requests classified by cache outcome (error currently covers npm only)\n\
              # TYPE ocp_requests_total counter\n\
              ocp_requests_total{{outcome=\"direct_hit\"}} {}\n\
              ocp_requests_total{{outcome=\"revalidated_hit\"}} {}\n\
              ocp_requests_total{{outcome=\"origin_full_fetch\"}} {}\n\
              ocp_requests_total{{outcome=\"pass_through\"}} {}\n\
+             ocp_requests_total{{outcome=\"error\"}} {}\n\
+             # HELP ocp_npm_origin_operations_total Logical npm registry fetches including internal lookups and refreshes, counting redirect chains once\n\
+             # TYPE ocp_npm_origin_operations_total counter\n\
+             ocp_npm_origin_operations_total{{surface=\"packument\"}} {}\n\
+             ocp_npm_origin_operations_total{{surface=\"tarball\"}} {}\n\
+             ocp_npm_origin_operations_total{{surface=\"attestations\"}} {}\n\
              # HELP ocp_integrity_failures_total Failed digest verifications rejected before publish\n\
              # TYPE ocp_integrity_failures_total counter\n\
              ocp_integrity_failures_total {}\n\
@@ -130,6 +139,10 @@ impl ProxyMetrics {
             s.revalidated_hits,
             s.origin_full_fetches,
             s.pass_through,
+            s.npm_errors,
+            s.npm_packument_origin_operations,
+            s.npm_tarball_origin_operations,
+            s.npm_attestation_origin_operations,
             s.integrity_failures,
             s.origin_body_bytes,
             s.cache_served_bytes,

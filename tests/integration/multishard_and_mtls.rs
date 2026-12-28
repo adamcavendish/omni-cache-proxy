@@ -217,6 +217,7 @@ async fn data_plane_mtls_enforces_client_cert_and_allows_valid_client() {
     crates_routes.insert(
         "default".to_owned(),
         CratesIoRouteConfig {
+            allowed_redirect_hosts: vec![],
             upstream_index_url: format!("http://{origin_addr}/index/"),
             upstream_download_url: format!("http://{origin_addr}/crates"),
             revalidate_after_secs: 60,

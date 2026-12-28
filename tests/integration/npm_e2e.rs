@@ -23,8 +23,10 @@ use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 
 use omni_cache_proxy::admin::refresh::ResourceRefreshOutcome;
+use omni_cache_proxy::cache::CacheKey;
 use omni_cache_proxy::cache::backend::{InMemoryObjectStore, ObjectStore};
 use omni_cache_proxy::cache::clock::MockClock;
+use omni_cache_proxy::cache::engine::ReserveOutcome;
 use omni_cache_proxy::config::{Config, NpmRouteConfig, RoutesConfig};
 use omni_cache_proxy::server::{RunningReplica, spawn_replica};
 use omni_cache_proxy::transport::build_upstream_client;
@@ -83,12 +85,14 @@ struct MockNpmOrigin {
     v1_tgz: Bytes,
     v2_tgz: Bytes,
     packument_version: Arc<RwLock<u8>>,
+    metadata_status: Arc<RwLock<StatusCode>>,
     tamper_bad_tarball: Arc<AtomicBool>,
     corgi_hits: Arc<AtomicUsize>,
     full_hits: Arc<AtomicUsize>,
     packument_304s: Arc<AtomicUsize>,
     tarball_hits: Arc<AtomicUsize>,
     private_hits: Arc<AtomicUsize>,
+    attestation_hits: Arc<AtomicUsize>,
 }
 
 impl MockNpmOrigin {
@@ -104,20 +108,32 @@ impl MockNpmOrigin {
             v1_tgz,
             v2_tgz,
             packument_version: Arc::new(RwLock::new(1)),
+            metadata_status: Arc::new(RwLock::new(StatusCode::OK)),
             tamper_bad_tarball: Arc::new(AtomicBool::new(true)),
             corgi_hits: Arc::new(AtomicUsize::new(0)),
             full_hits: Arc::new(AtomicUsize::new(0)),
             packument_304s: Arc::new(AtomicUsize::new(0)),
             tarball_hits: Arc::new(AtomicUsize::new(0)),
+            attestation_hits: Arc::new(AtomicUsize::new(0)),
             private_hits: Arc::new(AtomicUsize::new(0)),
         };
 
         let st = state.clone();
         let app = Router::new()
             .route("/tiny-pkg", get(origin_packument))
+            .route("/-/npm/v1/attestations/{*spec}", get(origin_attestations))
             .route("/tiny-pkg/-/tiny-pkg-1.0.0.tgz", get(origin_v1_tgz))
             .route("/tiny-pkg/-/tiny-pkg-1.1.0.tgz", get(origin_v2_tgz))
             .route("/bad-pkg", get(origin_bad_packument))
+            .route("/no-store", get(|| async {
+                ([(http::header::CACHE_CONTROL, "no-store")], r#"{"versions":{}}"#)
+            }))
+            .route("/incomplete", get(|| async { r#"{"versions":{"1.0.0":{"dist":{}}}}"# }))
+            .route("/broken", get(|| async { "{bad json" }))
+            .route("/missing", get(|| async { r#"{"versions":{}}"# }))
+            .route("/unsigned", get(|| async {
+                r#"{"versions":{"1.0.0":{"dist":{"tarball":"https://example.org/unsigned/-/unsigned-1.0.0.tgz"}}}}"#
+            }))
             .route("/bad-pkg/-/bad-pkg-1.0.0.tgz", get(origin_bad_tgz))
             .with_state(st);
 
@@ -206,6 +222,15 @@ async fn origin_packument(State(st): State<MockNpmOrigin>, headers: HeaderMap) -
         st.full_hits.fetch_add(1, Ordering::SeqCst);
     }
 
+    let status = *st.metadata_status.read().await;
+    if status != StatusCode::OK {
+        return (
+            status,
+            [(http::header::RETRY_AFTER, "30")],
+            "registry message",
+        )
+            .into_response();
+    }
     let rev = *st.packument_version.read().await;
     let etag = format!(
         "\"npm-rev-{rev}-{}\"",
@@ -544,4 +569,514 @@ async fn npm_e2e_dual_replica_in_memory() {
 #[ignore = "requires live RustFS instance (RUSTFS_ENDPOINT)"]
 async fn npm_e2e_dual_replica_live_rustfs() {
     run_npm_dual_replica_suite(live_rustfs_store("ocp-npm-e2e").await).await;
+}
+
+struct NpmFixture {
+    origin: MockNpmOrigin,
+    replica: RunningReplica,
+    store: Arc<InMemoryObjectStore>,
+    client: aioduct::TokioClient,
+    _spool: tempfile::TempDir,
+}
+
+impl NpmFixture {
+    async fn start() -> Self {
+        let origin = MockNpmOrigin::start().await;
+        let spool = tempfile::tempdir().unwrap();
+        let store = InMemoryObjectStore::new();
+        let cfg = make_npm_replica_config(origin.addr, spool.path(), 0);
+        let replica = spawn_replica(
+            &cfg,
+            store.clone(),
+            Arc::new(MockClock::new(1_740_000_000)),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let client =
+            build_upstream_client(true, Duration::from_secs(5), Duration::from_secs(10)).unwrap();
+        Self {
+            origin,
+            replica,
+            store,
+            client,
+            _spool: spool,
+        }
+    }
+}
+
+#[tokio::test]
+async fn uncacheable_metadata_counts_as_pass_through_and_cannot_complete_a_refresh() {
+    let fixture = NpmFixture::start().await;
+    let NpmFixture {
+        replica,
+        client,
+        store,
+        ..
+    } = fixture;
+    let url = format!("http://{}/npm/default/no-store", replica.data_plane_addr);
+    let before = store.physical_object_count("").await;
+    for _ in 0..2 {
+        let resp = client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-ocp-cache"], "pass-through");
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+    }
+    let result = replica
+        .adapters
+        .npm
+        .force_refresh_package("default", "no-store")
+        .await;
+    assert_eq!(result.outcome, ResourceRefreshOutcome::Failed);
+    assert_eq!(store.physical_object_count("").await, before);
+    let counts = replica.metrics.snapshot();
+    assert_eq!(counts.npm_packument_requests, 2);
+    assert_eq!(counts.npm_packument_origin_operations, 4);
+    assert_eq!(counts.pass_through, 2);
+    assert_eq!(counts.origin_full_fetches + counts.direct_hits, 0);
+    replica.abort();
+}
+
+#[tokio::test]
+async fn competing_metadata_publication_does_not_count_as_a_fill_or_refresh() {
+    let f = NpmFixture::start().await;
+    let key = CacheKey {
+        contract_version: 1,
+        ecosystem: "npm".into(),
+        route_id: "default".into(),
+        surface: "packument_raw".into(),
+        share_scope: "public".into(),
+        resource_id: "tiny-pkg".into(),
+        representation: "full-json".into(),
+    };
+    let cache = &f.replica.cache;
+    let ReserveOutcome::Reserved(ticket) = cache.reserve_fill(&key, 4096).await else {
+        panic!("expected a fresh metadata key");
+    };
+    let url = format!("http://{}/npm/default/tiny-pkg", f.replica.data_plane_addr);
+    let read = || async { f.client.get(&url).unwrap().send().await.unwrap() };
+    let skipped = read().await;
+    assert_eq!(skipped.status(), StatusCode::OK);
+    assert_eq!(skipped.headers()["x-ocp-cache"], "pass-through");
+    let refresh = f
+        .replica
+        .adapters
+        .npm
+        .force_refresh_package("default", "tiny-pkg")
+        .await;
+    assert_eq!(refresh.outcome, ResourceRefreshOutcome::Failed);
+    assert_eq!(
+        refresh.detail.as_deref(),
+        Some("corgi=origin-fill, full=pass-through")
+    );
+    cache.cancel_ticket(&key, &ticket, false).await.unwrap();
+    assert_eq!(read().await.headers()["x-ocp-cache"], "origin-fill");
+    assert_eq!(read().await.headers()["x-ocp-cache"], "direct-hit");
+    let counts = f.replica.metrics.snapshot();
+    assert_eq!(counts.npm_packument_requests, 3);
+    assert_eq!(counts.pass_through, 1);
+    assert_eq!(counts.origin_full_fetches, 1);
+    assert_eq!(counts.direct_hits, 1);
+    f.replica.abort();
+}
+
+#[tokio::test]
+async fn incomplete_packument_is_not_evidence_that_an_archive_is_missing() {
+    let f = NpmFixture::start().await;
+    for (package, expected) in [("incomplete", 502), ("missing", 404), ("tiny-pkg", 404)] {
+        let url = format!(
+            "http://{}/npm/default/{package}/-/{package}-9.0.0.tgz",
+            f.replica.data_plane_addr
+        );
+        let resp = f.client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(resp.status(), expected, "{package}");
+    }
+    assert_eq!(
+        f.replica.metrics.snapshot().npm_tarball_origin_operations,
+        0
+    );
+    f.replica.abort();
+}
+
+#[tokio::test]
+async fn cold_tarball_preserves_registry_failures_and_retries_without_untrusted_bytes() {
+    let fixture = NpmFixture::start().await;
+    let NpmFixture {
+        origin,
+        replica,
+        client,
+        ..
+    } = fixture;
+    let reg = format!("http://{}/npm/default", replica.data_plane_addr);
+    for code in [404, 429, 503] {
+        *origin.metadata_status.write().await = StatusCode::from_u16(code).unwrap();
+        let meta = client
+            .get(&format!("{reg}/tiny-pkg"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(meta.status(), code);
+        assert_eq!(meta.headers()["retry-after"], "30");
+        assert_eq!(meta.headers()["content-type"], "text/plain; charset=utf-8");
+        assert_eq!(meta.bytes().await.unwrap(), "registry message");
+        for prefix in ["", "tarballs/"] {
+            let resp = client
+                .get(&format!("{reg}/{prefix}tiny-pkg/-/tiny-pkg-1.0.0.tgz"))
+                .unwrap()
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), code);
+            if code != 404 {
+                assert_eq!(resp.headers()["retry-after"], "30");
+            }
+            assert_ne!(resp.bytes().await.unwrap(), "registry message");
+        }
+    }
+    for (pkg, code) in [("missing", 404), ("unsigned", 502), ("broken", 502)] {
+        let resp = client
+            .get(&format!("{reg}/{pkg}/-/{pkg}-1.0.0.tgz"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), code, "{pkg}");
+    }
+    assert_eq!(origin.tarball_hits.load(Ordering::SeqCst), 0);
+    *origin.metadata_status.write().await = StatusCode::OK;
+    let resp = client
+        .get(&format!("{reg}/tiny-pkg/-/tiny-pkg-1.0.0.tgz"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.bytes().await.unwrap(), origin.v1_tgz);
+    assert_eq!(origin.tarball_hits.load(Ordering::SeqCst), 1);
+    origin.tamper_bad_tarball.store(false, Ordering::SeqCst);
+    let gone = client
+        .get(&format!("{reg}/bad-pkg/-/bad-pkg-1.0.0.tgz"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    assert_eq!(gone.bytes().await.unwrap(), "gone");
+    let counts = replica.metrics.snapshot();
+    assert_eq!(counts.npm_errors, 13);
+    assert_eq!(counts.origin_full_fetches, 1);
+    replica.abort();
+}
+
+#[tokio::test]
+async fn tarball_head_does_not_fill_the_archive_or_count_cached_body_bytes() {
+    let f = NpmFixture::start().await;
+    let url = format!(
+        "http://{}/npm/default/tiny-pkg/-/tiny-pkg-1.0.0.tgz",
+        f.replica.data_plane_addr
+    );
+    for expected in ["pass-through", "direct-hit"] {
+        let head = f.client.head(&url).unwrap().send().await.unwrap();
+        assert_eq!(head.headers()["x-ocp-cache"], expected);
+        assert_eq!(
+            head.headers()["content-length"],
+            f.origin.v1_tgz.len().to_string()
+        );
+        assert!(head.bytes().await.unwrap().is_empty());
+        assert_eq!(f.replica.metrics.snapshot().cache_served_bytes, 0);
+        if expected == "pass-through" {
+            let first = f.client.get(&url).unwrap().send().await.unwrap();
+            assert_eq!(first.headers()["x-ocp-cache"], "origin-fill");
+            assert_eq!(first.bytes().await.unwrap(), f.origin.v1_tgz);
+        }
+    }
+    f.replica.abort();
+}
+
+#[tokio::test]
+async fn cold_tarball_counts_clients_separately_from_origin_operations() {
+    let fixture = NpmFixture::start().await;
+    let NpmFixture {
+        origin,
+        replica,
+        client,
+        ..
+    } = fixture;
+    let registry = format!("http://{}/npm/default", replica.data_plane_addr);
+    for (prefix, outcome) in [("", "origin-fill"), ("tarballs/", "direct-hit")] {
+        let response = client
+            .get(&format!("{registry}/{prefix}tiny-pkg/-/tiny-pkg-1.0.0.tgz"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["x-ocp-cache"], outcome);
+        assert_eq!(response.bytes().await.unwrap(), origin.v1_tgz);
+    }
+    assert_eq!(origin.corgi_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(origin.tarball_hits.load(Ordering::SeqCst), 1);
+    let metrics_url = format!("http://{}/metrics", replica.admin_addr);
+    let metrics = || async {
+        let data = client
+            .get(&metrics_url)
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        String::from_utf8(data.to_vec()).unwrap()
+    };
+    let counts = metrics().await;
+    for row in [
+        r#"ocp_requests_total{outcome="origin_full_fetch"} 1"#,
+        r#"ocp_requests_total{outcome="direct_hit"} 1"#,
+        r#"ocp_requests_total{outcome="revalidated_hit"} 0"#,
+        r#"ocp_requests_total{outcome="pass_through"} 0"#,
+        r#"ocp_requests_total{outcome="error"} 0"#,
+        r#"ocp_ecosystem_requests_total{ecosystem="npm",surface="packument"} 0"#,
+        r#"ocp_ecosystem_requests_total{ecosystem="npm",surface="tarball"} 2"#,
+        r#"ocp_npm_origin_operations_total{surface="packument"} 1"#,
+        r#"ocp_npm_origin_operations_total{surface="tarball"} 1"#,
+    ] {
+        assert!(counts.lines().any(|line| line == row), "expected {row}");
+    }
+    let before = replica.metrics.snapshot();
+    assert!(before.origin_body_bytes > origin.v1_tgz.len() as u64);
+    replica
+        .adapters
+        .npm
+        .force_refresh_package("default", "tiny-pkg")
+        .await;
+    let after = metrics().await;
+    assert!(after.contains("ocp_npm_origin_operations_total{surface=\"packument\"} 3\n"));
+    for row in counts
+        .lines()
+        .filter(|line| line.starts_with("ocp_requests_total{"))
+    {
+        assert!(
+            after.lines().any(|line| line == row),
+            "manual refresh changed {row}"
+        );
+    }
+    replica.abort();
+}
+
+#[tokio::test]
+async fn coalesced_packument_records_each_waiter_but_only_one_origin_read() {
+    let fixture = NpmFixture::start().await;
+    let NpmFixture {
+        origin, replica, ..
+    } = fixture;
+    let headers = HeaderMap::new();
+    let read = || {
+        replica
+            .adapters
+            .npm
+            .handle("default", &http::Method::GET, "tiny-pkg", &headers)
+    };
+    // Both reads start before the local registry can reply on this current-thread runtime.
+    let (first, second) = tokio::join!(read(), read());
+    for resp in [first, second] {
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(resp.headers["x-ocp-cache"], "origin-fill");
+    }
+    assert_eq!(origin.full_hits.load(Ordering::SeqCst), 1);
+    let counts = replica.metrics.snapshot();
+    assert_eq!(counts.origin_full_fetches, 2);
+    assert_eq!(counts.npm_packument_origin_operations, 1);
+    replica.abort();
+}
+
+async fn origin_attestations(
+    State(st): State<MockNpmOrigin>,
+    uri: http::Uri,
+    method: http::Method,
+    headers: HeaderMap,
+) -> Response {
+    st.attestation_hits.fetch_add(1, Ordering::SeqCst);
+    if method == http::Method::HEAD {
+        if uri.path().ends_with("/tiny-pkg@1.0.0-beta.1") {
+            // A streamed representation has no known length, as on registry.npmjs.org.
+            use axum::body::Body;
+            let data = Body::from(r#"{"attestations":[3]}"#).into_data_stream();
+            return Response::new(Body::from_stream(data));
+        }
+        return (
+            StatusCode::OK,
+            [
+                (
+                    http::header::CONTENT_TYPE,
+                    "application/vnd.example.proof+json",
+                ),
+                (http::header::CONTENT_LENGTH, "24"),
+            ],
+        )
+            .into_response();
+    }
+    let (status, body) = match uri.path() {
+        "/-/npm/v1/attestations/@scope/pkg@1.2.3"
+            if headers.contains_key(http::header::AUTHORIZATION) =>
+        {
+            (StatusCode::OK, "private")
+        }
+        "/-/npm/v1/attestations/@scope/pkg@1.2.3" => (StatusCode::OK, r#"{"attestations":[1,2]}"#),
+        "/-/npm/v1/attestations/tiny-pkg@1.0.0-beta.1" => {
+            (StatusCode::OK, r#"{"attestations":[3]}"#)
+        }
+        "/-/npm/v1/attestations/tiny-pkg@0.0.1" => {
+            (StatusCode::NOT_FOUND, "registry: no attestation")
+        }
+        _ => (StatusCode::BAD_REQUEST, "unexpected upstream path"),
+    };
+    (
+        status,
+        [(http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn npm_attestations_are_read_only_registry_responses_without_shared_cache() {
+    let fixture = NpmFixture::start().await;
+    let NpmFixture {
+        origin,
+        replica,
+        client,
+        store,
+        ..
+    } = fixture;
+    let before = (
+        store.conditional_get_count(),
+        store.physical_object_count("").await,
+        store.total_physical_bytes("").await,
+    );
+    let base = format!(
+        "http://{}/npm/default/-/npm/v1/attestations",
+        replica.data_plane_addr
+    );
+    let scoped = format!("{base}/@scope/pkg@1.2.3");
+    for (spec, code, expected) in [
+        ("@scope/pkg@1.2.3", 200, r#"{"attestations":[1,2]}"#),
+        ("@scope%2Fpkg@1.2.3", 200, r#"{"attestations":[1,2]}"#),
+        ("tiny-pkg@1.0.0-beta.1", 200, r#"{"attestations":[3]}"#),
+        ("tiny-pkg@0.0.1", 404, "registry: no attestation"),
+    ] {
+        let resp = client
+            .get(&format!("{base}/{spec}"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), code, "{spec}");
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        assert_eq!(resp.headers()["x-ocp-cache"], "pass-through");
+        assert_eq!(resp.bytes().await.unwrap(), expected);
+    }
+    let private = client
+        .get(&scoped)
+        .unwrap()
+        .header(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer fixture"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(private.headers()["x-ocp-cache"], "private-pass-through");
+    assert_eq!(private.bytes().await.unwrap(), "private");
+    let before_head = replica.metrics.snapshot().origin_body_bytes;
+    let head = client.head(&scoped).unwrap().send().await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        head.headers()["content-type"],
+        "application/vnd.example.proof+json"
+    );
+    assert_eq!(head.headers()["content-length"], "24");
+    assert!(head.bytes().await.unwrap().is_empty());
+    let streamed = client
+        .head(&format!("{base}/tiny-pkg@1.0.0-beta.1"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(streamed.status(), StatusCode::OK);
+    assert!(
+        !streamed
+            .headers()
+            .contains_key(http::header::CONTENT_LENGTH)
+    );
+    assert!(streamed.bytes().await.unwrap().is_empty());
+    assert_eq!(replica.metrics.snapshot().origin_body_bytes, before_head);
+    let post = client.post(&scoped).unwrap().send().await.unwrap();
+    assert_eq!(post.status(), StatusCode::FORBIDDEN);
+    for spec in [
+        "unversioned",
+        "pkg@latest",
+        "pkg@1.2.3/extra",
+        "@scope/pkg@",
+        "@scope/a/b@1.0.0",
+        "pkg@1.0.0/",
+    ] {
+        let resp = client
+            .get(&format!("{base}/{spec}"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{spec}");
+    }
+    assert_eq!(origin.attestation_hits.load(Ordering::SeqCst), 7);
+    assert_eq!(
+        (
+            store.conditional_get_count(),
+            store.physical_object_count("").await,
+            store.total_physical_bytes("").await
+        ),
+        before
+    );
+    let counts = replica.metrics.snapshot();
+    assert_eq!(counts.npm_attestation_requests, 7);
+    assert_eq!(counts.npm_attestation_origin_operations, 7);
+    assert_eq!(counts.pass_through, 6);
+    assert_eq!(counts.npm_errors, 1);
+    assert_eq!(
+        counts.npm_packument_requests + counts.npm_tarball_requests,
+        0
+    );
+    assert_eq!(counts.direct_hits + counts.revalidated_hits, 0);
+    replica.abort();
+}
+
+#[tokio::test]
+async fn cancelled_metadata_request_has_no_response_and_does_not_poison_retry() {
+    let fixture = NpmFixture::start().await;
+    let NpmFixture {
+        origin, replica, ..
+    } = fixture;
+    let held = origin.metadata_status.write().await;
+    let headers = HeaderMap::new();
+    let request = || {
+        replica
+            .adapters
+            .npm
+            .handle("default", &http::Method::GET, "tiny-pkg", &headers)
+    };
+    tokio::select! {
+        _ = request() => panic!("registry still blocked"),
+        result = tokio::time::timeout(Duration::from_secs(5),async {
+            while origin.full_hits.load(Ordering::SeqCst) == 0 { tokio::task::yield_now().await; }
+        }) => result.unwrap(),
+    }
+    drop(held);
+    let retry = request().await;
+    assert_eq!(retry.status, StatusCode::OK);
+    let counts = replica.metrics.snapshot();
+    assert_eq!(counts.npm_packument_requests, 1);
+    assert_eq!(counts.origin_full_fetches, 1);
+    assert_eq!(counts.npm_packument_origin_operations, 2);
+    replica.abort();
 }

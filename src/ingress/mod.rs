@@ -21,6 +21,7 @@ pub enum GitHubSurface {
     Web { remainder: String },
     LfsObject { token: String },
     UrlShortcut { host: String, path: String },
+    ArchivePrefix { path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +253,35 @@ fn classify_github_surface(remainder: &str) -> Result<GitHubSurface, RouteError>
                 token: rest.to_owned(),
             })
         }
+        "prefix" => {
+            // Validate the raw path before any URL normalization. Only the literal
+            // HTTPS separator can contain a double slash, never the archive path.
+            let path = rest
+                .strip_prefix("https://github.com/")
+                .ok_or(RouteError::NotFound)?;
+            let mut parts = path.splitn(4, '/');
+            let (Some(owner), Some(repo), Some("archive"), Some(file)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err(RouteError::NotFound);
+            };
+            let reference = file
+                .strip_suffix(".tar.gz")
+                .or_else(|| file.strip_suffix(".zip"))
+                .ok_or(RouteError::NotFound)?;
+            let valid = |part: &str| {
+                !matches!(part, "" | "." | "..")
+                    && part.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'+')
+                    })
+            };
+            if !valid(owner) || !valid(repo) || !reference.split('/').all(valid) {
+                return Err(RouteError::NotFound);
+            }
+            Ok(GitHubSurface::ArchivePrefix {
+                path: path.to_owned(),
+            })
+        }
         "url" => {
             if rest.starts_with("http:") || rest.starts_with("https:") || rest.contains("://") {
                 return Err(RouteError::InvalidPath(
@@ -309,6 +339,28 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn archive_prefix_only_accepts_complete_https_archive_paths() {
+        let base = "/github/default/prefix/https://github.com/org/repo/archive/";
+        for name in [
+            "v1.2.3.zip",
+            "refs/heads/main.tar.gz",
+            "refs/tags/v1+build.tar.gz",
+        ] {
+            assert!(classify_reverse_path(&format!("{base}{name}")).is_ok());
+        }
+        for name in [
+            ".zip",
+            "a//b.zip",
+            "../other.zip",
+            "a/%2E%2E/b.zip",
+            "refs/main.git",
+            "a%2fb.zip",
+        ] {
+            assert!(classify_reverse_path(&format!("{base}{name}")).is_err());
+        }
     }
 
     #[test]
