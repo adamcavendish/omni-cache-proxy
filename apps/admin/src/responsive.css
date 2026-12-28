@@ -76,9 +76,9 @@
     font-size: 15px;
     gap: 6px;
   }
-  .brand svg {
-    width: 23px;
-    height: 23px;
+  .brand img {
+    width: 24px;
+    height: 24px;
   }
   .tools .quiet svg {
     display: none;
