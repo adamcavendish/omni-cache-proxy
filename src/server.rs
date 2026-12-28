@@ -532,7 +532,13 @@ async fn handle_apt_forward_request(
     clean_headers.remove(http::header::PROXY_AUTHORIZATION);
 
     let proxy_resp = apt
-        .handle(&route_id, req.method(), &repo_path, &clean_headers)
+        .handle_with_query(
+            &route_id,
+            req.method(),
+            &repo_path,
+            req.uri().query(),
+            &clean_headers,
+        )
         .await;
     let http_resp = proxy_resp.into_http_response();
     let (parts, body) = http_resp.into_parts();
@@ -602,7 +608,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
         }) => {
             state
                 .apt
-                .handle(&route_id, &method, &remainder, &headers)
+                .handle_with_query(&route_id, &method, &remainder, query.as_deref(), &headers)
                 .await
         }
         Ok(ReverseRoute::GitHub { route_id, surface }) => {

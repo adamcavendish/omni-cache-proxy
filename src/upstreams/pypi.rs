@@ -24,6 +24,9 @@ use crate::cache::spool::{SpoolError, SpoolManager};
 use crate::config::PypiRouteConfig;
 use crate::config::secrets::SigningKeyRing;
 use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
+use crate::upstreams::common::{
+    DEFAULT_PROXY_USER_AGENT, find_header, send_index_get, sidecar_url,
+};
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::http_cache::{
     CacheControl, can_reuse_without_revalidation, client_if_none_match_matches,
@@ -31,6 +34,9 @@ use crate::upstreams::http_cache::{
 };
 use crate::upstreams::pypi_token::{SealedPypiFileRef, seal_pypi_file_ref, verify_pypi_file_ref};
 
+// Internal envelope metadata. Preserve the relative-link base across replicas,
+// but never persist a redirect's query or use it to select another host.
+const INDEX_PATH: &str = "x-ocp-simple-index-path";
 const MAX_REDIRECT_HOPS: usize = 3;
 const PEP691_JSON_MEDIA_TYPE: &str = "application/vnd.pypi.simple.v1+json";
 const PEP691_HTML_MEDIA_TYPE: &str = "application/vnd.pypi.simple.v1+html";
@@ -106,6 +112,7 @@ type IndexFlightRx = watch::Receiver<Option<Result<RawIndexOutcome, String>>>;
 
 #[derive(Debug, Clone)]
 struct RawIndexOutcome {
+    index_path: Option<String>,
     status: StatusCode,
     raw_body: Bytes,
     from_cache: bool,
@@ -257,38 +264,24 @@ impl PypiAdapter {
     ) -> ProxyHttpResponse {
         let format = SimpleFormat::negotiate(client_headers);
         let upstream_url = format!("{}/", route.upstream_simple_url.trim_end_matches('/'));
-        let policy = match policy_for_url(&upstream_url, route.allow_private_upstream) {
-            Ok(p) => p,
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static(format.accept_header()),
+        );
+        let resp = match send_index_get(
+            self.client_for(route),
+            &upstream_url,
+            route.allow_private_upstream,
+            &headers,
+            MAX_REDIRECT_HOPS,
+            "pypi_root",
+        )
+        .await
+        {
+            Ok(resp) => resp,
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
-        let target = match ApprovedTarget::approve(&upstream_url, &policy).await {
-            Ok(t) => t,
-            Err(e) => {
-                return text_error(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("PyPI root simple target rejected: {e}"),
-                );
-            }
-        };
-
-        let resp = match self.client_for(route).get(target.url.as_str()).map(|r| {
-            r.force_addr(target.peer_addr).header(
-                http::header::ACCEPT,
-                HeaderValue::from_static(format.accept_header()),
-            )
-        }) {
-            Ok(req) => match req.send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("PyPI root simple fetch failed: {e}"),
-                    );
-                }
-            },
-            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e.to_string()),
-        };
-
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let max_single = self.cache.config().max_single_object_bytes;
@@ -372,7 +365,14 @@ impl PypiAdapter {
             )
             && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
         {
-            match self.rewrite_project_index(route_id, route, project, format, &opened.body, now) {
+            match self.rewrite_project_index(
+                route_id,
+                route,
+                find_header(&opened.meta.headers, INDEX_PATH),
+                project,
+                format,
+                &opened.body,
+            ) {
                 Ok((rewritten, etag)) => {
                     self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                     self.metrics
@@ -396,14 +396,13 @@ impl PypiAdapter {
             .await
         {
             Ok(outcome) if outcome.status == StatusCode::OK => {
-                let now_after = self.clock.now_secs();
                 match self.rewrite_project_index(
                     route_id,
                     route,
+                    outcome.index_path.as_deref(),
                     project,
                     format,
                     &outcome.raw_body,
-                    now_after,
                 ) {
                     Ok((rewritten, etag)) => build_simple_response(
                         StatusCode::OK,
@@ -493,37 +492,33 @@ impl PypiAdapter {
             "{}/{project}/",
             route.upstream_simple_url.trim_end_matches('/')
         );
-        let policy = policy_for_url(&upstream_url, route.allow_private_upstream)?;
-        let target = ApprovedTarget::approve(&upstream_url, &policy)
-            .await
-            .map_err(|e| format!("PyPI project target rejected: {e}"))?;
-
-        let mut req = self
-            .client_for(route)
-            .get(target.url.as_str())
-            .map_err(|e| e.to_string())?
-            .force_addr(target.peer_addr)
-            .header(
-                http::header::ACCEPT,
-                HeaderValue::from_static(format.accept_header()),
-            );
-
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static(format.accept_header()),
+        );
         if let Some(ref entry) = cached {
             if let Some(ref etag) = entry.validator.etag
                 && let Ok(val) = HeaderValue::from_str(etag)
             {
-                req = req.header(http::header::IF_NONE_MATCH, val);
+                headers.insert(http::header::IF_NONE_MATCH, val);
             } else if let Some(ref lm) = entry.validator.last_modified
                 && let Ok(val) = HeaderValue::from_str(lm)
             {
-                req = req.header(http::header::IF_MODIFIED_SINCE, val);
+                headers.insert(http::header::IF_MODIFIED_SINCE, val);
             }
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("PyPI project index fetch failed: {e}"))?;
+        let resp = send_index_get(
+            self.client_for(route),
+            &upstream_url,
+            route.allow_private_upstream,
+            &headers,
+            MAX_REDIRECT_HOPS,
+            "pypi_index",
+        )
+        .await?;
+        let index_path = resp.url().path().to_owned();
         let status = resp.status();
         let resp_headers = resp.headers().clone();
 
@@ -551,6 +546,7 @@ impl PypiAdapter {
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return Ok(RawIndexOutcome {
                     status: StatusCode::OK,
+                    index_path: find_header(&opened.meta.headers, INDEX_PATH).map(str::to_owned),
                     raw_body: opened.body,
                     from_cache: true,
                 });
@@ -564,6 +560,7 @@ impl PypiAdapter {
             let body = resp.bytes().await.unwrap_or_default();
             return Ok(RawIndexOutcome {
                 status,
+                index_path: None,
                 raw_body: body,
                 from_cache: false,
             });
@@ -592,7 +589,10 @@ impl PypiAdapter {
             let sha_hex = hex::encode(Sha256::digest(&body_bytes));
             let meta = ObjectEnvelopeMeta {
                 status_code: 200,
-                headers: vec![("content-type".into(), format.content_type().into())],
+                headers: vec![
+                    ("content-type".into(), format.content_type().into()),
+                    (INDEX_PATH.into(), index_path.clone()),
+                ],
                 sha256_hex: sha_hex,
                 content_length: body_bytes.len() as u64,
                 config_revision: self.config_revision,
@@ -612,6 +612,7 @@ impl PypiAdapter {
 
         Ok(RawIndexOutcome {
             status: StatusCode::OK,
+            index_path: Some(index_path),
             raw_body: body_bytes,
             from_cache: false,
         })
@@ -621,17 +622,23 @@ impl PypiAdapter {
         &self,
         route_id: &str,
         route: &PypiRouteConfig,
+        index_path: Option<&str>,
         project: &str,
         format: SimpleFormat,
         raw_body: &[u8],
-        now_secs: i64,
     ) -> Result<(Bytes, String), String> {
-        let base_url = Url::parse(&format!(
+        let mut base_url = Url::parse(&format!(
             "{}/{project}/",
             route.upstream_simple_url.trim_end_matches('/')
         ))
         .map_err(|e| e.to_string())?;
-        let exp = now_secs.saturating_add(self.sealed_token_ttl_secs(route));
+        if let Some(path) = index_path {
+            base_url.set_path(path);
+        }
+        let exp = self
+            .clock
+            .now_secs()
+            .saturating_add(self.sealed_token_ttl_secs(route));
 
         let rewritten = match format {
             SimpleFormat::Json => {
@@ -895,7 +902,10 @@ impl PypiAdapter {
         }
 
         let upstream_url = if is_metadata {
-            format!("{}.metadata", file_ref.upstream_url)
+            match sidecar_url(&file_ref.upstream_url, ".metadata") {
+                Ok(url) => url,
+                Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
+            }
         } else {
             file_ref.upstream_url.clone()
         };
@@ -1131,7 +1141,8 @@ impl PypiAdapter {
             allowed_hosts.push(h.to_ascii_lowercase());
         }
 
-        for _hop in 0..=MAX_REDIRECT_HOPS {
+        // File mirrors may use a different port on each approved host.
+        for hop in 0..=MAX_REDIRECT_HOPS {
             let mut policy = TargetPolicy::default_http_https(
                 allowed_hosts.clone(),
                 route.allow_private_upstream,
@@ -1150,11 +1161,21 @@ impl PypiAdapter {
                 .get(target.url.as_str())
                 .map_err(|e| e.to_string())?
                 .force_addr(target.peer_addr)
+                .header(
+                    http::header::USER_AGENT,
+                    HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
+                )
                 .send()
                 .await
                 .map_err(|e| format!("PyPI upstream file fetch failed: {e}"))?;
 
-            if resp.status().is_redirection()
+            tracing::debug!(
+                surface = "pypi_file",
+                hop,
+                status = resp.status().as_u16(),
+                "origin response"
+            );
+            if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308)
                 && let Some(loc) = resp
                     .headers()
                     .get(http::header::LOCATION)
@@ -1318,19 +1339,6 @@ fn extract_json_metadata_sha256(
 
 fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn policy_for_url(raw_url: &str, allow_private: bool) -> Result<TargetPolicy, String> {
-    let parsed = Url::parse(raw_url).map_err(|e| e.to_string())?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "missing upstream host".to_owned())?
-        .to_ascii_lowercase();
-    let mut policy = TargetPolicy::default_http_https(vec![host], allow_private);
-    if let Some(port) = parsed.port() {
-        policy.allowed_ports.push(port);
-    }
-    Ok(policy)
 }
 
 fn maybe_gunzip(headers: &HeaderMap, raw: &[u8]) -> Result<Vec<u8>, String> {

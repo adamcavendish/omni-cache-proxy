@@ -117,7 +117,10 @@ impl MockPypiOrigin {
                 "/packages/demo_pkg-1.0.0-py3-none-any.whl.metadata",
                 get(origin_metadata),
             )
-            .with_state(state.clone());
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn(
+                crate::common::require_proxy_agent,
+            ));
 
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -555,4 +558,107 @@ async fn e2e_pypi_pip_dual_replica_real_rustfs() {
     s3.ensure_bucket().await.unwrap();
 
     run_pypi_dual_replica_scenario(RustFsObjectStore::new(s3)).await;
+}
+
+#[tokio::test]
+async fn simple_redirects_resolve_relative_files_and_preserve_sidecar_queries_on_hits() {
+    use axum::response::Redirect;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Mirrors may serve files on a different port from the Simple index.
+    let files = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let file_addr = files.local_addr().unwrap();
+    let file_app = Router::new()
+        .route("/files/metadata", get(|| async { "metadata" }))
+        .layer(axum::middleware::from_fn(
+            crate::common::require_proxy_agent,
+        ));
+    tokio::spawn(async move { axum::serve(files, file_app).await.unwrap() });
+
+    let app = Router::new()
+        .fallback(move |uri: http::Uri, headers: HeaderMap| async move {
+            let wants_json = headers
+                .get(http::header::ACCEPT)
+                .is_some_and(|h| h == "application/vnd.pypi.simple.v1+json");
+            match uri.path() {
+                "/simple/" if wants_json => StatusCode::TEMPORARY_REDIRECT.into_response(),
+                "/simple/" => Redirect::temporary("/root/").into_response(),
+                "/root/" => "root".into_response(),
+                "/simple/demo/" => Redirect::temporary("/mirror/demo/").into_response(),
+                "/mirror/demo/" if wants_json => axum::Json(serde_json::json!({"files": [{
+                    "url": "pkg.whl?mirror=1%2B2",
+                    "filename": "pkg.whl",
+                    "core-metadata": true
+                }]}))
+                .into_response(),
+                "/mirror/demo/pkg.whl.metadata" if uri.query() == Some("mirror=1%2B2") => {
+                    Redirect::temporary(&format!("http://{file_addr}/files/metadata"))
+                        .into_response()
+                }
+                "/mirror/demo/pkg.whl" if uri.query() == Some("mirror=1%2B2") => {
+                    "wheel".into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        })
+        .layer(axum::middleware::from_fn(
+            crate::common::require_proxy_agent,
+        ));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let keys = Arc::new(SigningKeyRing {
+        active_kid: "k1".into(),
+        keys: BTreeMap::from([("k1".into(), vec![1; 32])]),
+    });
+    let store = InMemoryObjectStore::new();
+    let client =
+        build_upstream_client(true, Duration::from_secs(3), Duration::from_secs(5)).unwrap();
+    for marker in ["origin-fill", "direct-hit"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let rep = spawn_pypi_replica(
+            addr,
+            store.clone(),
+            Arc::new(MockClock::new(50_000)),
+            tmp.path(),
+            keys.clone(),
+        )
+        .await;
+        let index = format!("http://{}/pypi/default/simple/", rep.data_plane_addr);
+        let root = client.get(&index).unwrap().send().await.unwrap();
+        assert_eq!(root.bytes().await.unwrap(), "root");
+        let broken = client
+            .get(&index)
+            .unwrap()
+            .header(
+                http::header::ACCEPT,
+                HeaderValue::from_static("application/vnd.pypi.simple.v1+json"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(broken.status(), StatusCode::BAD_GATEWAY);
+        let r = client
+            .get(&format!("{index}demo/"))
+            .unwrap()
+            .header(
+                http::header::ACCEPT,
+                HeaderValue::from_static("application/vnd.pypi.simple.v1+json"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.headers()["x-ocp-cache"], marker);
+        let doc: serde_json::Value = serde_json::from_slice(&r.bytes().await.unwrap()).unwrap();
+        let file = doc["files"][0]["url"].as_str().unwrap();
+        for (suffix, expected) in [(".metadata", "metadata"), ("", "wheel")] {
+            let r = client
+                .get(&format!("{file}{suffix}"))
+                .unwrap()
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(r.bytes().await.unwrap(), expected);
+        }
+        rep.abort();
+    }
 }

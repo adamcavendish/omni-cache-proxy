@@ -37,8 +37,9 @@ use crate::config::PubRouteConfig;
 use crate::transport::{TargetPolicy, build_upstream_client};
 use crate::upstreams::Ecosystem;
 use crate::upstreams::common::{
-    DEFAULT_PROXY_USER_AGENT, build_not_modified, build_target_policy, find_header, maybe_gunzip,
-    merge_revalidated_validator, send_get_following_redirects, sha256_hex, text_error,
+    DEFAULT_PROXY_USER_AGENT, RedirectMode, build_not_modified, build_target_policy, find_header,
+    maybe_gunzip, merge_revalidated_validator, send_get_following_redirects,
+    send_read_following_redirects, sha256_hex, text_error,
 };
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::http_cache::{
@@ -817,13 +818,14 @@ impl PubAdapter {
             }
         }
 
-        let resp = send_get_following_redirects(
+        let resp = send_read_following_redirects(
             self.client_for(route),
+            &Method::GET,
             &upstream_url,
             &policy,
             &req_headers,
             MAX_REDIRECT_HOPS,
-            Some(DEFAULT_PROXY_USER_AGENT),
+            RedirectMode::Negotiated,
             "Pub",
         )
         .await?;
@@ -1232,7 +1234,7 @@ impl PubAdapter {
 
 fn pub_cache_key(route_id: &str, surface: &str, resource_id: &str) -> CacheKey {
     CacheKey {
-        contract_version: 1,
+        contract_version: if surface == "archive" { 1 } else { 2 },
         ecosystem: Ecosystem::Pub.as_str().to_owned(),
         route_id: route_id.to_owned(),
         surface: surface.to_owned(),

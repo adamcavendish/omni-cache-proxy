@@ -131,7 +131,10 @@ impl MockCratesOrigin {
             .route("/index/config.json", get(origin_config))
             .route("/index/ti/ny/tinycrate", get(origin_index))
             .route("/crates/{name}/{version}/download", get(origin_download))
-            .with_state(router_state);
+            .with_state(router_state)
+            .layer(axum::middleware::from_fn(
+                crate::common::require_proxy_agent,
+            ));
 
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -662,7 +665,10 @@ async fn crate_download_requires_each_redirect_host_and_reuses_verified_bytes() 
             }),
         )
         .route("/crates/{name}/{version}/download", get(origin_download))
-        .with_state(origin.clone());
+        .with_state(origin.clone())
+        .layer(axum::middleware::from_fn(
+            crate::common::require_proxy_agent,
+        ));
     let mut listeners = vec![listener];
     for host in hosts {
         let addr = tokio::net::lookup_host((host, port))
@@ -751,4 +757,65 @@ async fn crate_download_requires_each_redirect_host_and_reuses_verified_bytes() 
         }
         replica.abort();
     }
+}
+
+#[tokio::test]
+async fn sparse_metadata_allows_only_bounded_same_origin_redirects() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .fallback(move |uri: http::Uri| async move {
+            use axum::response::Redirect;
+            match uri.path() {
+                "/index/config.json" => Redirect::temporary("config").into_response(),
+                "/index/ho/st/host" => {
+                    Redirect::temporary(&format!("http://localhost:{}/new", addr.port()))
+                        .into_response()
+                }
+                "/index/config" => r#"{"dl":"https://example.org/"}"#.into_response(),
+                "/index/ti/ny/tinycrate" => Redirect::permanent("/new").into_response(),
+                "/new" => r#"{"name":"tinycrate","vers":"1.0.0"}"#.into_response(),
+                "/index/lo/op/loop" => Redirect::temporary("/index/lo/op/loop").into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        })
+        .layer(axum::middleware::from_fn(
+            crate::common::require_proxy_agent,
+        ));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let tmp = tempfile::tempdir().unwrap();
+    let replica = spawn_bound_replica(
+        addr,
+        InMemoryObjectStore::new(),
+        Arc::new(MockClock::new(50_000)),
+        tmp.path(),
+        60,
+    )
+    .await;
+    let client =
+        build_upstream_client(true, Duration::from_secs(3), Duration::from_secs(5)).unwrap();
+    for (path, status) in [
+        ("config.json", 200),
+        ("ti/ny/tinycrate", 200),
+        ("lo/op/loop", 502),
+        ("ho/st/host", 502),
+    ] {
+        let url = format!(
+            "http://{}/cargo/default/index/{path}",
+            replica.data_plane_addr
+        );
+        let resp = client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(resp.status(), status, "{path}");
+        if path == "config.json" {
+            let config: serde_json::Value =
+                serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+            assert!(
+                config["dl"]
+                    .as_str()
+                    .unwrap()
+                    .contains("/cargo/default/crates/")
+            );
+        }
+    }
+    replica.abort();
 }

@@ -42,8 +42,9 @@ use crate::config::OciRouteConfig;
 use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
 use crate::upstreams::Ecosystem;
 use crate::upstreams::common::{
-    DEFAULT_PROXY_USER_AGENT, build_target_policy, find_header, merge_revalidated_validator,
-    send_get_following_redirects, sha256_hex,
+    DEFAULT_PROXY_USER_AGENT, RedirectMode, build_target_policy, find_header,
+    merge_revalidated_validator, send_get_following_redirects, send_read_following_redirects,
+    sha256_hex,
 };
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::http_cache::{
@@ -1447,7 +1448,7 @@ impl OciAdapter {
 
         // Attempt 1: send without Bearer (or with whatever extra_headers were provided).
         let resp = self
-            .send_following_redirects(route, &initial_url, &policy, extra_headers)
+            .send_registry_get(route, &initial_url, &policy, extra_headers)
             .await?;
 
         if resp.status() != StatusCode::UNAUTHORIZED {
@@ -1476,7 +1477,7 @@ impl OciAdapter {
             .map_err(|e| format!("invalid bearer token header: {e}"))?;
         retry_headers.insert(http::header::AUTHORIZATION, auth_val);
 
-        self.send_following_redirects(route, &initial_url, &policy, &retry_headers)
+        self.send_registry_get(route, &initial_url, &policy, &retry_headers)
             .await
     }
 
@@ -1526,11 +1527,16 @@ impl OciAdapter {
             .force_addr(target.peer_addr)
             .header(
                 http::header::USER_AGENT,
-                HeaderValue::from_static("omni-cache-proxy/0.1"),
+                HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
             )
             .send()
             .await
             .map_err(|e| format!("OCI anonymous token exchange failed: {e}"))?;
+        tracing::debug!(
+            surface = "oci_token",
+            status = resp.status().as_u16(),
+            "origin response"
+        );
 
         if !resp.status().is_success() {
             return Err(format!(
@@ -1597,9 +1603,16 @@ impl OciAdapter {
             }
         }
 
-        let resp = match self
-            .send_following_redirects(route, &upstream_url, &policy, &req_headers)
-            .await
+        let resp = match send_get_following_redirects(
+            self.client_for(route),
+            &upstream_url,
+            &policy,
+            &req_headers,
+            MAX_REDIRECT_HOPS,
+            Some(DEFAULT_PROXY_USER_AGENT),
+            "OCI",
+        )
+        .await
         {
             Ok(r) => r,
             Err(msg) => return oci_error(StatusCode::BAD_GATEWAY, "UNAVAILABLE", &msg),
@@ -1641,20 +1654,21 @@ impl OciAdapter {
         }
     }
 
-    async fn send_following_redirects(
+    async fn send_registry_get(
         &self,
         route: &OciRouteConfig,
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
     ) -> Result<aioduct::Response, String> {
-        send_get_following_redirects(
+        send_read_following_redirects(
             self.client_for(route),
+            &Method::GET,
             initial_url,
             policy,
             extra_headers,
             MAX_REDIRECT_HOPS,
-            Some(DEFAULT_PROXY_USER_AGENT),
+            RedirectMode::Negotiated,
             "OCI",
         )
         .await
@@ -1668,7 +1682,7 @@ fn oci_cache_key(
     representation: &str,
 ) -> CacheKey {
     CacheKey {
-        contract_version: 1,
+        contract_version: if surface == "manifest-tag" { 2 } else { 1 },
         ecosystem: Ecosystem::Oci.as_str().to_owned(),
         route_id: route_id.to_owned(),
         surface: surface.to_owned(),

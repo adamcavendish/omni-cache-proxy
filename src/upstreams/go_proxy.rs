@@ -20,8 +20,8 @@ use crate::cache::spool::{SpoolError, SpoolManager};
 use crate::config::GoProxyRouteConfig;
 use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
 use crate::upstreams::common::{
-    build_not_modified, build_target_policy, find_header, gunzip_bytes, maybe_gunzip,
-    send_get_following_redirects, text_error,
+    DEFAULT_PROXY_USER_AGENT, build_not_modified, build_target_policy, find_header, gunzip_bytes,
+    maybe_gunzip, send_get_following_redirects, text_error,
 };
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::http_cache::{
@@ -1074,7 +1074,10 @@ impl GoProxyAdapter {
         };
 
         let req = match self.client_for(route).get(target.url.as_str()) {
-            Ok(r) => r.force_addr(target.peer_addr),
+            Ok(r) => r.force_addr(target.peer_addr).header(
+                http::header::USER_AGENT,
+                HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
+            ),
             Err(e) => {
                 return text_error(
                     StatusCode::BAD_GATEWAY,
@@ -1140,7 +1143,10 @@ impl GoProxyAdapter {
             }
         };
         let mut req = match self.client_for(route).get(target.url.as_str()) {
-            Ok(r) => r.force_addr(target.peer_addr),
+            Ok(r) => r.force_addr(target.peer_addr).header(
+                http::header::USER_AGENT,
+                HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
+            ),
             Err(e) => {
                 return text_error(
                     StatusCode::BAD_GATEWAY,
@@ -1205,7 +1211,7 @@ impl GoProxyAdapter {
             policy,
             extra_headers,
             MAX_REDIRECT_HOPS,
-            None,
+            Some(DEFAULT_PROXY_USER_AGENT),
             "Go proxy",
         )
         .await

@@ -75,10 +75,54 @@ pub async fn send_get_following_redirects(
         policy,
         extra_headers,
         max_redirect_hops,
-        default_user_agent,
+        RedirectMode::FirstHop(default_user_agent),
         label,
     )
     .await
+}
+
+/// Only adapters that negotiate an upstream representation opt in to replaying
+/// Accept or Git-Protocol. Private pass-through requests keep first-hop semantics.
+#[derive(Clone, Copy)]
+pub(super) enum RedirectMode {
+    FirstHop(Option<&'static str>),
+    Negotiated,
+    SameOriginIndex,
+}
+
+pub(super) async fn send_index_get(
+    client: &TokioClient,
+    url: &str,
+    allow_private: bool,
+    headers: &HeaderMap,
+    max_hops: usize,
+    label: &str,
+) -> Result<aioduct::Response, String> {
+    let policy = build_target_policy(url, &[], allow_private)?;
+    let response = send_read_following_redirects(
+        client,
+        &Method::GET,
+        url,
+        &policy,
+        headers,
+        max_hops,
+        RedirectMode::SameOriginIndex,
+        label,
+    )
+    .await?;
+    // Index responses are rewritten locally and cannot relay a broken redirect.
+    if response.status().is_redirection() && response.status() != StatusCode::NOT_MODIFIED {
+        return Err(format!("unusable {label} index redirect"));
+    }
+    Ok(response)
+}
+
+/// Append a sidecar suffix to the path without changing an encoded query.
+pub(super) fn sidecar_url(raw: &str, suffix: &str) -> Result<String, String> {
+    let mut url = Url::parse(raw).map_err(|e| e.to_string())?;
+    url.set_path(&format!("{}{suffix}", url.path()));
+    url.set_fragment(None);
+    Ok(url.into())
 }
 
 /// Keep HEAD on every hop, using the same destination and header rules as GET.
@@ -90,9 +134,13 @@ pub(super) async fn send_read_following_redirects(
     policy: &TargetPolicy,
     extra_headers: &HeaderMap,
     max_redirect_hops: usize,
-    default_user_agent: Option<&'static str>,
+    mode: RedirectMode,
     label: &str,
 ) -> Result<aioduct::Response, String> {
+    let default_user_agent = match mode {
+        RedirectMode::FirstHop(ua) => ua,
+        _ => Some(DEFAULT_PROXY_USER_AGENT),
+    };
     let mut current_url = initial_url.to_owned();
     for hop in 0..=max_redirect_hops {
         let target = ApprovedTarget::approve(&current_url, policy)
@@ -110,8 +158,14 @@ pub(super) async fn send_read_following_redirects(
         {
             req = req.header(http::header::USER_AGENT, HeaderValue::from_static(ua));
         }
-        if hop == 0 {
-            for (name, val) in extra_headers {
+        for (name, val) in extra_headers {
+            // Never replay credentials, cookies, or conditional validators at a new URL.
+            let negotiate = match mode {
+                RedirectMode::FirstHop(_) => false,
+                RedirectMode::Negotiated => name == http::header::ACCEPT || name == "git-protocol",
+                RedirectMode::SameOriginIndex => name == http::header::ACCEPT,
+            };
+            if hop == 0 || negotiate {
                 req = req.header(name.clone(), val.clone());
             }
         }
@@ -125,7 +179,7 @@ pub(super) async fn send_read_following_redirects(
             status = resp.status().as_u16(),
             "origin response"
         );
-        if resp.status().is_redirection()
+        if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = resp
                 .headers()
                 .get(http::header::LOCATION)
@@ -138,6 +192,10 @@ pub(super) async fn send_read_following_redirects(
                 .url
                 .join(loc)
                 .map_err(|e| format!("invalid {label} redirect URL: {e}"))?;
+            if matches!(mode, RedirectMode::SameOriginIndex) && next.origin() != target.url.origin()
+            {
+                return Err(format!("{label} index redirect changed origin"));
+            }
             current_url = next.to_string();
             continue;
         }

@@ -38,7 +38,7 @@ use crate::transport::{TargetPolicy, build_upstream_client};
 use crate::upstreams::Ecosystem;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, build_not_modified, build_target_policy, find_header, maybe_gunzip,
-    merge_revalidated_validator, send_get_following_redirects, sha256_hex, text_error,
+    merge_revalidated_validator, send_get_following_redirects, sha256_hex, sidecar_url, text_error,
 };
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::http_cache::{
@@ -1007,6 +1007,35 @@ impl HelmAdapter {
         })
     }
 
+    async fn resolve_chart(
+        &self,
+        route_id: &str,
+        route: &HelmRouteConfig,
+        rel_path: &str,
+    ) -> Result<Option<HelmChartEntry>, ProxyHttpResponse> {
+        let idx_out = match self.fetch_or_revalidate_index(route_id, route, false).await {
+            Ok(out) if out.status.is_success() => out,
+            Ok(out) => {
+                return Err(text_error(
+                    out.status,
+                    &format!("Helm index.yaml returned HTTP {}", out.status.as_u16()),
+                ));
+            }
+            Err(msg) => return Err(text_error(StatusCode::BAD_GATEWAY, &msg)),
+        };
+        let entries = match parse_helm_index_yaml(
+            &idx_out.body,
+            &route.upstream_base_url,
+            route.max_index_bytes as usize,
+        ) {
+            Ok(m) => m,
+            Err(e) => return Err(text_error(StatusCode::BAD_GATEWAY, &e)),
+        };
+
+        let leaf = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        Ok(entries.get(rel_path).or_else(|| entries.get(leaf)).cloned())
+    }
+
     async fn handle_chart_archive(
         &self,
         route_id: &str,
@@ -1054,31 +1083,12 @@ impl HelmAdapter {
             }
         }
 
-        // Resolve upstream download URL and SHA-256 digest from cached index.yaml.
-        let idx_out = match self.fetch_or_revalidate_index(route_id, route, false).await {
-            Ok(out) if out.status.is_success() => out,
-            Ok(out) => {
-                return text_error(
-                    out.status,
-                    &format!("Helm index.yaml returned HTTP {}", out.status.as_u16()),
-                );
-            }
-            Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
+        let chart_entry = match self.resolve_chart(route_id, route, rel_path).await {
+            Ok(entry) => entry,
+            Err(response) => return response,
         };
-        let entries = match parse_helm_index_yaml(
-            &idx_out.body,
-            &route.upstream_base_url,
-            route.max_index_bytes as usize,
-        ) {
-            Ok(m) => m,
-            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
-        };
-
-        let leaf = rel_path.rsplit('/').next().unwrap_or(rel_path);
-        let chart_entry = entries.get(rel_path).or_else(|| entries.get(leaf));
-
         let (upstream_url, expected_sha256) = match chart_entry {
-            Some(ce) => (ce.upstream_url.clone(), ce.sha256_hex.clone()),
+            Some(ce) => (ce.upstream_url, ce.sha256_hex),
             None if route.require_digest => {
                 self.metrics
                     .integrity_failures
@@ -1328,11 +1338,21 @@ impl HelmAdapter {
             Ok(p) => p,
             Err(e) => return text_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
         };
-        let upstream_url = format!(
-            "{}/{}",
-            route.upstream_base_url.trim_end_matches('/'),
-            rel_path
-        );
+        let Some(chart_path) = rel_path.strip_suffix(".prov") else {
+            return text_error(StatusCode::BAD_REQUEST, "invalid chart provenance path");
+        };
+        let upstream_url = match self.resolve_chart(route_id, route, chart_path).await {
+            Ok(Some(chart)) => match sidecar_url(&chart.upstream_url, ".prov") {
+                Ok(url) => url,
+                Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
+            },
+            Ok(None) => format!(
+                "{}/{}",
+                route.upstream_base_url.trim_end_matches('/'),
+                rel_path
+            ),
+            Err(response) => return response,
+        };
         let resp = match send_get_following_redirects(
             self.client_for(route),
             &upstream_url,
@@ -1422,7 +1442,7 @@ impl HelmAdapter {
 
 fn helm_cache_key(route_id: &str, surface: &str, resource_id: &str) -> CacheKey {
     CacheKey {
-        contract_version: 1,
+        contract_version: if surface == "prov" { 2 } else { 1 },
         ecosystem: Ecosystem::Helm.as_str().to_owned(),
         route_id: route_id.to_owned(),
         surface: surface.to_owned(),

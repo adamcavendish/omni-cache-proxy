@@ -22,9 +22,10 @@ use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
 use crate::cache::ledger::ObjectEnvelopeMeta;
 use crate::cache::spool::{SpoolError, SpoolManager};
 use crate::config::CratesIoRouteConfig;
-use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
+use crate::transport::build_upstream_client;
 use crate::upstreams::common::{
-    build_target_policy, cached_archive_head, forwarded_archive_head, send_read_following_redirects,
+    DEFAULT_PROXY_USER_AGENT, RedirectMode, build_target_policy, cached_archive_head,
+    forwarded_archive_head, send_index_get, send_read_following_redirects,
 };
 use crate::upstreams::http_cache::{
     CacheControl, can_reuse_without_revalidation, client_if_none_match_matches,
@@ -245,51 +246,27 @@ impl CratesIoAdapter {
             "{}/config.json",
             route.upstream_index_url.trim_end_matches('/')
         );
-        let policy = match policy_for_url(&upstream_url, route.allow_private_upstream) {
-            Ok(p) => p,
-            Err(msg) => return ProxyHttpResponse::text_error(StatusCode::BAD_GATEWAY, &msg),
-        };
-        let target = match ApprovedTarget::approve(&upstream_url, &policy).await {
-            Ok(t) => t,
-            Err(e) => {
-                return ProxyHttpResponse::text_error(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("upstream config target rejected: {e}"),
-                );
-            }
-        };
-
-        let mut req = match self.client_for(route).get(target.url.as_str()) {
-            Ok(r) => r.force_addr(target.peer_addr),
-            Err(e) => {
-                return ProxyHttpResponse::text_error(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("request build failed: {e}"),
-                );
-            }
-        };
+        let mut headers = HeaderMap::new();
         if let Some(ref entry) = cached
             && let Some(ref etag) = entry.validator.etag
             && let Ok(val) = HeaderValue::from_str(etag)
         {
-            req = req.header(http::header::IF_NONE_MATCH, val);
+            headers.insert(http::header::IF_NONE_MATCH, val);
         }
 
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                return ProxyHttpResponse::text_error(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("upstream config fetch failed: {e}"),
-                );
-            }
+        let resp = match send_index_get(
+            self.client_for(route),
+            &upstream_url,
+            route.allow_private_upstream,
+            &headers,
+            MAX_REDIRECT_HOPS,
+            "cargo_config",
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(msg) => return ProxyHttpResponse::text_error(StatusCode::BAD_GATEWAY, &msg),
         };
-
-        tracing::debug!(
-            surface = "cargo_config",
-            status = resp.status().as_u16(),
-            "origin response"
-        );
         let status = resp.status();
         let resp_headers = resp.headers().clone();
 
@@ -532,37 +509,28 @@ impl CratesIoAdapter {
             route.upstream_index_url.trim_end_matches('/'),
             sparse_path
         );
-        let policy = policy_for_url(&upstream_url, route.allow_private_upstream)?;
-        let target = ApprovedTarget::approve(&upstream_url, &policy)
-            .await
-            .map_err(|e| format!("index target rejected: {e}"))?;
-
-        let mut req = self
-            .client_for(route)
-            .get(target.url.as_str())
-            .map_err(|e| e.to_string())?
-            .force_addr(target.peer_addr);
+        let mut headers = HeaderMap::new();
         if let Some(ref entry) = cached {
             if let Some(ref etag) = entry.validator.etag
                 && let Ok(val) = HeaderValue::from_str(etag)
             {
-                req = req.header(http::header::IF_NONE_MATCH, val);
+                headers.insert(http::header::IF_NONE_MATCH, val);
             } else if let Some(ref lm) = entry.validator.last_modified
                 && let Ok(val) = HeaderValue::from_str(lm)
             {
-                req = req.header(http::header::IF_MODIFIED_SINCE, val);
+                headers.insert(http::header::IF_MODIFIED_SINCE, val);
             }
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("upstream index request failed: {e}"))?;
-        tracing::debug!(
-            surface = "cargo_index",
-            status = resp.status().as_u16(),
-            "origin response"
-        );
+        let resp = send_index_get(
+            self.client_for(route),
+            &upstream_url,
+            route.allow_private_upstream,
+            &headers,
+            MAX_REDIRECT_HOPS,
+            "cargo_index",
+        )
+        .await?;
         let status = resp.status();
         let resp_headers = resp.headers().clone();
 
@@ -1054,7 +1022,7 @@ impl CratesIoAdapter {
             &policy,
             &HeaderMap::new(),
             MAX_REDIRECT_HOPS,
-            None,
+            RedirectMode::FirstHop(Some(DEFAULT_PROXY_USER_AGENT)),
             "download",
         )
         .await
@@ -1139,19 +1107,6 @@ fn parse_cksum_from_index(body: &[u8], version: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn policy_for_url(raw_url: &str, allow_private: bool) -> Result<TargetPolicy, String> {
-    let parsed = Url::parse(raw_url).map_err(|e| e.to_string())?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "missing upstream host".to_owned())?
-        .to_ascii_lowercase();
-    let mut policy = TargetPolicy::default_http_https(vec![host], allow_private);
-    if let Some(port) = parsed.port() {
-        policy.allowed_ports.push(port);
-    }
-    Ok(policy)
 }
 
 fn maybe_gunzip(headers: &HeaderMap, raw: &[u8]) -> Result<Vec<u8>, String> {

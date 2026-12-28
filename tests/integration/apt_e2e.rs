@@ -246,6 +246,10 @@ async fn spawn_apt_replica(
         },
     );
 
+    let mut child = apt_routes["debian"].clone();
+    child.upstream_base_url.push_str("nested/");
+    apt_routes.insert("nested".to_owned(), child);
+
     let cfg = Config {
         schema_version: 1,
         storage_epoch: 1,
@@ -311,6 +315,11 @@ async fn apt_identifies_the_proxy_on_index_package_and_redirect_requests() {
             return StatusCode::FORBIDDEN.into_response();
         }
         match uri.path() {
+            "/debian/dists/trixie/InRelease"
+                if uri.query() == Some("snapshot=1%2B2&suite=stable") =>
+            {
+                "snapshot".into_response()
+            }
             "/debian/dists/trixie/InRelease" => "index".into_response(),
             "/debian/pool/main/t/test/test.deb" => {
                 axum::response::Redirect::temporary("/mirror/test.deb").into_response()
@@ -330,12 +339,19 @@ async fn apt_identifies_the_proxy_on_index_package_and_redirect_requests() {
         InMemoryObjectStore::new(),
         Arc::new(MockClock::new(1_797_600_000)),
         tmp.path(),
-        false,
+        true,
     )
     .await;
     let client =
         build_upstream_client(true, Duration::from_secs(5), Duration::from_secs(10)).unwrap();
+    let nested = format!("http://{addr}/debian/nested/dists/trixie/InRelease");
+    assert_eq!(
+        replica.adapters.apt.match_forward_absolute_uri(&nested),
+        Some(("nested".into(), "dists/trixie/InRelease".into()))
+    );
+    let snapshot = "dists/trixie/InRelease?snapshot=1%2B2&suite=stable";
     for (path, expected) in [
+        (snapshot, "snapshot"),
         ("dists/trixie/InRelease", "index"),
         ("pool/main/t/test/test.deb", "package"),
     ] {
@@ -357,6 +373,19 @@ async fn apt_identifies_the_proxy_on_index_package_and_redirect_requests() {
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         assert_eq!(response.bytes().await.unwrap(), expected);
     }
+    let mut socket = TcpStream::connect(replica.apt_forward_addr.unwrap())
+        .await
+        .unwrap();
+    let request = format!(
+        "GET http://{addr}/debian/{snapshot} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    socket.read_to_end(&mut buf).await.unwrap();
+    let response = String::from_utf8(buf).unwrap();
+    assert!(response.contains("x-ocp-cache: pass-through"));
+    assert!(response.ends_with("snapshot"));
+    assert_eq!(replica.metrics.snapshot().apt_inrelease_requests, 1);
     replica.abort();
 }
 

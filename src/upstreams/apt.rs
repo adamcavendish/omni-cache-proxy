@@ -185,6 +185,8 @@ impl AptAdapter {
         let req_host = req_url.host_str()?.to_ascii_lowercase();
         let req_port = req_url.port_or_known_default();
         let req_path = req_url.path();
+        let mut best = None;
+        let mut best_rank = None;
 
         for (route_id, cfg) in &self.routes {
             let Ok(base) = Url::parse(&cfg.upstream_base_url) else {
@@ -211,11 +213,20 @@ impl AptAdapter {
             {
                 let rel = rest.trim_start_matches('/');
                 if !rel.is_empty() && !rel.contains("..") {
-                    return Some((route_id.clone(), rel.to_owned()));
+                    // A nested repository owns its own dists/ and pool/ trees.
+                    // Prefer an exact port over the HTTP-to-HTTPS fallback on ties.
+                    let rank = (base_prefix.len(), req_port == base_port);
+                    if best_rank.is_none_or(|previous| rank > previous) {
+                        best_rank = Some(rank);
+                        best = Some((route_id, rel));
+                    } else if best_rank == Some(rank) {
+                        // Ambiguous when constructed without config validation.
+                        best = None;
+                    }
                 }
             }
         }
-        None
+        best.map(|(id, rel)| (id.clone(), rel.to_owned()))
     }
 
     fn client_for(&self, route: &AptRouteConfig) -> &TokioClient {
@@ -234,6 +245,18 @@ impl AptAdapter {
         repo_path: &str,
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
+        self.handle_with_query(route_id, method, repo_path, None, client_headers)
+            .await
+    }
+
+    pub(crate) async fn handle_with_query(
+        &self,
+        route_id: &str,
+        method: &Method,
+        repo_path: &str,
+        query: Option<&str>,
+        client_headers: &HeaderMap,
+    ) -> ProxyHttpResponse {
         if *method != Method::GET && *method != Method::HEAD {
             return text_error(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -248,6 +271,16 @@ impl AptAdapter {
         };
 
         let is_head = *method == Method::HEAD;
+        // No APT cache key or trusted digest mapping describes query variants.
+        if let Some(query) = query {
+            let mut response = self
+                .pass_through(route, &format!("{repo_path}?{query}"), client_headers)
+                .await;
+            if is_head {
+                response.body = Bytes::new();
+            }
+            return response;
+        }
         let surface = classify_apt_surface(repo_path);
 
         let mut resp = match surface {

@@ -120,6 +120,10 @@ impl MockNpmOrigin {
 
         let st = state.clone();
         let app = Router::new()
+            .route(
+                "/redirected",
+                get(|| async { axum::response::Redirect::temporary("/tiny-pkg") }),
+            )
             .route("/tiny-pkg", get(origin_packument))
             .route("/-/npm/v1/attestations/{*spec}", get(origin_attestations))
             .route("/tiny-pkg/-/tiny-pkg-1.0.0.tgz", get(origin_v1_tgz))
@@ -135,7 +139,8 @@ impl MockNpmOrigin {
                 r#"{"versions":{"1.0.0":{"dist":{"tarball":"https://example.org/unsigned/-/unsigned-1.0.0.tgz"}}}}"#
             }))
             .route("/bad-pkg/-/bad-pkg-1.0.0.tgz", get(origin_bad_tgz))
-            .with_state(st);
+            .with_state(st)
+            .layer(axum::middleware::from_fn(crate::common::require_proxy_agent));
 
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -641,7 +646,7 @@ async fn uncacheable_metadata_counts_as_pass_through_and_cannot_complete_a_refre
 async fn competing_metadata_publication_does_not_count_as_a_fill_or_refresh() {
     let f = NpmFixture::start().await;
     let key = CacheKey {
-        contract_version: 1,
+        contract_version: 2,
         ecosystem: "npm".into(),
         route_id: "default".into(),
         surface: "packument_raw".into(),
@@ -1079,4 +1084,45 @@ async fn cancelled_metadata_request_has_no_response_and_does_not_poison_retry() 
     assert_eq!(counts.origin_full_fetches, 1);
     assert_eq!(counts.npm_packument_origin_operations, 2);
     replica.abort();
+}
+
+#[tokio::test]
+async fn redirected_packument_preserves_install_v1_representation() {
+    let f = NpmFixture::start().await;
+    let spool = tempfile::tempdir().unwrap();
+    let second = spawn_replica(
+        &make_npm_replica_config(f.origin.addr, spool.path(), 0),
+        f.store.clone(),
+        Arc::new(MockClock::new(1_740_000_000)),
+        vec![],
+    )
+    .await
+    .unwrap();
+    for (replica, marker) in [(&f.replica, "origin-fill"), (&second, "direct-hit")] {
+        let r = f
+            .client
+            .get(&format!(
+                "http://{}/npm/default/redirected",
+                replica.data_plane_addr
+            ))
+            .unwrap()
+            .header(
+                http::header::ACCEPT,
+                HeaderValue::from_static("application/vnd.npm.install-v1+json"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()["x-ocp-cache"], marker);
+        let doc: serde_json::Value = serde_json::from_slice(&r.bytes().await.unwrap()).unwrap();
+        assert!(
+            doc.get("description").is_none(),
+            "full document cached as install-v1"
+        );
+    }
+    assert_eq!(f.origin.corgi_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(f.origin.full_hits.load(Ordering::Relaxed), 0);
+    second.abort();
+    f.replica.abort();
 }

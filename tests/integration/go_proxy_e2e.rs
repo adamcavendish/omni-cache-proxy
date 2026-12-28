@@ -169,7 +169,10 @@ impl MockGoOrigin {
             .route("/example.com/tinygo/@v/v0.2.0.zip", get(origin_v2_zip))
             .route("/example.com/badzip/@v/v0.1.0.zip", get(origin_bad_zip))
             .route("/example.com/badinfo/@v/v0.1.0.info", get(origin_bad_info))
-            .with_state(st);
+            .with_state(st)
+            .layer(axum::middleware::from_fn(
+                crate::common::require_proxy_agent,
+            ));
 
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
