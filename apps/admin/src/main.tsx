@@ -6,7 +6,6 @@ import {
   BookOpen,
   Database,
   Globe2,
-  Layers,
   LogOut,
   Plug,
   RefreshCw,
@@ -78,7 +77,7 @@ function App() {
       <header>
         <div className="shell mast">
           <a className="brand" href="#cache">
-            <Layers />
+            <img src="/logo.svg" alt="" width="32" height="32" />
             <span>Omni Cache Proxy</span>
           </a>
           <nav>

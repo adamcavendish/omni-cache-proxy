@@ -257,12 +257,6 @@ header {
   white-space: nowrap;
   gap: 10px;
 }
-.brand svg {
-  width: 30px;
-  height: 30px;
-  color: var(--accent);
-  stroke-width: 2.4;
-}
 nav {
   align-self: stretch;
   gap: 26px;
