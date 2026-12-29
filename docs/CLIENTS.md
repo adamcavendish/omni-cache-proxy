@@ -33,8 +33,8 @@ enable a subset.
 | CRAN / Bioconductor | `/cran/tuna` | Serves source and binary indexes, packages and historical archives. Uses the index's `MD5sum` field. |
 | OCI / Docker | `/v2/ghcr/` | Negotiates anonymous bearer access, separates manifest media types and verifies SHA-256 digests. Private pulls bypass the shared cache. |
 | Helm | `/helm/jetstack` | Rewrites chart links in `index.yaml`, validates chart digests and supports `.tgz.prov` files. |
-| GitHub | `/github/default/` | Rechecks visibility for public downloads and REST reads. Forwards authenticated requests and Git transfers. Rewrites pagination and Git LFS actions. |
-| Git Smart HTTP | `/git/tuna/` | Can cache `info/refs` on this route. Streams `git-upload-pack` and blocks `git-receive-pack`. |
+| GitHub | `/github/default/` | Rechecks visibility for public downloads and REST reads. Mirrors public Git objects and forwards authenticated requests. Rewrites pagination and Git LFS actions. |
+| Git Smart HTTP | `/git/tuna/` | Can cache `info/refs` on this route. Mirrors public Git objects and blocks `git-receive-pack`. |
 | Static releases | `/releases/nodejs` and `/releases/rustup` | Supports `SHASUMS256.txt`, optional detached signatures and `.sha256` sidecars. Use `require_manifest_match` to require a matching digest. |
 
 Keep the client's own integrity and signature checks enabled. For example,
@@ -108,6 +108,38 @@ A route can also allow `url/<host>/<path>` for selected hosts. Install
 Git LFS before cloning repositories that use it. The proxy seals LFS object
 actions under `lfs-obj/`. Send private credentials through the client's
 credential helper or authorization header.
+
+### Read-only Git mirrors
+
+The GitHub Git and generic Git routes automatically share anonymous Git
+protocol v2 objects within each configured upstream and route. Keep using
+your existing clone URL. To rewrite GitHub URLs for a pinned checkout,
+including submodules, run the following in a Git repository with a GitHub
+origin. Set `BASE` to the proxy and `COMMIT` to the full commit ID.
+
+```sh
+rewrite="url.${BASE%/}/github/default/git/.insteadOf"
+git config "$rewrite" https://github.com/
+git fetch --depth=1 --filter=blob:none --no-tags origin "$COMMIT"
+git checkout --detach "$COMMIT"
+git -c "$rewrite=https://github.com/" submodule update --init --recursive --depth=1 --filter=blob:none
+```
+
+Each submodule has its own mirror. The command-line rewrite reaches the
+initial submodule clone as well. Keep Git LFS installed for LFS downloads.
+
+The proxy checks anonymous access with a fresh upload-pack advertisement
+before serving local objects. It forwards `ls-refs` to the upstream. Even
+a warm checkout requires access to the origin for these checks. A replica
+restores verified packs from shared storage into a temporary bare repository.
+Native Git negotiates a fresh response using the client's wants, haves, depth
+and filter. Missing objects, including lazy blobs, populate the mirror on
+demand. A failed fetch such as HTTP 429 is returned to the client.
+
+Authenticated requests, cookies, unsupported extensions, other protocol
+versions and filters beyond `blob:none` bypass the mirror. The mirror uses
+SHA-1 repositories. Private and non-storable responses stay outside shared
+storage. Push is disabled.
 
 ### Other package managers
 

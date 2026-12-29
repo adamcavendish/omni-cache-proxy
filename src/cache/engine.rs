@@ -425,6 +425,18 @@ impl SharedCache {
     /// If shard quota is tight, runs one synchronous GC pass to physically reclaim any expired
     /// or evicted objects, then retries reservation once before falling back to `QuotaExceeded`.
     pub async fn reserve_fill(&self, key: &CacheKey, worst_case_bytes: u64) -> ReserveOutcome {
+        self.reserve_fill_with_lease(key, worst_case_bytes, self.cfg.ticket_lease_secs)
+            .await
+    }
+
+    /// Operations that must coalesce before contacting the origin need a
+    /// lease covering that transfer as well as the physical store PUT.
+    pub(crate) async fn reserve_fill_with_lease(
+        &self,
+        key: &CacheKey,
+        worst_case_bytes: u64,
+        lease_ttl: i64,
+    ) -> ReserveOutcome {
         if worst_case_bytes > self.cfg.max_single_object_bytes {
             return ReserveOutcome::Skipped(SkipReason::ObjectTooLarge);
         }
@@ -434,7 +446,6 @@ impl SharedCache {
 
         for pass in 0..2 {
             let now = self.clock.now_secs();
-            let lease_ttl = self.cfg.ticket_lease_secs;
             let epoch = self.cfg.storage_epoch;
             let kh = key_hash.clone();
 

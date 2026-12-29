@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::{
@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 use omni_cache_proxy::admin::refresh::ResourceRefreshOutcome;
 use omni_cache_proxy::cache::backend::{InMemoryObjectStore, ObjectStore};
 use omni_cache_proxy::cache::clock::MockClock;
-use omni_cache_proxy::config::{Config, GitRouteConfig, RoutesConfig};
+use omni_cache_proxy::config::{Config, GitHubRouteConfig, GitRouteConfig, RoutesConfig};
 use omni_cache_proxy::server::{RunningReplica, spawn_replica};
 use omni_cache_proxy::transport::build_upstream_client;
 
@@ -49,8 +49,10 @@ fn init_bare_git_repo(dir: &Path) -> PathBuf {
     };
 
     run(&work, &["init", "-b", "main"]);
+    run(&work, &["commit", "--allow-empty", "-m", "parent"]);
     std::fs::write(work.join("README.md"), "hello omni git proxy\n").unwrap();
-    run(&work, &["add", "README.md"]);
+    std::fs::write(work.join(".gitattributes"), "* text=auto\n").unwrap();
+    run(&work, &["add", "README.md", ".gitattributes"]);
     run(&work, &["commit", "-m", "initial commit"]);
     run(
         dir,
@@ -61,6 +63,7 @@ fn init_bare_git_repo(dir: &Path) -> PathBuf {
             bare.to_str().unwrap(),
         ],
     );
+    run(&bare, &["config", "uploadpack.allowFilter", "true"]);
     bare
 }
 
@@ -71,7 +74,10 @@ struct MockGitSmartOrigin {
     v1_refs_hits: Arc<AtomicUsize>,
     v2_refs_hits: Arc<AtomicUsize>,
     refs_304s: Arc<AtomicUsize>,
-    upload_pack_hits: Arc<AtomicUsize>,
+    fetches: Arc<AtomicUsize>,
+    deny_fetch: Arc<AtomicBool>,
+    revoked: Arc<AtomicBool>,
+    forbid_storage: Arc<AtomicBool>,
     private_hits: Arc<AtomicUsize>,
 }
 
@@ -86,7 +92,10 @@ impl MockGitSmartOrigin {
             v1_refs_hits: Arc::new(AtomicUsize::new(0)),
             v2_refs_hits: Arc::new(AtomicUsize::new(0)),
             refs_304s: Arc::new(AtomicUsize::new(0)),
-            upload_pack_hits: Arc::new(AtomicUsize::new(0)),
+            fetches: Arc::default(),
+            deny_fetch: Arc::default(),
+            revoked: Arc::default(),
+            forbid_storage: Arc::default(),
             private_hits: Arc::new(AtomicUsize::new(0)),
         };
 
@@ -112,6 +121,9 @@ impl MockGitSmartOrigin {
 }
 
 async fn origin_info_refs(State(st): State<MockGitSmartOrigin>, headers: HeaderMap) -> Response {
+    if st.revoked.load(Ordering::SeqCst) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if headers.contains_key(http::header::AUTHORIZATION) {
         st.private_hits.fetch_add(1, Ordering::SeqCst);
         return (
@@ -190,7 +202,24 @@ async fn origin_upload_pack(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    st.upload_pack_hits.fetch_add(1, Ordering::SeqCst);
+    if headers.contains_key(http::header::AUTHORIZATION)
+        || headers.contains_key(http::header::COOKIE)
+    {
+        return (StatusCode::FORBIDDEN, "credentialed fetch").into_response();
+    }
+    if st.revoked.load(Ordering::SeqCst) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if body
+        .get(4..)
+        .is_some_and(|p| p.starts_with(b"command=fetch"))
+    {
+        st.fetches.fetch_add(1, Ordering::SeqCst);
+        if st.deny_fetch.load(Ordering::SeqCst) {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let is_v2 = headers
         .get("git-protocol")
         .and_then(|v| v.to_str().ok())
@@ -221,10 +250,20 @@ async fn origin_upload_pack(
 
     (
         StatusCode::OK,
-        [(
-            http::header::CONTENT_TYPE,
-            "application/x-git-upload-pack-result",
-        )],
+        [
+            (
+                http::header::CONTENT_TYPE,
+                "application/x-git-upload-pack-result",
+            ),
+            (
+                http::header::CACHE_CONTROL,
+                if st.forbid_storage.load(Ordering::SeqCst) {
+                    "private, no-store"
+                } else {
+                    "no-cache"
+                },
+            ),
+        ],
         resp_bytes,
     )
         .into_response()
@@ -306,9 +345,11 @@ async fn run_git_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     );
     let v2_after_a = origin.v2_refs_hits.load(Ordering::SeqCst);
     let v1_after_a = origin.v1_refs_hits.load(Ordering::SeqCst);
-    assert_eq!(v2_after_a + v1_after_a, 1);
+    assert_eq!(v2_after_a + v1_after_a, 2);
 
-    // 2. Native `git clone --depth=1` via Replica B reuses cached info/refs (0 new info/refs origin hits!).
+    // The second client may refresh visibility and list refs, but cannot get packs upstream.
+    assert_eq!(origin.fetches.load(Ordering::SeqCst), 1);
+    origin.deny_fetch.store(true, Ordering::SeqCst);
     let clone_b = tempfile::tempdir().unwrap();
     let dest_b = clone_b.path().join("checkout-b");
     run_native_git_clone(&repo_url_b, &dest_b).await;
@@ -318,10 +359,17 @@ async fn run_git_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     );
     assert_eq!(
         origin.v2_refs_hits.load(Ordering::SeqCst) + origin.v1_refs_hits.load(Ordering::SeqCst),
-        1,
-        "Replica B must serve info/refs directly from shared cache"
+        3,
+        "Replica B must make a fresh anonymous visibility check"
     );
-    assert!(replica_b.metrics.snapshot().direct_hits >= 1);
+    assert_eq!(origin.fetches.load(Ordering::SeqCst), 1);
+    let counts = replica_b.metrics.snapshot();
+    assert_eq!(counts.git_mirror_hits, 1);
+    assert_eq!(counts.git_origin_fetches, 0);
+    assert!(counts.git_mirror_pack_bytes > 0);
+    assert_eq!(counts.git_origin_pack_bytes, 0);
+    assert_eq!(counts.git_origin_ls_refs, 1);
+    assert!(counts.direct_hits >= 2);
 
     // 3. Protocol version isolation (v1 vs v2), window expiry 304, and scoped force_refresh_repo.
     let client =
@@ -430,4 +478,147 @@ async fn git_e2e_dual_replica_in_memory() {
 #[ignore = "requires live RustFS instance (RUSTFS_ENDPOINT)"]
 async fn git_e2e_dual_replica_live_rustfs() {
     run_git_dual_replica_suite(live_rustfs_store("ocp-git-e2e").await).await;
+}
+
+#[tokio::test]
+async fn github_partial_mirror_coalesces_checks_visibility_and_expires() {
+    let root = tempfile::tempdir().unwrap();
+    let bare = init_bare_git_repo(root.path());
+    let head = Command::new("git")
+        .current_dir(&bare)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let commit = String::from_utf8(head.stdout).unwrap();
+    let origin = MockGitSmartOrigin::start(bare).await;
+    let clock = Arc::new(MockClock::new(1_740_000_000));
+    let store: Arc<dyn ObjectStore> = InMemoryObjectStore::new();
+    let spawn = |id: &str| {
+        let base = format!("http://{}", origin.addr);
+        let mut cfg =
+            make_git_replica_config(origin.addr, &root.path().join(id), "http://127.0.0.1:1");
+        cfg.routes.github.insert(
+            "default".into(),
+            GitHubRouteConfig {
+                upstream_web_base_url: base.clone(),
+                upstream_api_base_url: base.clone(),
+                upstream_raw_base_url: base,
+                allowed_redirect_hosts: vec!["127.0.0.1".into()],
+                allow_url_shortcut: false,
+                allow_archive_prefix: false,
+                allowed_shortcut_hosts: vec![],
+                revalidate_after_secs: 0,
+                metadata_retention_ttl_secs: 3600,
+                artifact_retention_ttl_secs: 3600,
+                allow_private_upstream: true,
+            },
+        );
+        let store = store.clone();
+        let clock = clock.clone();
+        async move { spawn_replica(&cfg, store, clock, vec![]).await.unwrap() }
+    };
+    let a = spawn("a").await;
+    let b = spawn("b").await;
+    let url = |node: &RunningReplica| {
+        format!(
+            "http://{}/github/default/git/sample.git",
+            node.data_plane_addr
+        )
+    };
+    let clone = |node: &RunningReplica, name: &str| {
+        let url = url(node);
+        let dest = root.path().join(name);
+        tokio::task::spawn_blocking(move || {
+            let out = Command::new("git")
+                .args([
+                    "-c",
+                    "protocol.version=2",
+                    "clone",
+                    "--depth=1",
+                    "--filter=blob:none",
+                    &url,
+                ])
+                .arg(&dest)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(dest.join("README.md")).unwrap(),
+                "hello omni git proxy\n"
+            );
+        })
+    };
+    // Two distinct fills (commit + tree, then lazy blob), shared across replicas.
+    tokio::try_join!(clone(&a, "one"), clone(&b, "two")).unwrap();
+    assert_eq!(origin.fetches.load(Ordering::SeqCst), 2);
+    a.abort();
+    b.abort();
+
+    let c = spawn("empty-spool").await;
+    origin.deny_fetch.store(true, Ordering::SeqCst);
+    clone(&c, "three").await.unwrap();
+    // An unfiltered negotiation is also possible once all of the tree's blobs are present.
+    run_native_git_clone(&url(&c), &root.path().join("four")).await;
+    assert_eq!(c.metrics.snapshot().git_mirror_hits, 3);
+    assert_eq!(origin.fetches.load(Ordering::SeqCst), 2);
+
+    // Send POSTs directly so cached discovery cannot mask the visibility boundary.
+    let client =
+        build_upstream_client(true, Duration::from_secs(5), Duration::from_secs(10)).unwrap();
+    let post = |repo: String| {
+        client
+            .post(&format!("{repo}/git-upload-pack"))
+            .unwrap()
+            .header(
+                http::HeaderName::from_static("git-protocol"),
+                HeaderValue::from_static("version=2"),
+            )
+            .header(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-git-upload-pack-request"),
+            )
+            .body(Bytes::from(format!(
+                "0011command=fetch0001000cdeepen 10032want {commit}0009done\n0000"
+            )))
+    };
+    let send = || post(url(&c));
+    assert_eq!(send().send().await.unwrap().status(), StatusCode::OK);
+    for key in [http::header::AUTHORIZATION, http::header::COOKIE] {
+        assert_eq!(
+            send()
+                .header(key, HeaderValue::from_static("test"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    origin.revoked.store(true, Ordering::SeqCst);
+    assert_eq!(send().send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    origin.revoked.store(false, Ordering::SeqCst);
+    let other = format!("http://{}/git/tuna/sample.git", c.data_plane_addr);
+    assert_eq!(
+        post(other).send().await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    clock.advance(Duration::from_secs(3700));
+    assert_eq!(
+        send().send().await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    origin.deny_fetch.store(false, Ordering::SeqCst);
+    origin.forbid_storage.store(true, Ordering::SeqCst);
+    assert_eq!(send().send().await.unwrap().status(), StatusCode::OK);
+    origin.deny_fetch.store(true, Ordering::SeqCst);
+    assert_eq!(
+        send().send().await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(c.metrics.snapshot().git_mirror_hits, 4);
+    c.abort();
 }

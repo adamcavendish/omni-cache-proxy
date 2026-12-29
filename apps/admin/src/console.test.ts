@@ -208,3 +208,9 @@ it("distinguishes distributions, metadata and indexes in both languages", () => 
     ).toBe(3);
   }
 });
+
+it("labels Git object mirrors separately from advertisements", () => {
+  expect(resourceType("object_mirror", en)).toBe("Git object mirror");
+  expect(resourceType("object_mirror", (_, zh) => zh)).toBe("Git 对象镜像");
+  expect(resourceType("info_refs", en)).toBe("Git references");
+});

@@ -11,6 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use super::git_mirror::Mirror;
 use crate::admin::metrics::ProxyMetrics;
 use crate::cache::CacheKey;
 use crate::cache::clock::Clock;
@@ -251,8 +252,13 @@ impl GitHubAdapter {
         req_body: Bytes,
     ) -> ProxyHttpResponse {
         // Never implicitly enable Git push (`git-receive-pack`).
-        if remainder.ends_with("/git-receive-pack")
-            || query.is_some_and(|q| q.contains("service=git-receive-pack"))
+        if remainder
+            .trim_end_matches('/')
+            .ends_with("/git-receive-pack")
+            || query.is_some_and(|q| {
+                url::form_urlencoded::parse(q.as_bytes())
+                    .any(|(k, v)| k == "service" && v == "git-receive-pack")
+            })
         {
             return text_error(
                 StatusCode::FORBIDDEN,
@@ -270,14 +276,16 @@ impl GitHubAdapter {
                 .await;
         }
 
-        // Smart HTTP Git (`info/refs`, `git-upload-pack`, etc.): strictly pass-through.
-        if *method != Method::GET && *method != Method::HEAD && *method != Method::POST {
+        // Keep discovery live. Only upload-pack can consult the object mirror.
+        if *method != Method::GET
+            && *method != Method::HEAD
+            && !(*method == Method::POST && remainder.ends_with("/git-upload-pack"))
+        {
             return text_error(StatusCode::METHOD_NOT_ALLOWED, "unsupported Git method");
         }
         self.metrics
             .github_git_requests
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
         if has_client_credentials(client_headers) {
             self.metrics
                 .github_private_pass_through
@@ -292,6 +300,42 @@ impl GitHubAdapter {
             ),
             query,
         );
+        if *method == Method::POST
+            && let Some(repo) = remainder.strip_suffix("/git-upload-pack")
+        {
+            let policy = self.build_target_policy(route, &upstream_url);
+            let mirror = Mirror {
+                cache: &self.cache,
+                spool: &self.spool,
+                metrics: &self.metrics,
+                policy: &policy,
+                client: if route.allow_private_upstream {
+                    &self.private_client
+                } else {
+                    &self.public_client
+                },
+                ecosystem: "github",
+                route_id,
+                base: &route.upstream_web_base_url,
+                repo,
+                revision: self.config_revision,
+                ttl: route.artifact_retention_ttl_secs,
+            };
+            let url = &upstream_url;
+            return mirror
+                .upload(
+                    client_headers,
+                    req_body,
+                    query,
+                    |headers, body| async move {
+                        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+                        self.forward_raw_request(route, method, url, &headers, body, true)
+                            .await
+                    },
+                )
+                .await;
+        }
+        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
         self.forward_raw_request(route, method, &upstream_url, client_headers, req_body, true)
             .await
     }
@@ -1642,7 +1686,10 @@ impl GitHubAdapter {
         let mut out_headers = HeaderMap::new();
         for (name, val) in &resp_headers {
             if !is_hop_by_hop_or_host(name) && *name != http::header::CONTENT_LENGTH {
-                if name == http::header::LINK {
+                if name == http::header::LINK
+                    || name == http::header::CACHE_CONTROL
+                    || name == http::header::VARY
+                {
                     out_headers.append(name.clone(), val.clone());
                 } else {
                     out_headers.insert(name.clone(), val.clone());

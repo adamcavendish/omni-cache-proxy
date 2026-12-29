@@ -30,8 +30,9 @@ for service in proxy-a proxy-b; do
 done
 ```
 
-If either mount is unwritable, set the `tmpfs` line for **both** replicas in
-`docker-compose.yml` as follows. Keep the root filesystem read-only.
+The example sets the owner and mode on both mounts for the non-root proxy.
+If upgrading an older file, check that both replicas have this setting.
+Keep the root filesystem read-only.
 
 ```yaml
 tmpfs:

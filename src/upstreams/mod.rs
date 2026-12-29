@@ -12,6 +12,7 @@ pub mod conda;
 pub mod cran;
 pub mod crates_io;
 pub mod git;
+mod git_mirror;
 pub mod github;
 pub mod github_token;
 pub mod go_proxy;

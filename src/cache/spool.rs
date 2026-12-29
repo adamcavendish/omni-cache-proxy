@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+const REPO_PREFIX: &str = ".ocp-git-";
 const SPOOL_FILE_PREFIX: &str = ".ocp-spool-";
 
 #[derive(Debug, Error)]
@@ -57,6 +58,26 @@ impl SpoolManager {
         self.in_flight_bytes.load(Ordering::Acquire)
     }
 
+    pub(crate) fn git_snapshot_limit(&self) -> u64 {
+        self.max_single_object_bytes
+            .min(self.max_concurrent_fill_bytes / 2)
+    }
+
+    /// Charge native Git's scratch files to the same budget as HTTP staging.
+    pub(crate) fn git_workspace(&self, bytes: u64) -> Result<GitWorkspace, SpoolError> {
+        let dir = tempfile::Builder::new()
+            .prefix(REPO_PREFIX)
+            .tempdir_in(&self.cache_dir)?;
+        reserve(&self.in_flight_bytes, self.max_concurrent_fill_bytes, bytes)?;
+        Ok(GitWorkspace {
+            dir,
+            _budget: Budget {
+                counter: self.in_flight_bytes.clone(),
+                bytes,
+            },
+        })
+    }
+
     /// Starts a new staging file. If `expected_len` is already known to exceed the single-object
     /// cap, fails immediately without creating a file on disk.
     pub fn begin(&self, expected_len: Option<u64>) -> Result<SpoolWriter, SpoolError> {
@@ -87,6 +108,44 @@ impl SpoolManager {
     }
 }
 
+fn reserve(counter: &AtomicU64, limit: u64, len: u64) -> Result<(), SpoolError> {
+    // Reserve process-wide concurrent fill budget atomically.
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if len > limit.saturating_sub(current) {
+            return Err(SpoolError::ConcurrentBudgetExhausted { limit });
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + len,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => current = actual,
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) struct GitWorkspace {
+    pub dir: tempfile::TempDir,
+    // Drop the directory before releasing capacity.
+    _budget: Budget,
+}
+
+struct Budget {
+    counter: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for Budget {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 pub struct SpoolWriter {
     path: PathBuf,
     file: Option<File>,
@@ -107,26 +166,7 @@ impl SpoolWriter {
             });
         }
 
-        // Reserve process-wide concurrent fill budget atomically.
-        let mut current = self.in_flight_bytes.load(Ordering::Acquire);
-        loop {
-            let next_total = current.saturating_add(len);
-            if next_total > self.max_concurrent_fill_bytes {
-                return Err(SpoolError::ConcurrentBudgetExhausted {
-                    limit: self.max_concurrent_fill_bytes,
-                });
-            }
-            match self.in_flight_bytes.compare_exchange_weak(
-                current,
-                next_total,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-
+        reserve(&self.in_flight_bytes, self.max_concurrent_fill_bytes, len)?;
         let write_result = match self.file.as_mut() {
             Some(file) => file.write_all(chunk),
             None => Err(io::Error::other("spool file already finalized")),
@@ -213,6 +253,10 @@ fn cleanup_stale_spool_files(dir: &Path) -> io::Result<()> {
             && name.starts_with(SPOOL_FILE_PREFIX)
         {
             let _ = fs::remove_file(entry.path());
+        } else if entry.file_name().to_string_lossy().starts_with(REPO_PREFIX)
+            && entry.file_type()?.is_dir()
+        {
+            fs::remove_dir_all(entry.path())?;
         }
     }
     Ok(())
@@ -221,6 +265,27 @@ fn cleanup_stale_spool_files(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_git_and_staging_share_capacity_and_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stale = tmp.path().join(".ocp-git-stale");
+        fs::create_dir(&stale).unwrap();
+        fs::write(stale.join("HEAD"), "stale").unwrap();
+        let manager = SpoolManager::new(tmp.path().to_path_buf(), 10, 12).unwrap();
+        assert!(!stale.exists());
+        assert_eq!(manager.git_snapshot_limit(), 6);
+        let mut writer = manager.begin(None).unwrap();
+        writer.write_chunk(b"1234").unwrap();
+        let repo = manager.git_workspace(8).unwrap();
+        assert!(manager.git_workspace(1).is_err());
+        assert!(writer.write_chunk(b"a").is_err());
+        let dir = repo.dir.path().to_owned();
+        drop(repo);
+        assert!(!dir.exists());
+        writer.write_chunk(b"a").unwrap();
+        assert_eq!(manager.in_flight_bytes(), 5);
+    }
 
     #[test]
     fn spool_writes_verifies_sha256_and_cleans_up_on_drop() {
