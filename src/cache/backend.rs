@@ -8,9 +8,11 @@ use bytes::Bytes;
 use http::StatusCode;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::io::AsyncReadExt;
 use tokio::sync::RwLock;
 
-use crate::cache::s3_sigv4::{S3Client, S3Error};
+use crate::cache::s3_sigv4::{S3Client, S3Error, S3PutResult};
+use crate::cache::spool::StagedObject;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -48,6 +50,31 @@ pub trait ObjectStore: Send + Sync {
     ) -> StoreFuture<'a, ConditionalGetResult>;
 
     fn put_if_none_match_star<'a>(&'a self, key: &'a str, body: Bytes) -> StoreFuture<'a, String>;
+
+    /// Buffered fallback for in-memory stores. RustFS streams from disk.
+    fn put_staged_if_absent<'a>(
+        &'a self,
+        key: &'a str,
+        prefix: Bytes,
+        staged: &'a StagedObject,
+    ) -> StoreFuture<'a, String> {
+        Box::pin(async move {
+            let mut bytes = prefix.to_vec();
+            let count = tokio::fs::File::open(staged.path())
+                .await
+                .map_err(|e| StoreError::Unavailable(e.to_string()))?
+                .take(staged.size().saturating_add(1))
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+            if count as u64 != staged.size() {
+                return Err(StoreError::Unavailable(
+                    "staged object length changed".into(),
+                ));
+            }
+            self.put_if_none_match_star(key, bytes.into()).await
+        })
+    }
 
     fn put_if_match<'a>(
         &'a self,
@@ -242,6 +269,20 @@ fn map_s3_err(err: S3Error) -> StoreError {
     }
 }
 
+fn create_result(res: S3PutResult) -> Result<String, StoreError> {
+    match res.status {
+        s if s.is_success() => res
+            .etag
+            .ok_or_else(|| StoreError::Unavailable("S3 PUT missing ETag".into())),
+        StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => {
+            Err(StoreError::PreconditionFailed)
+        }
+        status => Err(StoreError::Unavailable(format!(
+            "unexpected S3 conditional create status {status}"
+        ))),
+    }
+}
+
 impl ObjectStore for RustFsObjectStore {
     fn get_conditional<'a>(
         &'a self,
@@ -284,17 +325,23 @@ impl ObjectStore for RustFsObjectStore {
                 .put_object(key, body, Some("*"), None)
                 .await
                 .map_err(map_s3_err)?;
-            match res.status {
-                s if s.is_success() => res
-                    .etag
-                    .ok_or_else(|| StoreError::Unavailable("S3 PUT missing ETag".into())),
-                StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => {
-                    Err(StoreError::PreconditionFailed)
-                }
-                status => Err(StoreError::Unavailable(format!(
-                    "unexpected S3 conditional create status {status}"
-                ))),
-            }
+            create_result(res)
+        })
+    }
+
+    fn put_staged_if_absent<'a>(
+        &'a self,
+        key: &'a str,
+        prefix: Bytes,
+        staged: &'a StagedObject,
+    ) -> StoreFuture<'a, String> {
+        Box::pin(async move {
+            let res = self
+                .client
+                .put_staged(key, prefix, staged)
+                .await
+                .map_err(map_s3_err)?;
+            create_result(res)
         })
     }
 

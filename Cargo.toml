@@ -12,6 +12,7 @@ base64 = "0.23"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gix = { version = "0.87", default-features = false, features = ["sha1"] }
 gix-pack = { version = "0.74", default-features = false, features = ["streaming-input"] }
 hex = "0.4"

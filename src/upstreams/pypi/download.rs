@@ -1,0 +1,631 @@
+//! Cold PyPI downloads. The bounded queues carry live data. A reader that
+//! arrives late or falls behind reads only its missing prefix from the spool.
+use std::collections::HashMap;
+use std::io;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::response::Response;
+use bytes::{Bytes, BytesMut};
+use futures_util::{Stream, StreamExt, stream};
+use http::{HeaderMap, HeaderValue, StatusCode};
+use http_body_util::BodyExt;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep_until, timeout};
+
+use crate::admin::metrics::ProxyMetrics;
+use crate::cache::CacheKey;
+use crate::cache::engine::{FillOutcome, SharedCache};
+use crate::cache::ledger::{ObjectEnvelopeMeta, ValidatorSummary};
+use crate::cache::spool::{SpoolFile, SpoolManager, SpoolWriter};
+
+const CHUNK: usize = 64 * 1024;
+const MAX_READERS: usize = 64;
+const MAX_DOWNLOADS: usize = 256;
+const STAGE_TIMEOUT: Duration = Duration::from_secs(1);
+const STAGE_QUEUE: usize = 8;
+const READER_TIMEOUT: Duration = Duration::from_millis(250);
+const RECONNECT: Duration = Duration::from_secs(2);
+
+pub(super) async fn begin(spool: Arc<SpoolManager>, length: Option<u64>) -> Option<SpoolWriter> {
+    let open = tokio::task::spawn_blocking(move || spool.begin(length).ok());
+    let writer = timeout(STAGE_TIMEOUT, open)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+    if writer.is_none() {
+        tracing::debug!("PyPI staging unavailable");
+    }
+    writer
+}
+
+pub(super) fn response(
+    status: StatusCode,
+    mut headers: HeaderMap,
+    body: Body,
+    label: &'static str,
+) -> Response {
+    headers.insert("x-ocp-cache", HeaderValue::from_static(label));
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
+}
+
+struct Origin {
+    body: aioduct::body::RequestBodySend,
+    length: Option<u64>,
+    expected: Option<String>,
+    hash: Sha256,
+    received: u64,
+    tail: Bytes,
+    done: bool,
+    metrics: Arc<ProxyMetrics>,
+}
+
+impl Origin {
+    fn failed(&self) -> io::Error {
+        self.metrics
+            .integrity_failures
+            .fetch_add(1, Ordering::Relaxed);
+        io::Error::other("incomplete or invalid PyPI download")
+    }
+
+    async fn next(mut self) -> io::Result<Option<(Bytes, Self)>> {
+        if self.done {
+            return Ok(None);
+        }
+        while let Some(frame) = self.body.frame().await {
+            let Ok(mut data) = frame.map_err(|_| self.failed())?.into_data() else {
+                continue;
+            };
+            if data.is_empty() {
+                continue;
+            }
+            let len = data.len() as u64;
+            self.metrics
+                .origin_body_bytes
+                .fetch_add(len, Ordering::Relaxed);
+            self.received += len;
+            if self.length.is_some_and(|n| self.received > n) {
+                return Err(self.failed());
+            }
+            if self.expected.is_some() {
+                self.hash.update(&data);
+                // A Content-Length client can declare success without polling
+                // EOF. Never give it the final byte until both checks pass.
+                if self.length.is_none_or(|n| self.received == n) {
+                    let tail = data.split_off(data.len() - 1);
+                    if !self.tail.is_empty() {
+                        let mut joined = BytesMut::with_capacity(data.len() + 1);
+                        joined.extend_from_slice(&self.tail);
+                        joined.extend_from_slice(&data);
+                        data = joined.freeze();
+                    }
+                    self.tail = tail;
+                }
+            }
+            if !data.is_empty() {
+                return Ok(Some((data, self)));
+            }
+        }
+        if self.length.is_some_and(|n| self.received != n) {
+            return Err(self.failed());
+        }
+        if let Some(expected) = &self.expected {
+            if !expected.eq_ignore_ascii_case(&hex::encode(self.hash.finalize_reset())) {
+                return Err(self.failed());
+            }
+            self.metrics
+                .origin_full_fetches
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.done = true;
+        Ok((!self.tail.is_empty()).then(|| (std::mem::take(&mut self.tail), self)))
+    }
+}
+
+pub(super) fn verified(
+    upstream: aioduct::Response,
+    expected: Option<String>,
+    metrics: Arc<ProxyMetrics>,
+) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+    let origin = Origin {
+        length: upstream.content_length(),
+        body: upstream.into_body(),
+        expected,
+        metrics,
+        hash: Sha256::new(),
+        received: 0,
+        tail: Bytes::new(),
+        done: false,
+    };
+    stream::try_unfold(origin, Origin::next)
+}
+
+// The exact target (including query) is only used in memory. Never log it
+// or add it to the persistent content-addressed key.
+type Identity = (CacheKey, String);
+type Join = oneshot::Sender<Response>;
+type Registry = Arc<Mutex<HashMap<Identity, mpsc::Sender<Join>>>>;
+
+#[derive(Default)]
+pub(super) struct Downloads(Registry);
+
+pub(super) enum Claim {
+    Lead(Leader),
+    Joined(Response),
+    Bypass,
+}
+
+pub(super) struct Leader {
+    registry: Registry,
+    id: Identity,
+    joins: mpsc::Receiver<Join>,
+}
+
+impl Drop for Leader {
+    fn drop(&mut self) {
+        self.registry.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl Downloads {
+    pub(super) async fn claim(&self, key: &CacheKey, target: &str) -> Claim {
+        let id = (key.clone(), target.to_owned());
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self.0.lock().unwrap();
+            if let Some(active) = map.get(&id) {
+                if active.try_send(tx).is_err() {
+                    return Claim::Bypass;
+                }
+            } else {
+                if map.len() >= MAX_DOWNLOADS {
+                    return Claim::Bypass;
+                }
+                let (tx, joins) = mpsc::channel(MAX_READERS);
+                map.insert(id.clone(), tx);
+                return Claim::Lead(Leader {
+                    registry: self.0.clone(),
+                    id,
+                    joins,
+                });
+            }
+        }
+        // The owner may discover a private response, fail, or be cancelled
+        // before sending headers. In that case each waiter fetches on its own.
+        rx.await.map_or(Claim::Bypass, Claim::Joined)
+    }
+}
+
+pub(super) struct Publication {
+    pub cache: Arc<SharedCache>,
+    pub key: CacheKey,
+    pub validator: ValidatorSummary,
+    pub ttl: i64,
+    pub content_type: &'static str,
+    pub config_revision: u64,
+    pub sha: String,
+}
+
+impl Publication {
+    async fn publish(self, writer: SpoolWriter) {
+        let Ok(Ok(staged)) = tokio::task::spawn_blocking(move || writer.finish()).await else {
+            tracing::debug!("PyPI staging finish failed");
+            return;
+        };
+        let meta = ObjectEnvelopeMeta {
+            status_code: 200,
+            headers: vec![("content-type".into(), self.content_type.into())],
+            sha256_hex: self.sha.to_ascii_lowercase(),
+            content_length: staged.size(),
+            config_revision: self.config_revision,
+        };
+        if !matches!(
+            self.cache
+                .fill_staged(&self.key, &meta, &staged, self.validator, self.ttl)
+                .await,
+            FillOutcome::Published(_)
+        ) {
+            tracing::debug!("PyPI download completed without cache publication");
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Packet {
+    offset: u64,
+    bytes: Bytes,
+}
+
+struct Reader {
+    replay: Option<tokio::fs::File>,
+    file: Arc<SpoolFile>,
+    complete: Arc<OnceLock<u64>>,
+    live: mpsc::Receiver<Packet>,
+    _attached: watch::Receiver<()>,
+    pending: Option<Packet>,
+    offset: u64,
+}
+
+impl Reader {
+    async fn next(mut self) -> io::Result<Option<(Bytes, Self)>> {
+        loop {
+            if self.pending.is_none() {
+                self.pending = self.live.recv().await;
+            }
+            let end = match &self.pending {
+                Some(packet) => packet.offset,
+                None => *self
+                    .complete
+                    .get()
+                    .ok_or_else(|| io::Error::other("PyPI transfer interrupted"))?,
+            };
+            if self.offset < end {
+                if self.replay.is_none() {
+                    let mut file = tokio::fs::File::open(self.file.path()).await?;
+                    file.seek(io::SeekFrom::Start(self.offset)).await?;
+                    self.replay = Some(file);
+                }
+                let mut bytes = vec![0; (end - self.offset).min(CHUNK as u64) as usize];
+                self.replay.as_mut().unwrap().read_exact(&mut bytes).await?;
+                self.offset += bytes.len() as u64;
+                return Ok(Some((bytes.into(), self)));
+            }
+            let Some(packet) = self.pending.take() else {
+                return Ok(None);
+            };
+            if !packet.bytes.is_empty() {
+                self.replay = None;
+                self.offset += packet.bytes.len() as u64;
+                return Ok(Some((packet.bytes, self)));
+            }
+        }
+    }
+}
+
+// Let the origin and live readers keep moving during short disk stalls.
+// Only a reader replaying a gap needs a confirmed on-disk prefix.
+struct Staging {
+    queue: mpsc::Sender<Bytes>,
+    written: watch::Receiver<u64>,
+    worker: tokio::task::JoinHandle<Option<SpoolWriter>>,
+}
+
+impl Staging {
+    fn new(mut writer: SpoolWriter) -> Self {
+        let (queue, mut rx) = mpsc::channel::<Bytes>(STAGE_QUEUE);
+        let (progress, written) = watch::channel(0);
+        let worker = tokio::spawn(async move {
+            let mut offset = 0;
+            let mut batch = Vec::new();
+            while rx.recv_many(&mut batch, STAGE_QUEUE).await != 0 {
+                let write = tokio::task::spawn_blocking(move || {
+                    for bytes in batch.drain(..) {
+                        writer.write_chunk(&bytes).ok()?;
+                        offset += bytes.len() as u64;
+                    }
+                    Some((writer, batch, offset))
+                });
+                let Ok(Some(result)) = write.await else {
+                    tracing::debug!("PyPI staging write failed or exceeded quota");
+                    return None;
+                };
+                (writer, batch, offset) = result;
+                progress.send(offset).ok()?;
+            }
+            Some(writer)
+        });
+        Self {
+            queue,
+            written,
+            worker,
+        }
+    }
+
+    async fn catch_up(&mut self, end: u64) -> bool {
+        matches!(
+            timeout(STAGE_TIMEOUT, self.written.wait_for(|&n| n >= end)).await,
+            Ok(Ok(_))
+        )
+    }
+
+    async fn finish(self) -> Option<SpoolWriter> {
+        drop(self.queue);
+        // Keep the progress receiver alive until the last queued write.
+        let result = self.worker.await.ok()?;
+        drop(self.written);
+        result
+    }
+}
+
+struct Transfer {
+    file: Arc<SpoolFile>,
+    headers: HeaderMap,
+    attached: watch::Sender<()>,
+    complete: Arc<OnceLock<u64>>,
+    readers: Vec<mpsc::Sender<Packet>>,
+    offset: u64,
+}
+
+impl Transfer {
+    fn new(headers: HeaderMap, writer: &SpoolWriter) -> Self {
+        Self {
+            file: writer.reader(),
+            headers,
+            attached: watch::channel(()).0,
+            complete: Arc::default(),
+            readers: Vec::new(),
+            offset: 0,
+        }
+    }
+
+    fn finish(&mut self) {
+        // Closing queues without setting this marker signals a failed body.
+        let _ = self.complete.set(self.offset);
+        self.readers.clear();
+    }
+
+    fn subscribe(&mut self, label: &'static str) -> Response {
+        let (tx, live) = mpsc::channel(4);
+        if self.complete.get().is_none() {
+            self.readers.push(tx);
+        }
+        let reader = Reader {
+            replay: None,
+            live,
+            _attached: self.attached.subscribe(),
+            file: self.file.clone(),
+            complete: self.complete.clone(),
+            // Immediately replay the staged prefix even if the origin stalls.
+            pending: Some(Packet {
+                offset: self.offset,
+                bytes: Bytes::new(),
+            }),
+            offset: 0,
+        };
+        response(
+            StatusCode::OK,
+            self.headers.clone(),
+            Body::from_stream(stream::try_unfold(reader, Reader::next)),
+            label,
+        )
+    }
+
+    fn join(&mut self, request: Join) {
+        self.readers.retain(|tx| !tx.is_closed());
+        if self.attached.receiver_count() < MAX_READERS && !request.is_closed() {
+            let _ = request.send(self.subscribe("coalesced"));
+        }
+    }
+
+    async fn send(&mut self, bytes: Bytes, staging: &mut Option<Staging>) {
+        let packet = Packet {
+            offset: self.offset,
+            bytes: bytes.clone(),
+        };
+        self.offset += bytes.len() as u64;
+        let mut behind = Vec::new();
+        self.readers.retain(|tx| match tx.try_send(packet.clone()) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                behind.push(tx.clone());
+                true
+            }
+        });
+        if let Some(stage) = staging {
+            let queued = matches!(
+                timeout(STAGE_TIMEOUT, stage.queue.send(bytes)).await,
+                Ok(Ok(()))
+            );
+            // Never skip a packet for a slow reader until it is safe to
+            // replay. On failure, forward it directly to that reader.
+            if !queued || (!behind.is_empty() && !stage.catch_up(self.offset).await) {
+                tracing::debug!(
+                    offset = self.offset,
+                    "PyPI staging stopped, forwarding only"
+                );
+                *staging = None;
+            }
+        }
+        // Normally a gap is recovered from the file on the next packet or
+        // at EOF. After a staging failure, fall back to bounded backpressure.
+        if staging.is_none() {
+            // Once replay is unavailable, a stalled second reader cannot
+            // hold every other download open indefinitely.
+            let deadline = Instant::now() + READER_TIMEOUT;
+            for tx in behind {
+                if self.readers.len() == 1 {
+                    let _ = tx.send(packet.clone()).await;
+                } else if tokio::time::timeout_at(deadline, tx.send(packet.clone()))
+                    .await
+                    .is_err()
+                {
+                    self.readers.retain(|reader| !reader.same_channel(&tx));
+                }
+            }
+        }
+    }
+}
+
+impl Leader {
+    pub(super) fn start(
+        self,
+        headers: HeaderMap,
+        stream: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
+        writer: SpoolWriter,
+        publication: Publication,
+    ) -> Response {
+        let mut transfer = Transfer::new(headers, &writer);
+        let response = transfer.subscribe("origin-stream");
+        tokio::spawn(async move {
+            let mut stream = std::pin::pin!(stream);
+            let mut leader = Some(self);
+            let mut staging = Some(Staging::new(writer));
+            let mut deadline = None;
+            loop {
+                tokio::select! {
+                    Some(request) = async { leader.as_mut().unwrap().joins.recv().await }, if leader.is_some() => {
+                        if let Some(stage) = &mut staging
+                            && stage.catch_up(transfer.offset).await
+                        {
+                            transfer.join(request);
+                            deadline = None;
+                        }
+                    }
+                    _ = transfer.attached.closed(), if deadline.is_none() => {
+                        if staging.is_none() {return}
+                        deadline = Some(Instant::now() + RECONNECT);
+                    }
+                    _ = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => return,
+                    next = stream.next() => {
+                        let Some(result) = next else {break};
+                        let Ok(mut data) = result else {return};
+                        while !data.is_empty() {
+                            let bytes = data.split_to(data.len().min(CHUNK));
+                            transfer.send(bytes,&mut staging).await;
+                            if staging.is_none() {
+                                leader = None;
+                                if transfer.readers.is_empty() {return}
+                            }
+                        }
+                    }
+                }
+            }
+            transfer.finish();
+            if let (Some(mut leader), Some(stage)) = (leader, staging) {
+                // Readers have already received EOF. Finish the spool before
+                // allowing any late arrivals to replay the complete file.
+                let Ok(Some(writer)) = timeout(Duration::from_secs(5), stage.finish()).await else {
+                    tracing::debug!("PyPI staging did not complete");
+                    return;
+                };
+                let mut publish = std::pin::pin!(publication.publish(writer));
+                loop {
+                    tokio::select! {
+                        _ = &mut publish => break,
+                        Some(request) = leader.joins.recv() => transfer.join(request),
+                    }
+                }
+                // A join can race the final CAS. Serve requests already
+                // admitted before retiring this flight.
+                leader.joins.close();
+                while let Ok(request) = leader.joins.try_recv() {
+                    transfer.join(request);
+                }
+            }
+        });
+        response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_delivery_continues_when_the_disk_worker_is_busy() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let spool = SpoolManager::new(tmp.path().to_owned(), 32, 32).unwrap();
+            let writer = spool.begin(None).unwrap();
+            let mut transfer = Transfer::new(HeaderMap::new(), &writer);
+            let mut staging = Some(Staging::new(writer));
+            let mut body = transfer.subscribe("live").into_body();
+            // Occupy the only blocking thread until the client gets all
+            // four frames. A synchronous wait for each write would deadlock.
+            let (release, wait) = oneshot::channel();
+            let busy = tokio::task::spawn_blocking(move || wait.blocking_recv());
+            timeout(Duration::from_millis(500), async {
+                for byte in 0..4 {
+                    transfer.send(Bytes::from(vec![byte]), &mut staging).await;
+                    let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                    assert_eq!(frame.as_ref(), &[byte]);
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(spool.in_flight_bytes(), 0);
+            release.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+            let writer = staging.unwrap().finish().await.unwrap();
+            assert_eq!(writer.finish().unwrap().size(), 4);
+        });
+    }
+
+    #[tokio::test]
+    async fn a_slow_reader_replays_gaps_and_keeps_its_budget_until_eof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let limit = (CHUNK * 12) as u64;
+        let spool = SpoolManager::new(tmp.path().to_owned(), limit, limit).unwrap();
+        let writer = spool.begin(None).unwrap();
+        let mut transfer = Transfer::new(HeaderMap::new(), &writer);
+        let mut staging = Some(Staging::new(writer));
+        let slow = transfer.subscribe("slow").into_body();
+        let mut fast = transfer.subscribe("fast").into_body();
+        // Deliberately never poll the first reader while filling beyond
+        // the live queue's capacity. The fast reader still gets every frame.
+        for n in 0..12 {
+            let data = Bytes::from(vec![n; CHUNK]);
+            transfer.send(data.clone(), &mut staging).await;
+            assert_eq!(
+                fast.frame().await.unwrap().unwrap().into_data().unwrap(),
+                data
+            );
+        }
+        transfer.finish();
+        drop(fast);
+        drop(transfer);
+        drop(staging.unwrap().finish().await.unwrap());
+        assert_eq!(spool.in_flight_bytes(), limit);
+        let bytes = slow.collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len() as u64, limit);
+        for (n, chunk) in bytes.chunks(CHUNK).enumerate() {
+            assert!(chunk.iter().all(|byte| *byte == n as u8));
+        }
+        assert_eq!(spool.in_flight_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn exhausted_quota_preserves_the_prefix_and_forwards_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Arc::new(SpoolManager::new(tmp.path().to_owned(), 32, 5).unwrap());
+        assert!(begin(spool.clone(), Some(33)).await.is_none());
+        let writer = spool.begin(None).unwrap();
+        let mut transfer = Transfer::new(HeaderMap::new(), &writer);
+        let mut staging = Some(Staging::new(writer));
+        let first = transfer.subscribe("first");
+        transfer
+            .send(Bytes::from_static(b"hello"), &mut staging)
+            .await;
+        assert!(staging.as_mut().unwrap().catch_up(transfer.offset).await);
+        let second = transfer.subscribe("second");
+        transfer
+            .send(Bytes::from_static(b" world"), &mut staging)
+            .await;
+        assert!(!staging.as_mut().unwrap().catch_up(transfer.offset).await);
+        transfer.send(Bytes::from_static(b"!"), &mut staging).await;
+        assert!(staging.is_none());
+        transfer.finish();
+        drop(transfer);
+        for resp in [first, second] {
+            assert_eq!(
+                resp.into_body().collect().await.unwrap().to_bytes(),
+                "hello world!"
+            );
+        }
+        assert_eq!(spool.in_flight_bytes(), 0);
+    }
+}

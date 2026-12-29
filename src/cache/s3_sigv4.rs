@@ -1,15 +1,21 @@
 use std::collections::BTreeMap;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use aioduct::{Response, TokioClient};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use time::OffsetDateTime;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf};
 use url::Url;
 
+use crate::cache::spool::StagedObject;
 use crate::config::secrets::StorageCredentials;
 use crate::transport::build_upstream_client;
 
@@ -72,6 +78,69 @@ pub struct S3Client {
     credentials: StorageCredentials,
 }
 
+const CHUNK: usize = 64 * 1024;
+
+// aioduct derives Content-Length from the body size hint. RustFS requires
+// the exact length, including the envelope header, even for a streamed PUT.
+struct StagedBody {
+    prefix: Option<Bytes>,
+    file: tokio::fs::File,
+    buffer: Vec<u8>,
+    remaining: u64,
+}
+
+impl Body for StagedBody {
+    type Data = Bytes;
+    type Error = aioduct::Error;
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        let bytes = if let Some(header) = this.prefix.take() {
+            header
+        } else {
+            if this.remaining == 0 {
+                return Poll::Ready(None);
+            }
+            this.buffer
+                .resize(this.remaining.min(CHUNK as u64) as usize, 0);
+            let mut buf = ReadBuf::new(&mut this.buffer);
+            ready!(Pin::new(&mut this.file).poll_read(cx, &mut buf))?;
+            let n = buf.filled().len();
+            if n == 0 {
+                return Poll::Ready(Some(Err(std::io::Error::from(
+                    std::io::ErrorKind::UnexpectedEof,
+                )
+                .into())));
+            }
+            this.buffer.truncate(n);
+            Bytes::from(std::mem::take(&mut this.buffer))
+        };
+        this.remaining -= bytes.len() as u64;
+        Poll::Ready(Some(Ok(Frame::data(bytes))))
+    }
+}
+
+enum Payload {
+    Buffered(Bytes),
+    Streaming {
+        hash: String,
+        body: aioduct::body::RequestBodySend,
+    },
+}
+
+impl From<Bytes> for Payload {
+    fn from(value: Bytes) -> Self {
+        Self::Buffered(value)
+    }
+}
+
 impl S3Client {
     pub fn new(cfg: S3Config) -> Result<Self, S3Error> {
         let endpoint =
@@ -111,6 +180,58 @@ impl S3Client {
         &self,
         key: &str,
         body: Bytes,
+        if_none_match: Option<&str>,
+        if_match: Option<&str>,
+    ) -> Result<S3PutResult, S3Error> {
+        self.put_payload(key, body.into(), if_none_match, if_match)
+            .await
+    }
+
+    /// Sign the exact existing object envelope, then rewind the same file
+    /// and stream a single conditional PUT with a known Content-Length.
+    pub(crate) async fn put_staged(
+        &self,
+        key: &str,
+        prefix: Bytes,
+        staged: &StagedObject,
+    ) -> Result<S3PutResult, S3Error> {
+        let io_error = |e: std::io::Error| S3Error::Transport(e.to_string());
+        let mut file = tokio::fs::File::open(staged.path())
+            .await
+            .map_err(io_error)?;
+        let mut hash = Sha256::new();
+        hash.update(&prefix);
+        let mut buf = vec![0; CHUNK];
+        let mut size = 0;
+        loop {
+            let n = file.read(&mut buf).await.map_err(io_error)?;
+            if n == 0 {
+                break;
+            }
+            size += n as u64;
+            hash.update(&buf[..n]);
+        }
+        if size != staged.size() {
+            return Err(S3Error::Transport("staged object length changed".into()));
+        }
+        file.rewind().await.map_err(io_error)?;
+        let body = StagedBody {
+            remaining: size + prefix.len() as u64,
+            prefix: Some(prefix),
+            file,
+            buffer: Vec::new(),
+        };
+        let payload = Payload::Streaming {
+            hash: hex::encode(hash.finalize()),
+            body: body.boxed_unsync(),
+        };
+        self.put_payload(key, payload, Some("*"), None).await
+    }
+
+    async fn put_payload(
+        &self,
+        key: &str,
+        body: Payload,
         if_none_match: Option<&str>,
         if_match: Option<&str>,
     ) -> Result<S3PutResult, S3Error> {
@@ -203,7 +324,7 @@ impl S3Client {
         key: &str,
         query: &[(&str, &str)],
         extra_headers: HeaderMap,
-        body: Bytes,
+        body: impl Into<Payload>,
     ) -> Result<Response, S3Error> {
         let now = OffsetDateTime::now_utc();
         let amz_date = format!(
@@ -220,7 +341,11 @@ impl S3Client {
         let canonical_uri = build_canonical_uri(&self.bucket, key);
         let canonical_query = build_canonical_query(query);
         let host_header = build_host_header(&self.endpoint);
-        let payload_hash = sha256_hex(&body);
+        let body = body.into();
+        let payload_hash = match &body {
+            Payload::Buffered(bytes) => sha256_hex(bytes),
+            Payload::Streaming { hash, .. } => hash.clone(),
+        };
 
         let mut signed_map: BTreeMap<String, String> = BTreeMap::new();
         signed_map.insert("host".to_owned(), host_header.clone());
@@ -307,9 +432,11 @@ impl S3Client {
                 req = req.header(name, val);
             }
         }
-        if !body.is_empty() {
-            req = req.body(body);
-        }
+        req = match body {
+            Payload::Buffered(bytes) if bytes.is_empty() => req,
+            Payload::Buffered(bytes) => req.body(bytes),
+            Payload::Streaming { body, .. } => req.body_stream(body),
+        };
 
         Ok(req.send().await?)
     }

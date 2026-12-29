@@ -295,6 +295,17 @@ async fn spawn_pypi_replica(
         .expect("spawn PyPI replica")
 }
 
+// A successful downstream EOF no longer waits for the physical PUT or ledger CAS.
+async fn wait_for_spool_cleanup(dir: &Path) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while std::fs::read_dir(dir).unwrap().next().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("download did not release its staging file");
+}
+
 async fn run_pypi_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
     let (wheel_bytes, metadata_bytes) = build_minimal_wheel("demo_pkg", "1.0.0");
     let origin = MockPypiOrigin::start(wheel_bytes.clone(), metadata_bytes.clone()).await;
@@ -395,6 +406,7 @@ async fn run_pypi_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
     assert_eq!(meta_resp.bytes().await.unwrap(), metadata_bytes);
     assert_eq!(origin.metadata_hits.load(Ordering::SeqCst), 1);
 
+    wait_for_spool_cleanup(spool_b.path()).await;
     // Second metadata fetch on Replica A must hit RustFS cache (0 extra origin hits)!
     let meta_url_on_a = format!("http://{}{sealed_path}.metadata", replica_a.data_plane_addr);
     let meta_hit = client.get(&meta_url_on_a).unwrap().send().await.unwrap();
@@ -438,7 +450,7 @@ async fn run_pypi_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
     assert_eq!(origin.file_hits.load(Ordering::SeqCst), 1);
     let file_bytes_after_a = origin.file_bytes_served.load(Ordering::SeqCst);
     assert_eq!(file_bytes_after_a, wheel_bytes.len());
-    assert_eq!(std::fs::read_dir(spool_a.path()).unwrap().count(), 0);
+    wait_for_spool_cleanup(spool_a.path()).await;
 
     // Replica B serves native `pip3` with ZERO origin wheel downloads!
     let dl_b = tempfile::tempdir().unwrap();
@@ -867,3 +879,5 @@ async fn simple_index_uses_the_served_format_across_replicas() {
     a.abort();
     b.abort();
 }
+
+mod download;
