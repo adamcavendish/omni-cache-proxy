@@ -5,9 +5,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use aioduct::TokioClient;
+use axum::body::Body;
+use axum::response::Response;
 use bytes::Bytes;
 use flate2::read::GzDecoder;
-use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use http_body_util::BodyExt;
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -20,12 +22,13 @@ use crate::cache::CacheKey;
 use crate::cache::clock::Clock;
 use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolManager;
 use crate::config::PypiRouteConfig;
 use crate::config::secrets::SigningKeyRing;
 use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
 use crate::upstreams::common::{
-    DEFAULT_PROXY_USER_AGENT, find_header, send_index_get, sidecar_url,
+    DEFAULT_PROXY_USER_AGENT, cached_archive_head, find_header, forwarded_archive_head,
+    send_index_get, sidecar_url,
 };
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::http_cache::{
@@ -41,7 +44,9 @@ const INDEX_PATH: &str = "x-ocp-simple-index-path";
 const INDEX_FALLBACK: &str = "x-ocp-simple-fallback-for";
 const MAX_REDIRECT_HOPS: usize = 3;
 
+mod download;
 mod format;
+use download::{Claim, Downloads};
 use format::Accept;
 pub use format::SimpleFormat;
 
@@ -61,6 +66,7 @@ pub struct PypiAdapter {
     public_client: TokioClient,
     private_client: TokioClient,
     in_flight_indexes: Mutex<HashMap<IndexFlightKey, IndexFlightRx>>,
+    downloads: Downloads,
 }
 
 impl PypiAdapter {
@@ -93,6 +99,7 @@ impl PypiAdapter {
             public_client,
             private_client,
             in_flight_indexes: Mutex::new(HashMap::new()),
+            downloads: Downloads::default(),
         }))
     }
 
@@ -126,7 +133,7 @@ impl PypiAdapter {
         route.revalidate_after_secs.saturating_mul(4).max(2 * 3600) as i64
     }
 
-    /// Main HTTP handler for `/pypi/<route_id>/<remainder>`.
+    /// Buffered API for direct callers. The HTTP server uses the streaming path for `/pypi/<route_id>/<remainder>`.
     pub async fn handle(
         &self,
         route_id: &str,
@@ -134,15 +141,36 @@ impl PypiAdapter {
         remainder: &str,
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
+        let response = self
+            .handle_http(route_id, method, remainder, client_headers)
+            .await;
+        let (parts, body) = response.into_parts();
+        match body.collect().await {
+            Ok(body) => ProxyHttpResponse {
+                status: parts.status,
+                headers: parts.headers,
+                body: body.to_bytes(),
+            },
+            Err(_) => text_error(StatusCode::BAD_GATEWAY, "PyPI download failed"),
+        }
+    }
+
+    pub(crate) async fn handle_http(
+        &self,
+        route_id: &str,
+        method: &Method,
+        remainder: &str,
+        client_headers: &HeaderMap,
+    ) -> Response {
         if *method != Method::GET && *method != Method::HEAD {
-            return text_error(
+            return buffered(text_error(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "only GET and HEAD are permitted on PyPI proxy routes",
-            );
+            ));
         }
 
         let Some(route) = self.routes.get(route_id) else {
-            return text_error(StatusCode::NOT_FOUND, "unknown PyPI route");
+            return buffered(text_error(StatusCode::NOT_FOUND, "unknown PyPI route"));
         };
 
         let is_head = *method == Method::HEAD;
@@ -174,8 +202,9 @@ impl PypiAdapter {
                 }
             }
         } else if let Some(file_rest) = remainder.strip_prefix("files/") {
-            self.handle_sealed_file(route_id, route, file_rest, client_headers)
-                .await
+            return self
+                .handle_sealed_file(route_id, route, method, file_rest, client_headers)
+                .await;
         } else {
             text_error(StatusCode::NOT_FOUND, "unknown PyPI path")
         };
@@ -183,7 +212,7 @@ impl PypiAdapter {
         if is_head {
             resp.body = Bytes::new();
         }
-        resp
+        resp.into_axum_response(method)
     }
 
     async fn handle_root_simple_index(
@@ -806,21 +835,22 @@ impl PypiAdapter {
         &self,
         route_id: &str,
         route: &PypiRouteConfig,
+        method: &Method,
         file_rest: &str,
         client_headers: &HeaderMap,
-    ) -> ProxyHttpResponse {
+    ) -> Response {
         let Some((token_str, requested_filename)) = file_rest.split_once('/') else {
-            return text_error(StatusCode::BAD_REQUEST, "invalid PyPI sealed file URL");
+            return file_error(StatusCode::BAD_REQUEST, "invalid PyPI sealed file URL");
         };
         if requested_filename.is_empty() || requested_filename.contains('/') {
-            return text_error(StatusCode::BAD_REQUEST, "invalid PyPI filename");
+            return file_error(StatusCode::BAD_REQUEST, "invalid PyPI filename");
         }
 
         let now = self.clock.now_secs();
         let file_ref = match verify_pypi_file_ref(&self.signing_keys, token_str, route_id, now) {
             Ok(r) => r,
             Err(e) => {
-                return text_error(
+                return file_error(
                     StatusCode::FORBIDDEN,
                     &format!("invalid or expired PyPI file reference: {e}"),
                 );
@@ -829,7 +859,7 @@ impl PypiAdapter {
 
         let is_metadata = requested_filename == format!("{}.metadata", file_ref.filename);
         if !is_metadata && requested_filename != file_ref.filename {
-            return text_error(
+            return file_error(
                 StatusCode::FORBIDDEN,
                 "filename does not match sealed PyPI file reference",
             );
@@ -848,7 +878,7 @@ impl PypiAdapter {
         let upstream_url = if is_metadata {
             match sidecar_url(&file_ref.upstream_url, ".metadata") {
                 Ok(url) => url,
-                Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
+                Err(msg) => return file_error(StatusCode::BAD_GATEWAY, &msg),
             }
         } else {
             file_ref.upstream_url.clone()
@@ -879,9 +909,15 @@ impl PypiAdapter {
             representation: "raw".into(),
         });
 
-        if let Some(ref key) = cache_key
+        let allow_cache = shareable_request(client_headers);
+        if allow_cache
+            && let Some(ref key) = cache_key
             && let LookupResult::Hit(entry) = self.cache.lookup(key).await
         {
+            if method == Method::HEAD {
+                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                return cached_archive_head(&entry, content_type).into_axum_response(method);
+            }
             if let Some((resp, served)) = try_serve_cached_range(
                 &self.cache,
                 key,
@@ -898,7 +934,7 @@ impl PypiAdapter {
                 self.metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
-                return resp;
+                return buffered(resp);
             }
             if let OpenResult::Hit(opened) = self.cache.open_full(key, &entry).await {
                 self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
@@ -918,164 +954,129 @@ impl PypiAdapter {
                     http::header::HeaderName::from_static("x-ocp-cache"),
                     HeaderValue::from_static("direct-hit"),
                 );
-                return ProxyHttpResponse {
+                return buffered(ProxyHttpResponse {
                     status: StatusCode::OK,
                     headers,
                     body: opened.body,
-                };
+                });
             }
         }
 
-        let upstream_resp = match self.fetch_file_with_redirects(&upstream_url, route).await {
+        let full_get = method == Method::GET
+            && !client_headers.contains_key(header::RANGE)
+            && !client_headers.contains_key(header::IF_RANGE);
+        let leader = if allow_cache
+            && full_get
+            && let Some(ref key) = cache_key
+        {
+            match self.downloads.claim(key, &upstream_url).await {
+                Claim::Joined(response) => return response,
+                Claim::Lead(leader) => Some(leader),
+                Claim::Bypass => None,
+            }
+        } else {
+            None
+        };
+
+        let upstream = match self
+            .fetch_file_with_redirects(&upstream_url, route, method, client_headers)
+            .await
+        {
             Ok(r) => r,
-            Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
+            Err(msg) => return file_error(StatusCode::BAD_GATEWAY, &msg),
         };
-
-        if upstream_resp.status() != StatusCode::OK {
-            let status = upstream_resp.status();
-            let body = upstream_resp.bytes().await.unwrap_or_default();
-            return ProxyHttpResponse {
-                status,
-                headers: HeaderMap::new(),
-                body,
-            };
+        if method == Method::HEAD {
+            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            return forwarded_archive_head(&upstream).into_axum_response(method);
         }
-
-        let content_len = upstream_resp.content_length();
-        let resp_headers = upstream_resp.headers().clone();
-
-        let mut spool_writer = match self.spool.begin(content_len) {
-            Ok(w) => Some(w),
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => None,
-            Err(_) => None,
-        };
-
-        let mut stream = upstream_resp.into_body();
-        let mut hasher = Sha256::new();
-        let mut collected = Vec::new();
-        let mut total_bytes = 0u64;
-
-        while let Some(frame_res) = stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("PyPI upstream stream interrupted: {e}"),
-                    );
-                }
-            };
-            if let Ok(data) = frame.into_data() {
-                total_bytes += data.len() as u64;
-                hasher.update(&data);
-                if let Some(ref mut w) = spool_writer
-                    && w.write_chunk(&data).is_err()
-                {
-                    spool_writer = None;
-                }
-                collected.extend_from_slice(&data);
+        let status = upstream.status();
+        let mut headers = HeaderMap::new();
+        for name in [
+            header::CONTENT_LENGTH,
+            header::CONTENT_RANGE,
+            header::CONTENT_ENCODING,
+            header::ACCEPT_RANGES,
+            header::CONTENT_TYPE,
+            header::ETAG,
+            header::LAST_MODIFIED,
+            header::RETRY_AFTER,
+            header::CACHE_CONTROL,
+            header::VARY,
+        ] {
+            for value in upstream.headers().get_all(&name) {
+                headers.append(name.clone(), value.clone());
             }
         }
-
-        self.metrics
-            .origin_body_bytes
-            .fetch_add(total_bytes, Ordering::Relaxed);
-
-        if let Some(expected_len) = content_len
-            && total_bytes != expected_len
+        if status != StatusCode::OK {
+            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            return download::response(
+                status,
+                headers,
+                Body::new(upstream.into_body().map_frame({
+                    let metrics = self.metrics.clone();
+                    move |frame| {
+                        if let Some(data) = frame.data_ref() {
+                            metrics
+                                .origin_body_bytes
+                                .fetch_add(data.len() as u64, Ordering::Relaxed);
+                        }
+                        frame
+                    }
+                })),
+                "pass-through",
+            );
+        }
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        let length = upstream.content_length();
+        // With a declared zero length the client may never poll the body.
+        if length == Some(0)
+            && let Some(sha) = &expected_sha
+            && !sha.eq_ignore_ascii_case(&hex::encode(Sha256::digest([])))
         {
             self.metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
-            return text_error(StatusCode::BAD_GATEWAY, "PyPI artifact truncated");
+            return file_error(StatusCode::BAD_GATEWAY, "invalid empty PyPI download");
         }
-
-        let actual_sha = hex::encode(hasher.finalize());
-        if let Some(ref expected) = expected_sha {
-            if !actual_sha.eq_ignore_ascii_case(expected) {
-                self.metrics
-                    .integrity_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                return text_error(
-                    StatusCode::BAD_GATEWAY,
-                    "PyPI artifact SHA-256 mismatch against trusted index hash",
-                );
-            }
+        let cacheable = shareable_file(upstream.headers());
+        let validator = extract_validator_summary(upstream.headers());
+        let ttl = if is_metadata {
+            route.metadata_retention_ttl_secs
         } else {
-            // No trusted hash bound -> pass through without entering shared cache.
-            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                http::header::CONTENT_TYPE,
-                HeaderValue::from_static(content_type),
-            );
-            headers.insert(
-                http::header::HeaderName::from_static("x-ocp-cache"),
-                HeaderValue::from_static("pass-through-unverified"),
-            );
-            return ProxyHttpResponse {
-                status: StatusCode::OK,
-                headers,
-                body: Bytes::from(collected),
-            };
-        }
+            route.artifact_retention_ttl_secs
+        };
+        let stream = download::verified(upstream, expected_sha.clone(), self.metrics.clone());
 
-        self.metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        let body_bytes = Bytes::from(collected);
-        let mut cache_label = "origin-pass-through";
-
-        let cc = CacheControl::parse_headers(&resp_headers);
-        if let (Some(key), Some(writer)) = (cache_key, spool_writer)
-            && !cc.forbids_shared_storage()
-            && let Ok(staged) = writer.finish()
+        if let (Some(leader), Some(key), Some(sha)) = (leader, cache_key, expected_sha.as_ref())
+            && cacheable
+            && let Some(writer) = download::begin(self.spool.clone(), length).await
         {
-            let meta = ObjectEnvelopeMeta {
-                status_code: 200,
-                headers: vec![("content-type".into(), content_type.into())],
-                sha256_hex: actual_sha,
-                content_length: staged.size(),
+            let publication = download::Publication {
+                cache: self.cache.clone(),
+                key,
+                validator,
+                ttl: ttl as i64,
+                content_type,
                 config_revision: self.config_revision,
+                sha: sha.clone(),
             };
-            let validator = extract_validator_summary(&resp_headers);
-            let ttl = if is_metadata {
-                route.metadata_retention_ttl_secs as i64
-            } else {
-                route.artifact_retention_ttl_secs as i64
-            };
-            if matches!(
-                self.cache
-                    .fill_bytes(&key, &meta, &body_bytes, validator, ttl)
-                    .await,
-                FillOutcome::Published(_)
-            ) {
-                cache_label = "origin-fill";
-            }
+            return leader.start(headers, stream, writer, publication);
         }
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::CONTENT_TYPE,
-            HeaderValue::from_static(content_type),
-        );
-        headers.insert(
-            http::header::HeaderName::from_static("x-ocp-cache"),
-            HeaderValue::from_static(cache_label),
-        );
-        ProxyHttpResponse {
-            status: StatusCode::OK,
-            headers,
-            body: body_bytes,
-        }
+        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+        let label = if expected_sha.is_some() {
+            "origin-pass-through"
+        } else {
+            "pass-through-unverified"
+        };
+        download::response(status, headers, Body::from_stream(stream), label)
     }
 
     async fn fetch_file_with_redirects(
         &self,
         initial_url: &str,
         route: &PypiRouteConfig,
+        method: &Method,
+        client_headers: &HeaderMap,
     ) -> Result<aioduct::Response, String> {
         let mut current_url = initial_url.to_owned();
         let mut allowed_hosts = route.allowed_file_hosts.clone();
@@ -1100,15 +1101,38 @@ impl PypiAdapter {
                 .await
                 .map_err(|e| format!("PyPI file hop rejected: {e}"))?;
 
-            let resp = self
+            let mut request = self
                 .client_for(route)
-                .get(target.url.as_str())
+                .request(method.clone(), target.url.as_str())
                 .map_err(|e| e.to_string())?
                 .force_addr(target.peer_addr)
                 .header(
+                    header::ACCEPT_ENCODING,
+                    HeaderValue::from_static("identity"),
+                )
+                .header(
                     http::header::USER_AGENT,
                     HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
-                )
+                );
+            for name in [
+                header::RANGE,
+                header::IF_RANGE,
+                header::IF_MATCH,
+                header::IF_NONE_MATCH,
+                header::IF_MODIFIED_SINCE,
+                header::IF_UNMODIFIED_SINCE,
+            ] {
+                // Do not replay client validators on a redirected target.
+                if hop > 0
+                    && (name != header::RANGE || client_headers.contains_key(header::IF_RANGE))
+                {
+                    continue;
+                }
+                if let Some(value) = client_headers.get(&name) {
+                    request = request.header(name, value.clone());
+                }
+            }
+            let resp = request
                 .send()
                 .await
                 .map_err(|e| format!("PyPI upstream file fetch failed: {e}"))?;
@@ -1314,6 +1338,50 @@ fn maybe_gunzip(headers: &HeaderMap, raw: Bytes) -> Result<Bytes, String> {
         .read_to_end(&mut out)
         .map_err(|e| format!("gzip decode failed: {e}"))?;
     Ok(Bytes::from(out))
+}
+
+fn shareable_request(headers: &HeaderMap) -> bool {
+    let cc = CacheControl::parse_headers(headers);
+    !cc.no_cache
+        && cc.max_age != Some(0)
+        && !cc.forbids_shared_storage()
+        && ![
+            header::IF_MATCH,
+            header::IF_NONE_MATCH,
+            header::IF_MODIFIED_SINCE,
+            header::IF_UNMODIFIED_SINCE,
+            header::AUTHORIZATION,
+            header::COOKIE,
+        ]
+        .iter()
+        .any(|h| headers.contains_key(h))
+}
+
+fn shareable_file(headers: &HeaderMap) -> bool {
+    // All file hops request identity. Other variation dimensions are
+    // not part of the raw cache key and cannot be safely replayed.
+    let known_vary = headers.get_all(header::VARY).iter().all(|v| {
+        v.to_str().is_ok_and(|s| {
+            s.split(',')
+                .all(|name| name.trim().eq_ignore_ascii_case("accept-encoding"))
+        })
+    });
+    let policy = CacheControl::parse_headers(headers);
+    known_vary
+        && !policy.forbids_shared_storage()
+        && !policy.no_cache
+        && policy.shared_max_age() != Some(0)
+        && !headers.contains_key(header::CONTENT_ENCODING)
+        && !headers.contains_key(header::CONTENT_RANGE)
+        && !headers.contains_key(header::SET_COOKIE)
+}
+
+fn buffered(response: ProxyHttpResponse) -> Response {
+    response.into_http_response().map(Body::from)
+}
+
+fn file_error(status: StatusCode, msg: &str) -> Response {
+    buffered(text_error(status, msg))
 }
 
 fn text_error(status: StatusCode, msg: &str) -> ProxyHttpResponse {

@@ -73,6 +73,16 @@ that accepts only JSON gets HTTP 406 from that route. On upgrade, the proxy
 refetches project indexes to avoid reusing incorrectly labeled pages.
 Cached distributions and metadata sidecars keep their existing keys.
 
+On a cold download, pip starts receiving data while the proxy is still
+reading from the origin. When the index supplies a trusted SHA-256 digest,
+the proxy holds the final byte until verification succeeds. A failed check
+interrupts the download and leaves no cache entry.
+
+Overlapping requests for the same public file on one replica can share a
+download, including a retry within two seconds of the last disconnect.
+A successful download can finish before the cache write. Other replicas
+can reuse the file once publication succeeds.
+
 ### APT
 
 Choose one of two ways to connect. To rewrite a Debian source, use a

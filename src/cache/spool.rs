@@ -97,13 +97,15 @@ impl SpoolManager {
         let file = File::create(&path)?;
 
         Ok(SpoolWriter {
-            path,
-            file: Some(file),
+            file,
+            spool: Arc::new(SpoolFile {
+                path,
+                in_flight_bytes: self.in_flight_bytes.clone(),
+                written: AtomicU64::new(0),
+            }),
             hasher: Sha256::new(),
-            written_bytes: 0,
             max_single_object_bytes: self.max_single_object_bytes,
             max_concurrent_fill_bytes: self.max_concurrent_fill_bytes,
-            in_flight_bytes: Arc::clone(&self.in_flight_bytes),
         })
     }
 }
@@ -146,103 +148,93 @@ impl Drop for Budget {
     }
 }
 
-pub struct SpoolWriter {
+// A late reader of an active download may outlive its writer or the PUT.
+// Charge the bytes until the last reader also releases the temporary file.
+pub(crate) struct SpoolFile {
     path: PathBuf,
-    file: Option<File>,
+    in_flight_bytes: Arc<AtomicU64>,
+    written: AtomicU64,
+}
+
+impl SpoolFile {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        self.in_flight_bytes
+            .fetch_sub(*self.written.get_mut(), Ordering::AcqRel);
+    }
+}
+
+pub struct SpoolWriter {
+    file: File,
+    spool: Arc<SpoolFile>,
     hasher: Sha256,
-    written_bytes: u64,
     max_single_object_bytes: u64,
     max_concurrent_fill_bytes: u64,
-    in_flight_bytes: Arc<AtomicU64>,
 }
 
 impl SpoolWriter {
+    pub(crate) fn reader(&self) -> Arc<SpoolFile> {
+        self.spool.clone()
+    }
+
     pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), SpoolError> {
         let len = chunk.len() as u64;
-        let next_written = self.written_bytes.saturating_add(len);
-        if next_written > self.max_single_object_bytes {
+        let next = self
+            .spool
+            .written
+            .load(Ordering::Relaxed)
+            .saturating_add(len);
+        if next > self.max_single_object_bytes {
             return Err(SpoolError::ObjectTooLarge {
                 limit: self.max_single_object_bytes,
             });
         }
-
-        reserve(&self.in_flight_bytes, self.max_concurrent_fill_bytes, len)?;
-        let write_result = match self.file.as_mut() {
-            Some(file) => file.write_all(chunk),
-            None => Err(io::Error::other("spool file already finalized")),
-        };
-        if let Err(err) = write_result {
-            self.in_flight_bytes.fetch_sub(len, Ordering::AcqRel);
+        reserve(
+            &self.spool.in_flight_bytes,
+            self.max_concurrent_fill_bytes,
+            len,
+        )?;
+        if let Err(err) = self.file.write_all(chunk) {
+            self.spool.in_flight_bytes.fetch_sub(len, Ordering::AcqRel);
             return Err(SpoolError::Io(err));
         }
-
         self.hasher.update(chunk);
-        self.written_bytes = next_written;
+        self.spool.written.store(next, Ordering::Relaxed);
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<StagedObject, SpoolError> {
-        if let Some(mut file) = self.file.take() {
-            file.flush()?;
-        }
-        let sha256_hex = hex::encode(self.hasher.finalize_reset());
-        let path = std::mem::take(&mut self.path);
-        let size = self.written_bytes;
-        let in_flight_bytes = Arc::clone(&self.in_flight_bytes);
-        // Transfer budget ownership to StagedObject so Drop of SpoolWriter doesn't double-release.
-        self.written_bytes = 0;
-
+        self.file.flush()?;
         Ok(StagedObject {
-            path,
-            size,
-            sha256_hex,
-            in_flight_bytes,
+            spool: self.spool,
+            sha256_hex: hex::encode(self.hasher.finalize()),
         })
     }
 }
 
-impl Drop for SpoolWriter {
-    fn drop(&mut self) {
-        self.file.take();
-        if !self.path.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.path);
-        }
-        if self.written_bytes > 0 {
-            self.in_flight_bytes
-                .fetch_sub(self.written_bytes, Ordering::AcqRel);
-        }
-    }
-}
-
 /// Completed in-flight spool file with exact byte size and SHA-256 digest.
-/// Automatically deleted and accounted budget released when dropped.
 pub struct StagedObject {
-    path: PathBuf,
-    size: u64,
+    spool: Arc<SpoolFile>,
     sha256_hex: String,
-    in_flight_bytes: Arc<AtomicU64>,
 }
 
 impl StagedObject {
     pub fn path(&self) -> &Path {
-        &self.path
+        self.spool.path()
     }
 
     pub fn size(&self) -> u64 {
-        self.size
+        self.spool.written.load(Ordering::Relaxed)
     }
 
     pub fn sha256_hex(&self) -> &str {
         &self.sha256_hex
-    }
-}
-
-impl Drop for StagedObject {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-        if self.size > 0 {
-            self.in_flight_bytes.fetch_sub(self.size, Ordering::AcqRel);
-        }
     }
 }
 

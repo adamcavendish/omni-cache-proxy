@@ -13,8 +13,14 @@ use crate::cache::backend::{ConditionalGetResult, ObjectStore, StoreError};
 use crate::cache::clock::Clock;
 use crate::cache::ledger::{
     LedgerError, ObjectEnvelopeMeta, PublicationTicket, PublishedEntry, ShardAccounting,
-    ShardLedger, ValidatorSummary, decode_object_envelope, encode_object_envelope,
+    ShardLedger, ValidatorSummary, decode_object_envelope, encode_object_envelope, object_header,
 };
+use crate::cache::spool::StagedObject;
+
+enum FillBody<'a> {
+    Buffered(&'a [u8]),
+    Staged(&'a StagedObject),
+}
 
 const MAX_CAS_RETRIES: usize = 8;
 
@@ -501,20 +507,86 @@ impl SharedCache {
         validator: ValidatorSummary,
         retention_ttl_secs: i64,
     ) -> FillOutcome {
+        self.commit_body(
+            key,
+            ticket,
+            meta,
+            FillBody::Buffered(raw_body),
+            validator,
+            retention_ttl_secs,
+        )
+        .await
+    }
+
+    /// Reserve only after the origin download and integrity checks finish.
+    pub(crate) async fn fill_staged(
+        &self,
+        key: &CacheKey,
+        meta: &ObjectEnvelopeMeta,
+        staged: &StagedObject,
+        validator: ValidatorSummary,
+        retention_ttl_secs: i64,
+    ) -> FillOutcome {
+        if staged.size() != meta.content_length || staged.sha256_hex() != meta.sha256_hex {
+            return FillOutcome::Unavailable("staged file does not match verified metadata".into());
+        }
+        let size = staged
+            .size()
+            .saturating_add(object_header(meta).len() as u64);
+        let ticket = match self.reserve_fill(key, size).await {
+            ReserveOutcome::Reserved(t) => t,
+            ReserveOutcome::Skipped(reason) => return FillOutcome::Skipped(reason),
+            ReserveOutcome::Unavailable(msg) => return FillOutcome::Unavailable(msg),
+        };
+        self.commit_body(
+            key,
+            &ticket,
+            meta,
+            FillBody::Staged(staged),
+            validator,
+            retention_ttl_secs,
+        )
+        .await
+    }
+
+    async fn commit_body(
+        &self,
+        key: &CacheKey,
+        ticket: &PublicationTicket,
+        meta: &ObjectEnvelopeMeta,
+        body: FillBody<'_>,
+        validator: ValidatorSummary,
+        retention_ttl_secs: i64,
+    ) -> FillOutcome {
         let shard_id = key.shard_index(self.cfg.shard_count);
-        let (encoded, body_offset) = encode_object_envelope(meta, raw_body);
-        let stored_bytes = encoded.len() as u64;
+        let (body_offset, body_size, put) = match body {
+            FillBody::Buffered(bytes) => {
+                let (encoded, offset) = encode_object_envelope(meta, bytes);
+                (
+                    offset,
+                    bytes.len() as u64,
+                    self.store
+                        .put_if_none_match_star(&ticket.physical_key, encoded),
+                )
+            }
+            FillBody::Staged(file) => {
+                let prefix = object_header(meta);
+                (
+                    prefix.len() as u32,
+                    file.size(),
+                    self.store
+                        .put_staged_if_absent(&ticket.physical_key, prefix, file),
+                )
+            }
+        };
+        let stored_bytes = u64::from(body_offset) + body_size;
         if stored_bytes > ticket.reserved_bytes {
             let _ = self.cancel_ticket(key, ticket, false).await;
             return FillOutcome::Skipped(SkipReason::QuotaExceeded);
         }
 
         // Step 1: Write immutable physical object BEFORE making ledger entry visible.
-        match self
-            .store
-            .put_if_none_match_star(&ticket.physical_key, encoded)
-            .await
-        {
+        match put.await {
             Ok(_) => {}
             Err(StoreError::UnknownOutcome(msg)) => {
                 // Critical safety rule: lost reply / timeout -> quarantine quota, never release!
@@ -548,7 +620,6 @@ impl SharedCache {
         let epoch = self.cfg.storage_epoch;
         let tid = ticket.ticket_id.clone();
         let sha = meta.sha256_hex.clone();
-        let body_size = raw_body.len() as u64;
 
         match self
             .mutate_shard(shard_id, move |ledger| {

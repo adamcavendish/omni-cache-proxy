@@ -2669,6 +2669,7 @@ dependencies = [
  "clap",
  "flate2",
  "futures-core",
+ "futures-util",
  "gix",
  "gix-pack",
  "hex",

@@ -41,18 +41,25 @@ pub struct ObjectEnvelopeMeta {
 /// Encodes `[magic(4)][meta_len_be(4)][meta_json][raw_body]` so `Range` reads can address
 /// `body_offset + start..=body_offset + end` in a single S3 request.
 pub fn encode_object_envelope(meta: &ObjectEnvelopeMeta, body: &[u8]) -> (Bytes, u32) {
+    let header = object_header(meta);
+    let mut out = BytesMut::with_capacity(header.len() + body.len());
+    out.put_slice(&header);
+    out.put_slice(body);
+    (out.freeze(), header.len() as u32)
+}
+
+pub(crate) fn object_header(meta: &ObjectEnvelopeMeta) -> Bytes {
     let meta_json = serde_json::to_vec(meta).expect("ObjectEnvelopeMeta serialization infallible");
     let meta_len = u32::try_from(meta_json.len()).expect("metadata must fit in u32");
     let body_offset = 8u32
         .checked_add(meta_len)
         .expect("envelope header offset overflow");
 
-    let mut out = BytesMut::with_capacity(body_offset as usize + body.len());
+    let mut out = BytesMut::with_capacity(body_offset as usize);
     out.put_slice(ENVELOPE_MAGIC);
     out.put_u32(meta_len);
     out.put_slice(&meta_json);
-    out.put_slice(body);
-    (out.freeze(), body_offset)
+    out.freeze()
 }
 
 pub fn decode_object_envelope(raw: &[u8]) -> Result<(ObjectEnvelopeMeta, &[u8]), LedgerError> {
