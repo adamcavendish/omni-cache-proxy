@@ -6,15 +6,15 @@ a Linux binary, a container or the Helm chart.
 
 ## Install on Linux
 
-The [0.1.0 release](https://github.com/adamcavendish/omni-cache-proxy/releases/tag/0.1.0)
+The [0.1.1 release](https://github.com/adamcavendish/omni-cache-proxy/releases/tag/0.1.1)
 includes the following packages.
 
 | Package | Location |
 | --- | --- |
 | Executable, example configuration and notices | GitHub Releases · `omni-cache-proxy-{x86_64,aarch64}-unknown-linux-gnu.tar.gz` |
 | Shell installer and cargo-dist manifest | GitHub Releases · `omni-cache-proxy-installer.sh` and `dist-manifest.json` |
-| Multi-architecture container | `ghcr.io/adamcavendish/omni-cache-proxy:0.1.0` |
-| Helm chart | GitHub Releases · `omni-cache-proxy-0.1.0.tgz` |
+| Multi-architecture container | `ghcr.io/adamcavendish/omni-cache-proxy:0.1.1` |
+| Helm chart | GitHub Releases · `omni-cache-proxy-0.1.1.tgz` |
 
 Install CA certificates and liblzma. The installer selects the archive for
 your CPU and checks glibc compatibility. Release builds target GitHub's
@@ -22,7 +22,7 @@ current Ubuntu runners, so the minimum glibc version can change between
 releases. Use the container image on older hosts.
 
 ```sh
-curl -fsSL https://github.com/adamcavendish/omni-cache-proxy/releases/download/0.1.0/omni-cache-proxy-installer.sh -o install.sh
+curl -fsSL https://github.com/adamcavendish/omni-cache-proxy/releases/download/0.1.1/omni-cache-proxy-installer.sh -o install.sh
 sh install.sh
 ```
 
@@ -127,8 +127,9 @@ runners embed that same console bundle. Docker assembles the runtime image.
 
 Update the version in `Cargo.toml`, `Cargo.lock`, [dist.toml](../dist.toml),
 the console package and lockfile, the Compose image, the Helm chart and
-versioned examples in the README and this guide. Preview the files with
-`dist plan --tag 0.1.0`, substituting the new version. Use the exact version
+versioned examples in the README and this guide. Add a version heading
+and upgrade notes to the [changelog](../CHANGELOG.md). Preview the files with
+`dist plan --tag 0.1.1`, substituting the new version. Use the exact version
 as the tag, without a `v` prefix.
 
 On full builds [cargo-dist](../dist-workspace.toml) packages the executable

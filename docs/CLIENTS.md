@@ -129,8 +129,7 @@ helm pull omni-jetstack/cert-manager
 
 ## Mirror configuration
 
-The following Cargo and GitHub options landed after `0.1.0`. Use a
-[source build](../README.md#build-from-source).
+The following Cargo and GitHub options are available in `0.1.1` and later.
 
 ### Cargo mirrors with download redirects
 
@@ -183,14 +182,12 @@ binaries reject unknown fields. Remove them before rolling back.
 
 ## npm metadata, provenance and counters
 
-These changes require a build newer than `0.1.0`.
-
-A locked install can request a tarball before its package metadata. If the
-registry returns 429 or 503 during the metadata lookup, the client receives
-that status and a valid `Retry-After` when provided. Missing packages and
-files return 404. If the registry metadata is incomplete and the proxy
-cannot establish whether the file exists, it returns 502. Failed lookups
-stop before the tarball download.
+A locked install can request a tarball before its package metadata.
+Starting in `0.1.1`, the proxy forwards the registry's 429 or 503 status
+and any valid `Retry-After` header from that lookup. Missing packages
+and files return 404. If the registry metadata is incomplete and the
+proxy cannot establish whether the file exists, it returns 502. Failed
+lookups stop before the tarball download.
 
 GET and HEAD on `/npm/<route>/-/npm/v1/attestations/<package>@<version>`
 use the configured registry, including for scoped package names. The proxy

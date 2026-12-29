@@ -28,7 +28,7 @@ on separate ports.
 ## Quickstart
 
 The [local stack](deploy/compose/README.md) runs two proxy replicas and
-RustFS on loopback using the published `0.1.0` image and demo credentials.
+RustFS on loopback using the `0.1.1` image and demo credentials.
 Run these commands from the repository root with a version of Docker
 Compose that supports `--wait` and curl 7.71 or later. The probe retries
 while RustFS starts.
@@ -100,7 +100,8 @@ npm view is-number@7.0.0 version --registry http://127.0.0.1:8081/npm/default/
 ```
 
 The [client guide](docs/CLIENTS.md) lists the route, integrity checks and
-forwarding rules for each ecosystem.
+forwarding rules for each ecosystem. See [mirror configuration](docs/CLIENTS.md#mirror-configuration)
+for Cargo download redirects and GitHub archive prefixes.
 
 | Workload | Supported clients and sources |
 | --- | --- |
@@ -143,10 +144,10 @@ through without populating the shared cache. The proxy does not decrypt
 
 ## Deploy
 
-The [Linux release](https://github.com/adamcavendish/omni-cache-proxy/releases/tag/0.1.0)
+The [Linux release](https://github.com/adamcavendish/omni-cache-proxy/releases/tag/0.1.1)
 includes x86-64 and ARM64 binaries, a shell installer and a Helm chart.
-The matching image is `ghcr.io/adamcavendish/omni-cache-proxy:0.1.0`.
-See the [installation and build guide](docs/DEVELOPMENT.md) for other options.
+The matching image is `ghcr.io/adamcavendish/omni-cache-proxy:0.1.1`.
+See the [upgrade notes](CHANGELOG.md) and the [installation guide](docs/DEVELOPMENT.md).
 
 Before deploying, set `public_base_url` to the address clients can reach,
 use a dedicated non-versioned S3 bucket and replace the demo secrets.
@@ -167,7 +168,5 @@ just release-build
 ./target/release/omni-cache-proxy validate-config --config config.example.toml
 ```
 
-Release builds embed the React console and run without Node.js. Build from
-source for changes since `0.1.0`, including the
-[Cargo CDN and GitHub archive mirror options](docs/CLIENTS.md#mirror-configuration).
+Release builds embed the React console and run without Node.js.
 See [development and testing](docs/DEVELOPMENT.md#testing) to run the checks.
