@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.1.2
+
+### Upgrading from 0.1.1
+
+- Keep the existing bucket, `storage_epoch` and client URLs. Upgraded
+  replicas use new cache keys for PyPI project indexes and can reuse
+  cached distributions and metadata sidecars. Older replicas may still
+  return HTTP 502 for HTML-only indexes during a rolling upgrade.
+- For native installations, put Git on the service's `PATH` so the proxy
+  can run `git upload-pack` locally. The container image includes Git.
+  Without Git, the proxy forwards fetches to the origin.
+- Give each replica its own writable `storage.cache_dir` for Git mirrors
+  and download staging. If you reuse an older Compose file, check that
+  UID 10001 can write to the spool mount on both replicas.
+
+### Changes
+
+- The Git and GitHub routes now share verified objects across replicas for
+  anonymous Git protocol v2 fetches from public SHA-1 repositories. This
+  includes shallow clones, `blob:none` checkouts and submodules. The proxy
+  still checks public access and forwards ref listings to the origin.
+  Authenticated requests bypass the mirror.
+- pip can use HTML-only PyPI Simple indexes even when it prefers JSON.
+  A client that accepts only JSON receives HTTP 406 on an HTML-only route.
+- Cold PyPI downloads start streaming while the origin is still sending
+  data. Matching public requests on one replica can share a transfer,
+  including retries within two seconds of the last disconnect. For files
+  with a trusted SHA-256 digest, the proxy holds the last byte until
+  verification succeeds. Other replicas can reuse the file after the
+  cache write completes.
+
 ## 0.1.1
 
 ### Upgrading from 0.1.0

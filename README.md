@@ -28,7 +28,7 @@ on separate ports.
 ## Quickstart
 
 The [local stack](deploy/compose/README.md) runs two proxy replicas and
-RustFS on loopback using the `0.1.1` image and demo credentials.
+RustFS on loopback using the `0.1.2` image and demo credentials.
 Run these commands from the repository root with a version of Docker
 Compose that supports `--wait` and curl 7.71 or later. The probe retries
 while RustFS starts.
@@ -146,9 +146,9 @@ populating the shared cache. The proxy does not decrypt
 
 ## Deploy
 
-The [Linux release](https://github.com/adamcavendish/omni-cache-proxy/releases/tag/0.1.1)
+The [Linux release](https://github.com/adamcavendish/omni-cache-proxy/releases/tag/0.1.2)
 includes x86-64 and ARM64 binaries, a shell installer and a Helm chart.
-The matching image is `ghcr.io/adamcavendish/omni-cache-proxy:0.1.1`.
+The matching image is `ghcr.io/adamcavendish/omni-cache-proxy:0.1.2`.
 See the [upgrade notes](CHANGELOG.md) and the [installation guide](docs/DEVELOPMENT.md).
 
 Before deploying, set `public_base_url` to the address clients can reach,
