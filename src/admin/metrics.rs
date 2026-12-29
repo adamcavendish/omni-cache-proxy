@@ -41,6 +41,8 @@ counters! {
         integrity_failures, origin_body_bytes, cache_served_bytes,
         npm_errors, npm_packument_origin_operations, npm_tarball_origin_operations,
         npm_attestation_origin_operations,
+        git_origin_fetches, git_origin_pack_bytes, git_origin_ls_refs,
+        git_visibility_checks, git_mirror_hits, git_mirror_pack_bytes,
     }
     surfaces {
         cargo_index_requests => ("crates_io", "index"),
@@ -152,6 +154,20 @@ impl ProxyMetrics {
         for (ecosystem, surface, count) in s.surfaces() {
             writeln!(out, "ocp_ecosystem_requests_total{{ecosystem=\"{ecosystem}\",surface=\"{surface}\"}} {count}")
                 .expect("writing to a String is infallible");
+        }
+        for (name, count) in [
+            ("origin_fetches", s.git_origin_fetches),
+            ("origin_pack_bytes", s.git_origin_pack_bytes),
+            ("origin_ls_refs", s.git_origin_ls_refs),
+            ("visibility_checks", s.git_visibility_checks),
+            ("mirror_hits", s.git_mirror_hits),
+            ("mirror_pack_bytes", s.git_mirror_pack_bytes),
+        ] {
+            writeln!(
+                out,
+                "# TYPE ocp_git_{name}_total counter\nocp_git_{name}_total {count}"
+            )
+            .expect("writing to a String is infallible");
         }
         out
     }

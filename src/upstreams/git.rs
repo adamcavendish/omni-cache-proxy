@@ -9,12 +9,14 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 
+use super::git_mirror::{Mirror, shareable};
 use crate::admin::metrics::ProxyMetrics;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
 use crate::cache::clock::Clock;
 use crate::cache::engine::{LookupResult, OpenResult, SharedCache};
 use crate::cache::ledger::ObjectEnvelopeMeta;
+use crate::cache::spool::SpoolManager;
 use crate::config::GitRouteConfig;
 use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
 use crate::upstreams::common::{
@@ -141,6 +143,7 @@ pub struct GitAdapter {
     config_revision: u64,
     routes: HashMap<String, GitRouteConfig>,
     cache: Arc<SharedCache>,
+    spool: Arc<SpoolManager>,
     clock: Arc<dyn Clock>,
     metrics: Arc<ProxyMetrics>,
     public_client: TokioClient,
@@ -154,6 +157,7 @@ impl GitAdapter {
         config_revision: u64,
         routes: HashMap<String, GitRouteConfig>,
         cache: Arc<SharedCache>,
+        spool: Arc<SpoolManager>,
         clock: Arc<dyn Clock>,
         metrics: Arc<ProxyMetrics>,
     ) -> Result<Arc<Self>, String> {
@@ -168,6 +172,7 @@ impl GitAdapter {
             config_revision,
             routes,
             cache,
+            spool,
             clock,
             metrics,
             public_client,
@@ -238,6 +243,7 @@ impl GitAdapter {
         }
 
         let is_private = client_headers.contains_key(http::header::AUTHORIZATION)
+            || client_headers.contains_key(http::header::PROXY_AUTHORIZATION)
             || client_headers.contains_key(http::header::COOKIE);
 
         match surface {
@@ -293,14 +299,38 @@ impl GitAdapter {
                 self.metrics
                     .git_upload_pack_requests
                     .fetch_add(1, Ordering::Relaxed);
-                self.handle_upload_pack_post(
-                    route,
-                    &repo_path,
-                    client_headers,
-                    req_body,
-                    is_private,
-                )
-                .await
+                let policy = match build_git_policy(route) {
+                    Ok(p) => p,
+                    Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
+                };
+                let mirror = Mirror {
+                    cache: &self.cache,
+                    spool: &self.spool,
+                    metrics: &self.metrics,
+                    client: self.client_for(route),
+                    policy: &policy,
+                    ecosystem: "git",
+                    route_id,
+                    repo: &repo_path,
+                    base: &route.upstream_base_url,
+                    revision: self.config_revision,
+                    ttl: route.metadata_retention_ttl_secs,
+                };
+                let mut response = mirror
+                    .upload(client_headers, req_body, query, |headers, body| async {
+                        self.handle_upload_pack_post(route, &repo_path, headers, body, is_private)
+                            .await
+                    })
+                    .await;
+                response.headers.insert(
+                    http::header::CACHE_CONTROL,
+                    HeaderValue::from_static(if is_private {
+                        "private, no-store"
+                    } else {
+                        "no-store"
+                    }),
+                );
+                response
             }
             GitSurface::ReceivePack { .. } => unreachable!(),
         }
@@ -389,7 +419,12 @@ impl GitAdapter {
             surface: "info_refs".into(),
             share_scope: "public".into(),
             resource_id: repo_path.into(),
-            representation: proto.representation().into(),
+            representation: format!(
+                "{}:{}:{}",
+                proto.representation(),
+                self.config_revision,
+                route.upstream_base_url.trim_end_matches('/')
+            ),
         };
 
         let now = self.clock.now_secs();
@@ -629,7 +664,10 @@ impl GitAdapter {
         let cc = CacheControl::parse_headers(&resp_headers);
         // Git servers often emit `Cache-Control: no-cache` on info/refs; allow caching unless
         // `no-store` or `private` or `Vary: *` is set (freshness is controlled by revalidate_after_secs).
-        if !cc.forbids_shared_storage() && !has_vary_star(&resp_headers) {
+        if !cc.forbids_shared_storage()
+            && !has_vary_star(&resp_headers)
+            && !resp_headers.contains_key(http::header::SET_COOKIE)
+        {
             let sha = hex::encode(Sha256::digest(&body));
             let meta = ObjectEnvelopeMeta {
                 status_code: 200,
@@ -664,7 +702,7 @@ impl GitAdapter {
         &self,
         route: &GitRouteConfig,
         repo_path: &str,
-        client_headers: &HeaderMap,
+        client_headers: HeaderMap,
         req_body: Bytes,
         is_private: bool,
     ) -> ProxyHttpResponse {
@@ -750,14 +788,12 @@ impl GitAdapter {
                 headers.insert(hdr_name, val.clone());
             }
         }
-        headers.insert(
-            http::header::CACHE_CONTROL,
-            HeaderValue::from_static(if is_private {
-                "private, no-store"
-            } else {
-                "no-store"
-            }),
-        );
+        if !shareable(&resp_headers) {
+            headers.insert(
+                http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+        }
         headers.insert(
             HeaderName::from_static("x-ocp-cache"),
             HeaderValue::from_static(if is_private {

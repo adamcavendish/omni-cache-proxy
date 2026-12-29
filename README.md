@@ -138,8 +138,10 @@ can shorten that window. Retention TTLs separately control how long the
 cache keeps metadata and artifacts.
 
 GitHub checks that public downloads are still accessible before reusing them.
-Authenticated GitHub requests, Git pack transfers and APT HTTPS tunnels pass
-through without populating the shared cache. The proxy does not decrypt
+The GitHub and Git routes share [public Git objects](docs/CLIENTS.md#read-only-git-mirrors)
+across replicas for shallow clones, partial checkouts and submodules.
+Authenticated GitHub requests and APT HTTPS tunnels pass through without
+populating the shared cache. The proxy does not decrypt
 `CONNECT` traffic.
 
 ## Deploy

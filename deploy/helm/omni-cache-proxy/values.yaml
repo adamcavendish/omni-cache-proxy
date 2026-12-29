@@ -41,7 +41,7 @@ resources:
     cpu: "2"
     memory: 2Gi
 
-# Stateless write-path staging directory (NEVER an L1 read cache; tmpfs emptyDir recommended)
+# Per-replica scratch directory for staging and disposable Git repositories (tmpfs emptyDir recommended)
 spool:
   medium: Memory
   sizeLimit: 1Gi

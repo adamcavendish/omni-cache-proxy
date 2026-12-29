@@ -49,7 +49,9 @@ export function Details({
         <div className="identity row">
           <Mark eco={l?.ecosystem ?? "?"} />
           <div>
-            <h3>{name || l?.surface || t("Unlabeled object", "无标签对象")}</h3>
+            <h3>
+              {name || (l ? resourceType(l.surface, t) : t("Unlabeled object", "无标签对象"))}
+            </h3>
             <span>
               {l && ecosystemName(l.ecosystem)}
               {version && " · " + version}

@@ -27,7 +27,7 @@ auth_header = "ocp-authorization"
 endpoint = "http://127.0.0.1:9000"
 region = "us-east-1"
 bucket = "omni-cache-proxy"
-# Stateless write-path staging directory (spool files deleted immediately after PutObject/abort; NOT an L1 read cache)
+# Per-replica scratch directory for in-flight staging and disposable Git repositories.
 cache_dir = "/tmp/omni-cache-proxy-spool"
 # Fixed shard count and per-shard caps (changing these requires incrementing storage_epoch)
 shard_count = 1

@@ -16,10 +16,10 @@ includes the following packages.
 | Multi-architecture container | `ghcr.io/adamcavendish/omni-cache-proxy:0.1.1` |
 | Helm chart | GitHub Releases · `omni-cache-proxy-0.1.1.tgz` |
 
-Install CA certificates and liblzma. The installer selects the archive for
-your CPU and checks glibc compatibility. Release builds target GitHub's
-current Ubuntu runners, so the minimum glibc version can change between
-releases. Use the container image on older hosts.
+Install CA certificates, liblzma and a current Git executable on the proxy host.
+The installer selects the archive for your CPU and checks glibc compatibility.
+Release builds target GitHub's current Ubuntu runners, so the minimum glibc
+version can change between releases. Use the container image on older hosts.
 
 ```sh
 curl -fsSL https://github.com/adamcavendish/omni-cache-proxy/releases/download/0.1.1/omni-cache-proxy-installer.sh -o install.sh
@@ -57,10 +57,37 @@ updates. Each shard accounts for reserved, published, retiring and quarantined
 bytes against its budget. Adding a replica leaves the total budget unchanged.
 
 Give the process write access to `storage.cache_dir` for temporary files
-during verification and upload. Persistent reads come from object storage.
+during verification, upload and Git negotiation. Give each replica its own
+directory. Persistent reads come from object storage.
 The example limits individual objects to 64 MiB and concurrent fills to
 512 MiB per process. See the [runbook](PRODUCTION_RUNBOOK.md) before changing
 the shard layout or `storage_epoch`.
+
+### Git mirrors
+
+The runtime image includes Git. For native installations, make sure
+`git` is on the service's PATH. The proxy uses gitoxide to create disposable
+bare repositories, index packs and verify checksums, object IDs and object
+syntax. Partial clones can omit referenced objects. The only Git command the
+proxy runs is `git upload-pack --stateless-rpc` for local negotiation, with
+transport protocols disabled. Only the proxy contacts upstream servers.
+If Git or scratch space is unavailable, requests go upstream.
+
+A repository snapshot holds up to 64 verified packfiles. Its size is bounded
+by the single-object limit and half of both the shard and concurrent fill
+budgets. Allow additional room within that limit for Git indexes. Each
+active repository reserves twice the snapshot limit for temporary work.
+A fill that cannot fit leaves the existing snapshot usable. GitHub snapshots
+use `artifact_retention_ttl_secs` and generic Git snapshots use
+`metadata_retention_ttl_secs`. A successful update starts a new retention
+period. Expired or evicted snapshots refill on demand.
+
+Compare `ocp_git_origin_fetches_total` and `ocp_git_origin_pack_bytes_total`
+with `ocp_git_mirror_hits_total` and `ocp_git_mirror_pack_bytes_total`.
+Pack bytes count protocol v2 sideband channel 1. Fetches can include
+negotiation rounds without a pack and failed attempts. Client ref listings
+and internal visibility probes appear separately in
+`ocp_git_origin_ls_refs_total` and `ocp_git_visibility_checks_total`.
 
 ## Deploy with Helm
 

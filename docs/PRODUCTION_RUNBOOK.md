@@ -4,7 +4,7 @@ This runbook documents production deployment invariants, secret lifecycle proced
 
 ## 1. Deployment Invariants
 
-1. **Stateless Replicas:** Omni Cache Proxy stores zero durable cache state on local disk. `storage.cache_dir` is a write-path spool only (files are deleted immediately after S3 `PutObject` or abort); mount it on `tmpfs` (`emptyDir: { medium: Memory }`) with `readOnlyRootFilesystem: true`.
+1. **Stateless Replicas:** Omni Cache Proxy keeps durable cache state in object storage. Each replica needs its own writable `storage.cache_dir` for in-flight staging and disposable Git repositories. Mount it on `tmpfs` (`emptyDir: { medium: Memory }`) with `readOnlyRootFilesystem: true`. See [Git mirrors](DEVELOPMENT.md#git-mirrors) for sizing and traffic metrics.
 2. **RustFS / S3 Bucket Non-Versioning:** Disable S3 bucket versioning on the cache bucket so GC `DeleteObject` calls physically reclaim storage instead of accumulating delete markers. Keep RustFS off public networks and pin an immutable image digest (`rustfs/rustfs@sha256:...`).
 3. **Explicit `public_base_url`:** Always set `public_base_url` explicitly in `config.toml`. Rewriting never trusts inbound `Host` or `X-Forwarded-*` headers.
 4. **Control-Plane Isolation:** Keep the admin listener (`listeners.admin`, default `9090`) on a private `ClusterIP` service / internal network protected by `NetworkPolicy` and strong `OCP-Authorization` tokens. Never expose port `9090` on public ingress.

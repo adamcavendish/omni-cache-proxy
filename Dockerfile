@@ -6,7 +6,7 @@ LABEL org.opencontainers.image.title="Omni Cache Proxy" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates liblzma5 \
+    && apt-get install -y --no-install-recommends ca-certificates git liblzma5 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 ocp \
     && useradd --uid 10001 --gid 10001 --create-home ocp \

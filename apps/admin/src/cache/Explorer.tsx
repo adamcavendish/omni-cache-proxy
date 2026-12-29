@@ -232,12 +232,14 @@ export function Explorer({ data, client, eco, id, tick }: Props) {
                       <Mark eco={label?.ecosystem ?? "?"} />
                       <span className="object-name">
                         <strong title={label?.resource}>
-                          {name || label?.surface || t("Unlabeled object", "无标签对象")}
+                          {name ||
+                            (label
+                              ? resourceType(label.surface, t)
+                              : t("Unlabeled object", "无标签对象"))}
                         </strong>
                         <small>
                           {label
-                            ? resourceType(label.surface, t) +
-                              " · " +
+                            ? (name ? resourceType(label.surface, t) + " · " : "") +
                               ecosystemName(label.ecosystem) +
                               " / " +
                               label.route_id

@@ -63,6 +63,7 @@ const kinds: Record<string, [string, string]> = {
   web_asset: ["Download", "下载文件"],
   lfs_obj: ["LFS object", "LFS 对象"],
   rest_api: ["REST API", "REST API"],
+  object_mirror: ["Git object mirror", "Git 对象镜像"],
   info_refs: ["Git references", "Git 引用"],
 };
 export function resourceType(kind: string, t: Text) {
