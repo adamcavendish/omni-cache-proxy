@@ -37,86 +37,17 @@ use crate::upstreams::pypi_token::{SealedPypiFileRef, seal_pypi_file_ref, verify
 // Internal envelope metadata. Preserve the relative-link base across replicas,
 // but never persist a redirect's query or use it to select another host.
 const INDEX_PATH: &str = "x-ocp-simple-index-path";
+// The preferred format the origin declined when selecting this representation.
+const INDEX_FALLBACK: &str = "x-ocp-simple-fallback-for";
 const MAX_REDIRECT_HOPS: usize = 3;
-const PEP691_JSON_MEDIA_TYPE: &str = "application/vnd.pypi.simple.v1+json";
-const PEP691_HTML_MEDIA_TYPE: &str = "application/vnd.pypi.simple.v1+html";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SimpleFormat {
-    Html,
-    Json,
-}
+mod format;
+use format::Accept;
+pub use format::SimpleFormat;
 
-impl SimpleFormat {
-    pub fn negotiate(headers: &HeaderMap) -> Self {
-        let mut wants_json = false;
-        let mut wants_html = false;
-        for val in headers.get_all(http::header::ACCEPT) {
-            if let Ok(raw) = val.to_str() {
-                let lower = raw.to_ascii_lowercase();
-                if lower.contains(PEP691_JSON_MEDIA_TYPE) {
-                    wants_json = true;
-                }
-                if lower.contains("text/html") || lower.contains(PEP691_HTML_MEDIA_TYPE) {
-                    wants_html = true;
-                }
-            }
-        }
-        if wants_json && !wants_html {
-            Self::Json
-        } else if wants_json {
-            // Check relative order when both appear (e.g. pip sends JSON first:
-            // `application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html;q=0.1`)
-            for val in headers.get_all(http::header::ACCEPT) {
-                if let Ok(raw) = val.to_str() {
-                    let lower = raw.to_ascii_lowercase();
-                    let json_pos = lower.find(PEP691_JSON_MEDIA_TYPE).unwrap_or(usize::MAX);
-                    let html_pos = lower
-                        .find(PEP691_HTML_MEDIA_TYPE)
-                        .or_else(|| lower.find("text/html"))
-                        .unwrap_or(usize::MAX);
-                    if json_pos < html_pos {
-                        return Self::Json;
-                    }
-                }
-            }
-            Self::Html
-        } else {
-            Self::Html
-        }
-    }
-
-    pub const fn repr_key(self) -> &'static str {
-        match self {
-            Self::Html => "simple-html",
-            Self::Json => "pep691-json",
-        }
-    }
-
-    pub const fn accept_header(self) -> &'static str {
-        match self {
-            Self::Html => "application/vnd.pypi.simple.v1+html, text/html;q=0.9",
-            Self::Json => PEP691_JSON_MEDIA_TYPE,
-        }
-    }
-
-    pub const fn content_type(self) -> &'static str {
-        match self {
-            Self::Html => "text/html; charset=utf-8",
-            Self::Json => PEP691_JSON_MEDIA_TYPE,
-        }
-    }
-}
-
-type IndexFlightRx = watch::Receiver<Option<Result<RawIndexOutcome, String>>>;
-
-#[derive(Debug, Clone)]
-struct RawIndexOutcome {
-    index_path: Option<String>,
-    status: StatusCode,
-    raw_body: Bytes,
-    from_cache: bool,
-}
+type IndexResult = Result<ProxyHttpResponse, String>;
+type IndexFlightKey = (String, String, Accept);
+type IndexFlightRx = watch::Receiver<Option<IndexResult>>;
 
 pub struct PypiAdapter {
     public_base_url: String,
@@ -129,7 +60,7 @@ pub struct PypiAdapter {
     signing_keys: Arc<SigningKeyRing>,
     public_client: TokioClient,
     private_client: TokioClient,
-    in_flight_indexes: Mutex<HashMap<String, IndexFlightRx>>,
+    in_flight_indexes: Mutex<HashMap<IndexFlightKey, IndexFlightRx>>,
 }
 
 impl PypiAdapter {
@@ -222,8 +153,7 @@ impl PypiAdapter {
             self.metrics
                 .pypi_index_requests
                 .fetch_add(1, Ordering::Relaxed);
-            self.handle_root_simple_index(route_id, route, client_headers)
-                .await
+            self.handle_root_simple_index(route, client_headers).await
         } else if let Some(project_rest) = remainder.strip_prefix("simple/") {
             let trimmed = project_rest.trim_end_matches('/');
             if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains("..") {
@@ -258,17 +188,15 @@ impl PypiAdapter {
 
     async fn handle_root_simple_index(
         &self,
-        route_id: &str,
         route: &PypiRouteConfig,
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
-        let format = SimpleFormat::negotiate(client_headers);
+        let Some(accept) = Accept::parse(client_headers) else {
+            return not_acceptable();
+        };
         let upstream_url = format!("{}/", route.upstream_simple_url.trim_end_matches('/'));
         let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::ACCEPT,
-            HeaderValue::from_static(format.accept_header()),
-        );
+        headers.insert(http::header::ACCEPT, accept.upstream());
         let resp = match send_index_get(
             self.client_for(route),
             &upstream_url,
@@ -283,36 +211,23 @@ impl PypiAdapter {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let max_single = self.cache.config().max_single_object_bytes;
-
-        // Large `/simple/` root indexes (> max_single_object_bytes) pass through without caching.
-        if resp.content_length().is_some_and(|len| len > max_single) {
-            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-            let raw = match resp.bytes().await {
-                Ok(b) => b,
-                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e.to_string()),
-            };
-            self.metrics
-                .origin_body_bytes
-                .fetch_add(raw.len() as u64, Ordering::Relaxed);
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                http::header::CONTENT_TYPE,
-                HeaderValue::from_static(format.content_type()),
-            );
-            headers.insert(http::header::VARY, HeaderValue::from_static("Accept"));
-            headers.insert(
-                http::header::HeaderName::from_static("x-ocp-cache"),
-                HeaderValue::from_static("pass-through-oversize"),
-            );
-            return ProxyHttpResponse {
-                status,
-                headers,
-                body: raw,
-            };
-        }
-
+        let upstream = resp.headers().clone();
+        let media = upstream.get(http::header::CONTENT_TYPE);
+        let origin_type = media.and_then(|v| v.to_str().ok());
+        let content_type = match origin_type.and_then(SimpleFormat::from_content_type) {
+            Some(format) if status.is_success() => match accept.content_type(format, origin_type) {
+                Some(ty) => HeaderValue::from_static(ty),
+                None => return not_acceptable(),
+            },
+            // The root is passed through without rewriting. Never invent a
+            // Simple media type for an upstream error or an unrelated body.
+            _ => media
+                .cloned()
+                .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream")),
+        };
+        let oversized = resp
+            .content_length()
+            .is_some_and(|len| len > self.cache.config().max_single_object_bytes);
         let raw = match resp.bytes().await {
             Ok(b) => b,
             Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e.to_string()),
@@ -321,22 +236,32 @@ impl PypiAdapter {
         self.metrics
             .origin_body_bytes
             .fetch_add(raw.len() as u64, Ordering::Relaxed);
-        let decoded = maybe_gunzip(&resp_headers, &raw).unwrap_or_else(|_| raw.to_vec());
         let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::CONTENT_TYPE,
-            HeaderValue::from_static(format.content_type()),
-        );
+        let body = if oversized {
+            if let Some(encoding) = upstream.get(http::header::CONTENT_ENCODING) {
+                headers.insert(http::header::CONTENT_ENCODING, encoding.clone());
+            }
+            raw
+        } else {
+            match maybe_gunzip(&upstream, raw) {
+                Ok(decoded) => decoded,
+                Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
+            }
+        };
+        headers.insert(http::header::CONTENT_TYPE, content_type);
         headers.insert(http::header::VARY, HeaderValue::from_static("Accept"));
         headers.insert(
-            http::header::HeaderName::from_static("x-ocp-cache"),
-            HeaderValue::from_static("pass-through-root"),
+            "x-ocp-cache",
+            HeaderValue::from_static(if oversized {
+                "pass-through-oversize"
+            } else {
+                "pass-through-root"
+            }),
         );
-        let _ = route_id;
         ProxyHttpResponse {
             status,
             headers,
-            body: Bytes::from(decoded),
+            body,
         }
     }
 
@@ -347,88 +272,86 @@ impl PypiAdapter {
         project: &str,
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
-        let format = SimpleFormat::negotiate(client_headers);
-        let key = project_index_cache_key(route_id, project, format);
-        let now = self.clock.now_secs();
-
-        let cached = match self.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
+        let Some(accept) = Accept::parse(client_headers) else {
+            return not_acceptable();
         };
+        let result = match self
+            .cached_project_index(route_id, route, project, &accept, client_headers)
+            .await
+        {
+            Some(hit) => hit,
+            None => {
+                self.fetch_or_coalesce_project_index(route_id, route, project, &accept)
+                    .await
+            }
+        };
+        // Coalesced requests can have different downstream validators.
+        let mut response = match result {
+            Ok(response) => response,
+            Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
+        };
+        let etag = response
+            .headers
+            .get(http::header::ETAG)
+            .and_then(|value| value.to_str().ok());
+        if response.status == StatusCode::OK && client_if_none_match_matches(client_headers, etag) {
+            response.status = StatusCode::NOT_MODIFIED;
+            response.body = Bytes::new();
+        }
+        response
+    }
 
-        if let Some(ref entry) = cached
-            && can_reuse_without_revalidation(
-                entry,
+    async fn cached_project_index(
+        &self,
+        route_id: &str,
+        route: &PypiRouteConfig,
+        project: &str,
+        accept: &Accept,
+        client_headers: &HeaderMap,
+    ) -> Option<IndexResult> {
+        let preferred = accept.preferred();
+        for format in std::iter::once(preferred).chain(accept.fallback()) {
+            let key = project_index_cache_key(route_id, project, format);
+            let LookupResult::Hit(entry) = self.cache.lookup(&key).await else {
+                continue;
+            };
+            if !can_reuse_without_revalidation(
+                &entry,
                 route.revalidate_after_secs,
                 client_headers,
-                now,
-            )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
-        {
-            match self.rewrite_project_index(
+                self.clock.now_secs(),
+            ) {
+                continue;
+            }
+            let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await else {
+                return None;
+            };
+            // A previously requested HTML-only page is not evidence that a
+            // JSON-capable index would choose HTML for a mixed request.
+            if format != preferred
+                && find_header(&opened.meta.headers, INDEX_FALLBACK) != Some(preferred.repr_key())
+            {
+                return None;
+            }
+            let result = self.rewrite_project_index(
                 route_id,
                 route,
                 find_header(&opened.meta.headers, INDEX_PATH),
                 project,
                 format,
                 &opened.body,
-            ) {
-                Ok((rewritten, etag)) => {
-                    self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
-                        .cache_served_bytes
-                        .fetch_add(rewritten.len() as u64, Ordering::Relaxed);
-                    return build_simple_response(
-                        StatusCode::OK,
-                        format,
-                        rewritten,
-                        Some(&etag),
-                        client_headers,
-                        "direct-hit",
-                    );
-                }
-                Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
-            }
+            );
+            let content_type =
+                accept.content_type(format, find_header(&opened.meta.headers, "content-type"))?;
+            return Some(result.map(|(body, etag)| {
+                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .cache_served_bytes
+                    .fetch_add(body.len() as u64, Ordering::Relaxed);
+                build_simple_response(content_type, body, &etag, "direct-hit")
+            }));
         }
-
-        match self
-            .fetch_or_coalesce_project_index(route_id, route, project, format, false)
-            .await
-        {
-            Ok(outcome) if outcome.status == StatusCode::OK => {
-                match self.rewrite_project_index(
-                    route_id,
-                    route,
-                    outcome.index_path.as_deref(),
-                    project,
-                    format,
-                    &outcome.raw_body,
-                ) {
-                    Ok((rewritten, etag)) => build_simple_response(
-                        StatusCode::OK,
-                        format,
-                        rewritten,
-                        Some(&etag),
-                        client_headers,
-                        if outcome.from_cache {
-                            "revalidated-hit"
-                        } else {
-                            "origin-fill"
-                        },
-                    ),
-                    Err(msg) => text_error(StatusCode::BAD_GATEWAY, &msg),
-                }
-            }
-            Ok(outcome) => build_simple_response(
-                outcome.status,
-                format,
-                outcome.raw_body,
-                None,
-                client_headers,
-                "origin-error",
-            ),
-            Err(msg) => text_error(StatusCode::BAD_GATEWAY, &msg),
-        }
+        None
     }
 
     async fn fetch_or_coalesce_project_index(
@@ -436,42 +359,29 @@ impl PypiAdapter {
         route_id: &str,
         route: &PypiRouteConfig,
         project: &str,
-        format: SimpleFormat,
-        force_bypass_window: bool,
-    ) -> Result<RawIndexOutcome, String> {
-        let flight_key = format!("{route_id}/{project}/{}", format.repr_key());
-        let existing_rx = if !force_bypass_window {
-            let mut guard = self.in_flight_indexes.lock().await;
-            if let Some(rx) = guard.get(&flight_key) {
-                Some(rx.clone())
-            } else {
-                let (tx, rx) = watch::channel(None);
-                guard.insert(flight_key.clone(), rx);
-                drop(guard);
-
-                let res = self
-                    .revalidate_project_index_from_origin(route_id, route, project, format)
-                    .await;
-                let _ = tx.send(Some(res.clone()));
-                self.in_flight_indexes.lock().await.remove(&flight_key);
-                return res;
+        accept: &Accept,
+    ) -> IndexResult {
+        // A JSON-only request cannot share an HTML fallback with pip.
+        let flight_key = (route_id.to_owned(), project.to_owned(), accept.clone());
+        let mut guard = self.in_flight_indexes.lock().await;
+        if let Some(rx) = guard.get(&flight_key).filter(|rx| rx.has_changed().is_ok()) {
+            let mut rx = rx.clone();
+            drop(guard);
+            if let Ok(value) = rx.wait_for(Option::is_some).await {
+                return value.clone().expect("waited for an index result");
             }
         } else {
-            None
-        };
-
-        if let Some(mut rx) = existing_rx {
-            loop {
-                if let Some(res) = rx.borrow().clone() {
-                    return res;
-                }
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
+            let (tx, rx) = watch::channel(None);
+            guard.insert(flight_key.clone(), rx);
+            drop(guard);
+            let res = self
+                .revalidate_project_index_from_origin(route_id, route, project, accept)
+                .await;
+            let _ = tx.send(Some(res.clone()));
+            self.in_flight_indexes.lock().await.remove(&flight_key);
+            return res;
         }
-
-        self.revalidate_project_index_from_origin(route_id, route, project, format)
+        self.revalidate_project_index_from_origin(route_id, route, project, accept)
             .await
     }
 
@@ -480,23 +390,20 @@ impl PypiAdapter {
         route_id: &str,
         route: &PypiRouteConfig,
         project: &str,
-        format: SimpleFormat,
-    ) -> Result<RawIndexOutcome, String> {
-        let key = project_index_cache_key(route_id, project, format);
+        accept: &Accept,
+    ) -> IndexResult {
+        let preferred = accept.preferred();
+        let key = project_index_cache_key(route_id, project, preferred);
         let cached = match self.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
-
         let upstream_url = format!(
             "{}/{project}/",
             route.upstream_simple_url.trim_end_matches('/')
         );
         let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::ACCEPT,
-            HeaderValue::from_static(format.accept_header()),
-        );
+        headers.insert(http::header::ACCEPT, accept.upstream());
         if let Some(ref entry) = cached {
             if let Some(ref etag) = entry.validator.etag
                 && let Ok(val) = HeaderValue::from_str(etag)
@@ -508,7 +415,6 @@ impl PypiAdapter {
                 headers.insert(http::header::IF_MODIFIED_SINCE, val);
             }
         }
-
         let resp = send_index_get(
             self.client_for(route),
             &upstream_url,
@@ -521,10 +427,25 @@ impl PypiAdapter {
         let index_path = resp.url().path().to_owned();
         let status = resp.status();
         let resp_headers = resp.headers().clone();
+        let media = resp_headers.get(http::header::CONTENT_TYPE);
+        let origin_type = media.and_then(|v| v.to_str().ok());
+        let actual = origin_type.and_then(SimpleFormat::from_content_type);
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(ref entry) = cached
+            && (headers.contains_key(http::header::IF_NONE_MATCH)
+                || headers.contains_key(http::header::IF_MODIFIED_SINCE))
+            && (media.is_none() || actual == Some(preferred))
+            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
         {
+            let (body, etag) = self.rewrite_project_index(
+                route_id,
+                route,
+                find_header(&opened.meta.headers, INDEX_PATH),
+                project,
+                preferred,
+                &opened.body,
+            )?;
             let mut validator = entry.validator.clone();
             let fresh = extract_validator_summary(&resp_headers);
             if fresh.etag.is_some() {
@@ -536,40 +457,49 @@ impl PypiAdapter {
             validator.upstream_max_age_secs = fresh.upstream_max_age_secs;
             validator.upstream_age_secs = fresh.upstream_age_secs;
             let _ = self.cache.revise_revalidated(&key, entry, validator).await;
-
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await {
-                self.metrics
-                    .revalidated_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                self.metrics
-                    .cache_served_bytes
-                    .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
-                return Ok(RawIndexOutcome {
-                    status: StatusCode::OK,
-                    index_path: find_header(&opened.meta.headers, INDEX_PATH).map(str::to_owned),
-                    raw_body: opened.body,
-                    from_cache: true,
-                });
-            }
+            self.metrics
+                .revalidated_hits
+                .fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .cache_served_bytes
+                .fetch_add(body.len() as u64, Ordering::Relaxed);
+            return Ok(build_simple_response(
+                accept
+                    .content_type(preferred, find_header(&opened.meta.headers, "content-type"))
+                    .expect("preferred format is accepted"),
+                body,
+                &etag,
+                "revalidated-hit",
+            ));
         }
 
         if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
             if let Some(ref entry) = cached {
                 let _ = self.cache.retire_generation(&key, entry.generation).await;
             }
-            let body = resp.bytes().await.unwrap_or_default();
-            return Ok(RawIndexOutcome {
+            let mut headers = HeaderMap::new();
+            if let Some(ty) = media {
+                headers.insert(http::header::CONTENT_TYPE, ty.clone());
+            }
+            headers.insert(http::header::VARY, HeaderValue::from_static("Accept"));
+            headers.insert("x-ocp-cache", HeaderValue::from_static("origin-error"));
+            return Ok(ProxyHttpResponse {
                 status,
-                index_path: None,
-                raw_body: body,
-                from_cache: false,
+                headers,
+                body: resp.bytes().await.unwrap_or_default(),
             });
         }
-
+        if status == StatusCode::NOT_ACCEPTABLE {
+            return Ok(not_acceptable());
+        }
         if status != StatusCode::OK {
             return Err(format!("PyPI upstream returned HTTP {status}"));
         }
 
+        let format = actual.ok_or("unsupported PyPI project index Content-Type")?;
+        let Some(content_type) = accept.content_type(format, origin_type) else {
+            return Ok(not_acceptable());
+        };
         let raw_bytes = resp
             .bytes()
             .await
@@ -580,42 +510,55 @@ impl PypiAdapter {
         self.metrics
             .origin_body_bytes
             .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
+        let decoded = maybe_gunzip(&resp_headers, raw_bytes)?;
 
-        let decoded = maybe_gunzip(&resp_headers, &raw_bytes)?;
-        let body_bytes = Bytes::from(decoded);
-
+        // Validate and rewrite once, before publishing the original index.
+        // Other replicas generate their own sealed links on a cache hit.
+        let (body, etag) = self.rewrite_project_index(
+            route_id,
+            route,
+            Some(&index_path),
+            project,
+            format,
+            &decoded,
+        )?;
+        let mut label = "origin-pass-through";
         let cc = CacheControl::parse_headers(&resp_headers);
         if !cc.forbids_shared_storage() && !has_vary_star(&resp_headers) {
-            let sha_hex = hex::encode(Sha256::digest(&body_bytes));
+            let mut headers = vec![
+                (
+                    "content-type".into(),
+                    origin_type.unwrap_or(content_type).into(),
+                ),
+                (INDEX_PATH.into(), index_path),
+            ];
+            if format != preferred {
+                headers.push((INDEX_FALLBACK.into(), preferred.repr_key().into()));
+            }
             let meta = ObjectEnvelopeMeta {
                 status_code: 200,
-                headers: vec![
-                    ("content-type".into(), format.content_type().into()),
-                    (INDEX_PATH.into(), index_path.clone()),
-                ],
-                sha256_hex: sha_hex,
-                content_length: body_bytes.len() as u64,
+                headers,
+                sha256_hex: hex::encode(Sha256::digest(&decoded)),
+                content_length: decoded.len() as u64,
                 config_revision: self.config_revision,
             };
-            let validator = extract_validator_summary(&resp_headers);
-            let _ = self
-                .cache
-                .fill_bytes(
-                    &key,
-                    &meta,
-                    &body_bytes,
-                    validator,
-                    route.metadata_retention_ttl_secs as i64,
-                )
-                .await;
+            let actual_key = project_index_cache_key(route_id, project, format);
+            if matches!(
+                self.cache
+                    .fill_bytes(
+                        &actual_key,
+                        &meta,
+                        &decoded,
+                        extract_validator_summary(&resp_headers),
+                        route.metadata_retention_ttl_secs as i64,
+                    )
+                    .await,
+                FillOutcome::Published(_)
+            ) {
+                label = "origin-fill";
+            }
         }
-
-        Ok(RawIndexOutcome {
-            status: StatusCode::OK,
-            index_path: Some(index_path),
-            raw_body: body_bytes,
-            from_cache: false,
-        })
+        Ok(build_simple_response(content_type, body, &etag, label))
     }
 
     fn rewrite_project_index(
@@ -670,64 +613,65 @@ impl PypiAdapter {
         let mut doc: serde_json::Value = serde_json::from_slice(raw_body)
             .map_err(|e| format!("invalid PEP 691 JSON from upstream: {e}"))?;
 
-        if let Some(files) = doc.get_mut("files").and_then(|v| v.as_array_mut()) {
-            for item in files {
-                let Some(obj) = item.as_object_mut() else {
-                    continue;
-                };
-                let Some(filename) = obj
-                    .get("filename")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-                else {
-                    continue;
-                };
-                let Some(raw_url) = obj.get("url").and_then(|v| v.as_str()).map(str::to_owned)
-                else {
-                    continue;
-                };
+        let files = doc
+            .get_mut("files")
+            .and_then(|v| v.as_array_mut())
+            .ok_or("invalid PEP 691 project index: missing files array")?;
+        for item in files {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let Some(filename) = obj
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(raw_url) = obj.get("url").and_then(|v| v.as_str()).map(str::to_owned) else {
+                continue;
+            };
 
-                let Ok(mut resolved) = base_url.join(&raw_url) else {
-                    continue;
-                };
-                let fragment_sha = resolved.fragment().and_then(parse_sha256_from_fragment);
-                resolved.set_fragment(None);
+            let Ok(mut resolved) = base_url.join(&raw_url) else {
+                continue;
+            };
+            let fragment_sha = resolved.fragment().and_then(parse_sha256_from_fragment);
+            resolved.set_fragment(None);
 
-                if !is_allowed_pypi_file_host(&resolved, route) {
-                    continue;
-                }
-
-                let file_sha256 = obj
-                    .get("hashes")
-                    .and_then(|h| h.get("sha256"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| is_valid_sha256_hex(s))
-                    .map(|s| s.to_ascii_lowercase())
-                    .or(fragment_sha);
-
-                // PEP 714 `core-metadata` takes priority over PEP 658 `dist-info-metadata`.
-                let metadata_sha256 = extract_json_metadata_sha256(obj, "core-metadata")
-                    .or_else(|| extract_json_metadata_sha256(obj, "dist-info-metadata"));
-
-                let sealed = seal_pypi_file_ref(
-                    &self.signing_keys,
-                    &SealedPypiFileRef {
-                        route_id: route_id.to_owned(),
-                        upstream_url: resolved.to_string(),
-                        filename: filename.clone(),
-                        file_sha256,
-                        metadata_sha256,
-                        exp,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-
-                let proxy_url = format!(
-                    "{}/pypi/{route_id}/files/{sealed}/{filename}",
-                    self.public_base_url
-                );
-                obj.insert("url".into(), serde_json::Value::String(proxy_url));
+            if !is_allowed_pypi_file_host(&resolved, route) {
+                continue;
             }
+
+            let file_sha256 = obj
+                .get("hashes")
+                .and_then(|h| h.get("sha256"))
+                .and_then(|v| v.as_str())
+                .filter(|s| is_valid_sha256_hex(s))
+                .map(|s| s.to_ascii_lowercase())
+                .or(fragment_sha);
+
+            // PEP 714 `core-metadata` takes priority over PEP 658 `dist-info-metadata`.
+            let metadata_sha256 = extract_json_metadata_sha256(obj, "core-metadata")
+                .or_else(|| extract_json_metadata_sha256(obj, "dist-info-metadata"));
+
+            let sealed = seal_pypi_file_ref(
+                &self.signing_keys,
+                &SealedPypiFileRef {
+                    route_id: route_id.to_owned(),
+                    upstream_url: resolved.to_string(),
+                    filename: filename.clone(),
+                    file_sha256,
+                    metadata_sha256,
+                    exp,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+            let proxy_url = format!(
+                "{}/pypi/{route_id}/files/{sealed}/{filename}",
+                self.public_base_url
+            );
+            obj.insert("url".into(), serde_json::Value::String(proxy_url));
         }
 
         Ok(Bytes::from(
@@ -1193,7 +1137,7 @@ impl PypiAdapter {
         Err("exceeded maximum PyPI redirect hops".into())
     }
 
-    /// Manual refresh for CI/admin: refreshes both HTML and PEP 691 JSON project representations.
+    /// Refresh each supported representation. Static indexes may offer only HTML.
     pub async fn force_refresh_project(
         &self,
         route_id: &str,
@@ -1216,6 +1160,7 @@ impl PypiAdapter {
         }
 
         let mut any_updated = false;
+        let mut supported = false;
         for fmt in [SimpleFormat::Json, SimpleFormat::Html] {
             let key = project_index_cache_key(route_id, &normalized, fmt);
             let prev_gen = match self.cache.lookup(&key).await {
@@ -1223,17 +1168,23 @@ impl PypiAdapter {
                 _ => None,
             };
             match self
-                .revalidate_project_index_from_origin(route_id, route, &normalized, fmt)
+                .revalidate_project_index_from_origin(
+                    route_id,
+                    route,
+                    &normalized,
+                    &Accept::only(fmt),
+                )
                 .await
             {
                 Ok(out) if out.status == StatusCode::OK => {
-                    if !out.from_cache
-                        && let LookupResult::Hit(now_entry) = self.cache.lookup(&key).await
+                    supported = true;
+                    if let LookupResult::Hit(now_entry) = self.cache.lookup(&key).await
                         && prev_gen != Some(now_entry.generation)
                     {
                         any_updated = true;
                     }
                 }
+                Ok(out) if out.status == StatusCode::NOT_ACCEPTABLE => continue,
                 Ok(out) => {
                     return ResourceRefreshResult {
                         resource: normalized,
@@ -1251,6 +1202,13 @@ impl PypiAdapter {
             }
         }
 
+        if !supported {
+            return ResourceRefreshResult {
+                resource: normalized,
+                outcome: ResourceRefreshOutcome::Failed,
+                detail: Some("no supported PyPI index format".into()),
+            };
+        }
         ResourceRefreshResult {
             resource: normalized,
             outcome: if any_updated {
@@ -1284,9 +1242,10 @@ pub fn normalize_pep503_name(raw: &str) -> String {
     out
 }
 
+// Version 1 could store an HTML response under the JSON key before parsing it.
 fn project_index_cache_key(route_id: &str, project: &str, format: SimpleFormat) -> CacheKey {
     CacheKey {
-        contract_version: 1,
+        contract_version: 2,
         ecosystem: "pypi".into(),
         route_id: route_id.into(),
         surface: "simple_project".into(),
@@ -1341,20 +1300,20 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn maybe_gunzip(headers: &HeaderMap, raw: &[u8]) -> Result<Vec<u8>, String> {
+fn maybe_gunzip(headers: &HeaderMap, raw: Bytes) -> Result<Bytes, String> {
     let is_gzip = headers
         .get(http::header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|enc| enc.eq_ignore_ascii_case("gzip"));
     if !is_gzip {
-        return Ok(raw.to_vec());
+        return Ok(raw);
     }
-    let mut decoder = GzDecoder::new(raw);
+    let mut decoder = GzDecoder::new(raw.as_ref());
     let mut out = Vec::new();
     decoder
         .read_to_end(&mut out)
         .map_err(|e| format!("gzip decode failed: {e}"))?;
-    Ok(out)
+    Ok(Bytes::from(out))
 }
 
 fn text_error(status: StatusCode, msg: &str) -> ProxyHttpResponse {
@@ -1382,38 +1341,35 @@ fn redirect_permanent(location: &str) -> ProxyHttpResponse {
     }
 }
 
+fn not_acceptable() -> ProxyHttpResponse {
+    let mut response = text_error(
+        StatusCode::NOT_ACCEPTABLE,
+        "no acceptable PyPI Simple index format",
+    );
+    response
+        .headers
+        .insert(http::header::VARY, HeaderValue::from_static("Accept"));
+    response
+}
+
 fn build_simple_response(
-    status: StatusCode,
-    format: SimpleFormat,
+    content_type: &'static str,
     body: Bytes,
-    etag: Option<&str>,
-    client_headers: &HeaderMap,
+    etag: &str,
     cache_status: &'static str,
 ) -> ProxyHttpResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
-        HeaderValue::from_static(format.content_type()),
+        HeaderValue::from_static(content_type),
     );
     headers.insert(http::header::VARY, HeaderValue::from_static("Accept"));
-    if let Some(tag) = etag
-        && let Ok(val) = HeaderValue::from_str(tag)
-    {
+    if let Ok(val) = HeaderValue::from_str(etag) {
         headers.insert(http::header::ETAG, val);
     }
-    headers.insert(
-        http::header::HeaderName::from_static("x-ocp-cache"),
-        HeaderValue::from_static(cache_status),
-    );
-    if status == StatusCode::OK && client_if_none_match_matches(client_headers, etag) {
-        return ProxyHttpResponse {
-            status: StatusCode::NOT_MODIFIED,
-            headers,
-            body: Bytes::new(),
-        };
-    }
+    headers.insert("x-ocp-cache", HeaderValue::from_static(cache_status));
     ProxyHttpResponse {
-        status,
+        status: StatusCode::OK,
         headers,
         body,
     }

@@ -17,7 +17,7 @@ enable a subset.
 | Client or source | Example path | What the proxy does |
 | --- | --- | --- |
 | Cargo | `/cargo/default/index/` | Rewrites `config.json` download URLs and checks each cached `.crate` against the sparse index SHA-256. |
-| pip / PyPI | `/pypi/default/simple/` | Separates HTML and JSON indexes by `Accept`. Rewrites file links to sealed references under `/pypi/default/files/` and serves `.metadata` sidecars. |
+| pip / PyPI | `/pypi/default/simple/` | Uses the format returned by the index when the client accepts it. Keeps HTML and JSON separate, including when pip falls back to HTML. Rewrites file links to sealed references under `/pypi/default/files/` and serves `.metadata` sidecars. |
 | npm | `/npm/default/` | Separates full and abbreviated metadata, rewrites `dist.tarball` and checks SHA-512 integrity or the SHA-1 `shasum`. |
 | Go modules | `/go/default` | Serves version lists, `@latest`, `.info`, `.mod` and `.zip`. Checksum database forwarding is optional. |
 | Maven / Gradle | `/maven/central` | Revalidates metadata, distinguishes snapshots from releases and checks SHA-256 or SHA-1 sidecars. Supports optional OpenPGP signatures. |
@@ -67,6 +67,11 @@ python3 -m pip download --no-cache-dir --no-deps \
   --index-url https://cache.internal.example.com/pypi/default/simple/ idna==3.10
 npm ci --registry=https://cache.internal.example.com/npm/default/
 ```
+
+pip can use an HTML-only Simple index even when it prefers JSON. A client
+that accepts only JSON gets HTTP 406 from that route. On upgrade, the proxy
+refetches project indexes to avoid reusing incorrectly labeled pages.
+Cached distributions and metadata sidecars keep their existing keys.
 
 ### APT
 

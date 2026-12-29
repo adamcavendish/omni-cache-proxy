@@ -662,3 +662,208 @@ async fn simple_redirects_resolve_relative_files_and_preserve_sidecar_queries_on
         rep.abort();
     }
 }
+
+#[tokio::test]
+async fn simple_index_uses_the_served_format_across_replicas() {
+    const JSON: &str = "application/vnd.pypi.simple.v1+json";
+    const MIXED: &str = "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html;q=0.1, text/html;q=0.01";
+    const HTML: &str = "<html><body><a href=\"/files/pkg.whl\">pkg.whl</a></body></html>";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let json_available = Arc::new(AtomicBool::new(false));
+    let overlap = Arc::new(tokio::sync::Barrier::new(2));
+    let app = Router::new()
+        .route("/simple/", get(|| async { axum::response::Html(HTML) }))
+        .route(
+            "/simple/pkg/",
+            get({
+                let hits = hits.clone();
+                let json_available = json_available.clone();
+                move |headers: HeaderMap| async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let accept = headers[http::header::ACCEPT].to_str().unwrap();
+                    if accept.starts_with(JSON) && accept != JSON {
+                        assert!(accept.contains("text/html"));
+                    }
+                    if json_available.load(Ordering::SeqCst) && accept.starts_with(JSON) {
+                        assert!(!headers.contains_key(http::header::IF_NONE_MATCH));
+                        return ([(http::header::CONTENT_TYPE, JSON)], r#"{"files":[]}"#)
+                            .into_response();
+                    }
+                    if headers.contains_key(http::header::IF_NONE_MATCH) {
+                        assert_eq!(headers[http::header::IF_NONE_MATCH], "\"html\"");
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    (
+                        [
+                            (http::header::CONTENT_TYPE, "Text/HTML; charset=UTF-8"),
+                            (http::header::ETAG, "\"html\""),
+                        ],
+                        HTML,
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/simple/bad/",
+            get({
+                let json_available = json_available.clone();
+                move || async move {
+                    let body = if json_available.load(Ordering::SeqCst) {
+                        r#"{"files":[]}"#
+                    } else {
+                        HTML
+                    };
+                    ([(http::header::CONTENT_TYPE, JSON)], body)
+                }
+            }),
+        )
+        .route(
+            "/simple/overlap/",
+            get(move || async move {
+                overlap.wait().await;
+                axum::response::Html(HTML)
+            }),
+        )
+        .route(
+            "/simple/both/",
+            get(|headers: HeaderMap| async move {
+                if headers[http::header::ACCEPT]
+                    .to_str()
+                    .unwrap()
+                    .starts_with(JSON)
+                {
+                    ([(http::header::CONTENT_TYPE, JSON)], r#"{"files":[]}"#).into_response()
+                } else {
+                    axum::response::Html(HTML).into_response()
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let keys = Arc::new(SigningKeyRing {
+        active_kid: "k1".into(),
+        keys: BTreeMap::from([("k1".into(), vec![1; 32])]),
+    });
+    let store = InMemoryObjectStore::new();
+    let clock = Arc::new(MockClock::new(50_000));
+    let tmp = tempfile::tempdir().unwrap();
+    let a = spawn_pypi_replica(
+        addr,
+        store.clone(),
+        clock.clone(),
+        &tmp.path().join("a"),
+        keys.clone(),
+    )
+    .await;
+    let b = spawn_pypi_replica(addr, store, clock.clone(), &tmp.path().join("b"), keys).await;
+    let client =
+        build_upstream_client(true, Duration::from_secs(3), Duration::from_secs(5)).unwrap();
+    let get = |node: &RunningReplica, path: &str, accept: &'static str| {
+        client
+            .get(&format!(
+                "http://{}/pypi/default/simple/{path}",
+                node.data_plane_addr
+            ))
+            .unwrap()
+            .header(http::header::ACCEPT, HeaderValue::from_static(accept))
+    };
+    let first = get(&a, "pkg/", MIXED).send().await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        first.headers()[http::header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(first.headers()[http::header::VARY], "Accept");
+    let etag = first.headers()[http::header::ETAG].clone();
+    let page = first.text().await.unwrap();
+    assert!(page.contains(&format!(
+        "http://{}/pypi/default/files/k1.",
+        a.data_plane_addr
+    )));
+    for accept in [MIXED, "text/html"] {
+        let other = get(&b, "pkg/", accept).send().await.unwrap();
+        assert_eq!(other.headers()["x-ocp-cache"], "direct-hit");
+        assert!(other.text().await.unwrap().contains(&format!(
+            "http://{}/pypi/default/files/k1.",
+            b.data_plane_addr
+        )));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let vendor = "application/vnd.pypi.simple.v1+html";
+    let alias = get(&b, "pkg/", vendor).send().await.unwrap();
+    assert_eq!(alias.headers()[http::header::CONTENT_TYPE], vendor);
+    assert_eq!(alias.headers()["x-ocp-cache"], "direct-hit");
+    let conditional = get(&a, "pkg/", MIXED)
+        .header(http::header::IF_NONE_MATCH, etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
+    for path in ["", "pkg/"] {
+        let strict = get(&a, path, JSON).send().await.unwrap();
+        assert_eq!(strict.status(), StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(strict.headers()[http::header::VARY], "Accept");
+    }
+    let root = get(&a, "", MIXED).send().await.unwrap();
+    assert_eq!(
+        root.headers()[http::header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(root.bytes().await.unwrap(), HTML);
+    // Same preferred type, different allowed fallbacks. Both requests must reach
+    // the origin even when the first request is still waiting for a response.
+    let (mixed, strict) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            get(&a, "overlap/", MIXED).send(),
+            get(&a, "overlap/", JSON).send()
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(mixed.unwrap().status(), StatusCode::OK);
+    assert_eq!(strict.unwrap().status(), StatusCode::NOT_ACCEPTABLE);
+
+    // An HTML-only request must not decide what a JSON-preferring client gets.
+    let html = get(&a, "both/", "text/html").send().await.unwrap();
+    assert_eq!(html.headers()["x-ocp-cache"], "origin-fill");
+    let json = get(&b, "both/", MIXED).send().await.unwrap();
+    assert_eq!(json.headers()[http::header::CONTENT_TYPE], JSON);
+    assert_eq!(json.headers()["x-ocp-cache"], "origin-fill");
+    let excluded = get(
+        &a,
+        "both/",
+        "application/vnd.pypi.simple.v1+json;q=0, text/html",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        excluded.headers()[http::header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(excluded.headers()["x-ocp-cache"], "direct-hit");
+
+    assert_eq!(
+        get(&a, "bad/", MIXED).send().await.unwrap().status(),
+        StatusCode::BAD_GATEWAY
+    );
+
+    json_available.store(true, Ordering::SeqCst);
+    let repaired = get(&b, "bad/", MIXED).send().await.unwrap();
+    assert_eq!(repaired.status(), StatusCode::OK);
+    assert_eq!(repaired.headers()["x-ocp-cache"], "origin-fill");
+    let json = get(&b, "pkg/", JSON).send().await.unwrap();
+    assert_eq!(json.status(), StatusCode::OK);
+    assert_eq!(json.bytes().await.unwrap(), r#"{"files":[]}"#);
+    let preferred = get(&a, "pkg/", MIXED).send().await.unwrap();
+    assert_eq!(preferred.headers()[http::header::CONTENT_TYPE], JSON);
+    assert_eq!(preferred.headers()["x-ocp-cache"], "direct-hit");
+    clock.advance(Duration::from_secs(301));
+    let html = get(&b, "pkg/", "text/html").send().await.unwrap();
+    assert_eq!(html.headers()["x-ocp-cache"], "revalidated-hit");
+    assert!(html.text().await.unwrap().contains("/pypi/default/files/"));
+    a.abort();
+    b.abort();
+}
