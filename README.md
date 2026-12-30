@@ -176,3 +176,4 @@ just release-build
 
 Release builds embed the React console and run without Node.js.
 See [development and testing](docs/DEVELOPMENT.md#testing) to run the checks.
+For coding standards and change-specific tests, see [Contributing](CONTRIBUTING.md).
