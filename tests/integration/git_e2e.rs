@@ -14,8 +14,9 @@ use axum::{
     routing::{get, post},
 };
 use bytes::Bytes;
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use omni_cache_proxy::admin::refresh::ResourceRefreshOutcome;
@@ -627,8 +628,6 @@ async fn github_partial_mirror_coalesces_checks_visibility_and_expires() {
 
 #[tokio::test]
 async fn git_outbound_proxy_covers_discovery_fetch_and_warm_visibility_without_direct_fallback() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
     let root = tempfile::tempdir().unwrap();
     let bare = init_bare_git_repo(root.path());
     let head = Command::new("git")
@@ -758,6 +757,97 @@ async fn git_outbound_proxy_covers_discovery_fetch_and_warm_visibility_without_d
     assert_eq!(origin.v2_refs_hits.load(Ordering::SeqCst), before);
     c.abort();
     proxy.abort();
+}
+
+#[tokio::test]
+async fn git_discovery_recovers_after_client_disconnect() {
+    const PATH: &str = "/git/tuna/sample.git/info/refs?service=git-upload-pack";
+    const ADVERTISEMENT_TYPE: &str = "application/x-git-upload-pack-advertisement";
+    const WAIT: Duration = Duration::from_secs(5);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (requests, mut arrivals) = mpsc::channel(1);
+    let app = Router::new().route(
+        "/sample.git/info/refs",
+        get(async move |headers: HeaderMap| {
+            assert_eq!(headers["git-protocol"], "version=2");
+            let (reply, body) = oneshot::channel::<&'static str>();
+            requests.send(reply).await.unwrap();
+            (
+                [(http::header::CONTENT_TYPE, ADVERTISEMENT_TYPE)],
+                body.await.unwrap(),
+            )
+        }),
+    );
+    let origin = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let spool = tempfile::tempdir().unwrap();
+    let mut cfg = make_git_replica_config(addr, spool.path(), "http://localhost");
+    cfg.routes
+        .git
+        .get_mut("tuna")
+        .unwrap()
+        .revalidate_after_secs = 0;
+    let replica = spawn_replica(
+        cfg,
+        InMemoryObjectStore::new(),
+        MockClock::new(1000),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let proxy = replica.data_plane_addr;
+
+    // Disconnect only after the sole request has reached the origin. Wait for
+    // cancellation there so a retry cannot accidentally join the old request.
+    timeout(WAIT, async {
+        let mut socket = TcpStream::connect(proxy).await.unwrap();
+        let request =
+            format!("GET {PATH} HTTP/1.1\r\nHost: {proxy}\r\nGit-Protocol: version=2\r\n\r\n");
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut first = arrivals.recv().await.unwrap();
+        drop(socket);
+        first.closed().await;
+    })
+    .await
+    .expect("the origin must observe cancellation of the pending discovery");
+
+    // Git protocol v2, Capability Advertisement. Each retry must reach the
+    // origin and return the current capabilities for the same repository.
+    let client = build_upstream_client(true, WAIT, WAIT).unwrap();
+    let url = format!("http://{proxy}{PATH}");
+    for advertisement in [
+        "000eversion 2\n000cls-refs\n0012fetch=shallow\n0000",
+        "000eversion 2\n000cls-refs\n0019fetch=shallow filter\n0000",
+    ] {
+        let request = client
+            .get(&url)
+            .unwrap()
+            .header(
+                http::header::HeaderName::from_static("git-protocol"),
+                HeaderValue::from_static("version=2"),
+            )
+            .send();
+        tokio::pin!(request);
+        tokio::select! {
+            response = &mut request => {
+                let response = response.unwrap();
+                let status = response.status();
+                let body = response.bytes().await.unwrap();
+                panic!("discovery returned {status} without contacting the origin: {body:?}");
+            }
+            reply = arrivals.recv() => reply.unwrap().send(advertisement).unwrap(),
+        }
+        let response = request.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[http::header::CONTENT_TYPE],
+            ADVERTISEMENT_TYPE
+        );
+        assert_eq!(response.bytes().await.unwrap(), advertisement);
+    }
+    replica.abort();
+    origin.abort();
 }
 
 #[tokio::test]
