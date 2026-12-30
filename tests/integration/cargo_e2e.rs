@@ -25,7 +25,7 @@ use omni_cache_proxy::admin::refresh::{
     RefreshJobRecord, RefreshJobStatus, ResourceRefreshOutcome,
 };
 use omni_cache_proxy::cache::backend::{InMemoryObjectStore, ObjectStore, RustFsObjectStore};
-use omni_cache_proxy::cache::clock::MockClock;
+use omni_cache_proxy::cache::clock::{Clock, MockClock};
 use omni_cache_proxy::cache::s3_sigv4::{S3Client, S3Config};
 use omni_cache_proxy::config::secrets::{
     AdminScope, AdminTokenEntry, SecretString, StorageCredentials,
@@ -296,7 +296,7 @@ fn admin_tokens() -> Vec<AdminTokenEntry> {
 async fn spawn_bound_replica(
     origin_addr: SocketAddr,
     store: Arc<dyn ObjectStore>,
-    clock: Arc<MockClock>,
+    clock: impl Clock + 'static,
     cache_dir: &Path,
     revalidate_after_secs: u64,
 ) -> RunningReplica {
@@ -312,7 +312,7 @@ async fn spawn_bound_replica(
         revalidate_after_secs,
     );
     cfg.listeners.data_plane.bind = dp_addr;
-    spawn_replica(&cfg, store, clock, admin_tokens())
+    spawn_replica(cfg, store, clock, admin_tokens())
         .await
         .expect("spawn_replica must succeed")
 }
@@ -585,14 +585,7 @@ async fn run_dual_replica_cargo_scenario(store: Arc<dyn ObjectStore>) {
         "corrupted `.crate` must return 502 and never complete as 200"
     );
     assert_eq!(std::fs::read_dir(spool_a.path()).unwrap().count(), 0);
-    assert!(
-        replica_a
-            .state
-            .metrics()
-            .integrity_failures
-            .load(Ordering::Relaxed)
-            >= 1
-    );
+    assert!(replica_a.state.metrics().snapshot().integrity_failures >= 1);
 
     // Turn corruption off: Replica B must NOT hit any cached corrupted 0.2.0 and fetches valid 0.2.0!
     origin.corrupt_v020.store(false, Ordering::SeqCst);
@@ -728,14 +721,9 @@ async fn crate_download_requires_each_redirect_host_and_reuses_verified_bytes() 
         cfg.routes
             .crates_io
             .insert("default".into(), toml::from_str(&route).unwrap());
-        let replica = spawn_replica(
-            &cfg,
-            store.clone(),
-            Arc::new(MockClock::new(50_000)),
-            vec![],
-        )
-        .await
-        .unwrap();
+        let replica = spawn_replica(cfg, store.clone(), MockClock::new(50_000), vec![])
+            .await
+            .unwrap();
         let bytes = if expected == "corrupt" {
             Bytes::from_static(b"bad")
         } else {
@@ -802,7 +790,7 @@ async fn sparse_metadata_allows_only_bounded_same_origin_redirects() {
     let replica = spawn_bound_replica(
         addr,
         InMemoryObjectStore::new(),
-        Arc::new(MockClock::new(50_000)),
+        MockClock::new(50_000),
         tmp.path(),
         60,
     )

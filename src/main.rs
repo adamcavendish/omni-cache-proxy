@@ -1,11 +1,12 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
 use omni_cache_proxy::cache::backend::RustFsObjectStore;
 use omni_cache_proxy::cache::clock::SystemClock;
+use omni_cache_proxy::cache::engine::SharedCache;
 use omni_cache_proxy::cache::s3_sigv4::{S3Client, S3Config};
 use omni_cache_proxy::config::Config;
 use omni_cache_proxy::config::secrets::{
@@ -80,6 +81,23 @@ async fn wait_for_termination_signal() -> &'static str {
     {
         let _ = tokio::signal::ctrl_c().await;
         "SIGINT"
+    }
+}
+
+// The sweep is scoped to the serving period and stops when draining starts.
+async fn periodic_gc(cache: &SharedCache, interval_secs: u64) -> ! {
+    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+    // Skip the immediate tick so starting replicas do not stampede storage.
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        let report = cache.gc_all_shards().await;
+        tracing::info!(
+            storage_epoch = report.storage_epoch,
+            reclaimed_objects = report.total_reclaimed_objects,
+            failed_shards = report.failed_shards,
+            "periodic shard GC sweep completed"
+        );
     }
 }
 
@@ -166,7 +184,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokens.extend(extra);
             }
 
-            let mut signing_map = std::collections::BTreeMap::new();
+            let mut signing_map = BTreeMap::new();
             let active_kid = std::env::var("OCP_SIGNING_KID")
                 .ok()
                 .map(|s| s.trim().to_owned())
@@ -198,15 +216,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     signing_map.insert(prev_kid, prev_key.expose().as_bytes().to_vec());
                 }
             }
-            let signing_keys = Arc::new(SigningKeyRing {
+            let signing_keys = SigningKeyRing {
                 active_kid,
                 keys: signing_map,
-            });
+            };
 
             let replica = spawn_replica_with_keys(
-                &cfg,
+                cfg,
                 RustFsObjectStore::new(s3),
-                Arc::new(SystemClock),
+                SystemClock,
                 tokens,
                 signing_keys,
             )
@@ -214,27 +232,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Optional periodic shard GC sweeper (disabled when OCP_GC_INTERVAL_SECS=0).
             let gc_interval_secs = env_u64("OCP_GC_INTERVAL_SECS", 300);
-            let gc_task = if gc_interval_secs > 0 {
-                let cache_for_gc = Arc::clone(replica.state.cache());
-                Some(tokio::spawn(async move {
-                    let mut ticker = tokio::time::interval(Duration::from_secs(gc_interval_secs));
-                    // Skip the immediate startup tick so replicas don't stampede S3 on cold boot.
-                    ticker.tick().await;
-                    loop {
-                        ticker.tick().await;
-                        let report = cache_for_gc.gc_all_shards().await;
-                        tracing::info!(
-                            storage_epoch = report.storage_epoch,
-                            reclaimed_objects = report.total_reclaimed_objects,
-                            failed_shards = report.failed_shards,
-                            "periodic shard GC sweep completed"
-                        );
-                    }
-                }))
-            } else {
-                None
-            };
-
             tracing::info!(
                 data_plane = %replica.data_plane_addr,
                 admin = %replica.admin_addr,
@@ -242,7 +239,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "omni-cache-proxy listening"
             );
 
-            let sig = wait_for_termination_signal().await;
+            let sig = tokio::select! {
+                signal = wait_for_termination_signal() => signal,
+                never = periodic_gc(replica.state.cache(), gc_interval_secs), if gc_interval_secs > 0 => never,
+            };
             let pre_wait_secs = env_u64("OCP_PRE_SHUTDOWN_WAIT_SECS", 0);
             let drain_secs = env_u64("OCP_SHUTDOWN_DRAIN_SECS", 15);
             tracing::info!(
@@ -253,9 +253,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
 
             replica.begin_drain();
-            if let Some(t) = gc_task {
-                t.abort();
-            }
             if pre_wait_secs > 0 {
                 tokio::time::sleep(Duration::from_secs(pre_wait_secs)).await;
             }

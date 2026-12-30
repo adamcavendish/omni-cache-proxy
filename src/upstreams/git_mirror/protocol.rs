@@ -1,4 +1,5 @@
 //! Protocol v2 framing. Never use the HTTP path as the identity of a negotiation.
+use std::borrow::Cow;
 use std::io::Read;
 
 use bytes::Bytes;
@@ -7,12 +8,12 @@ use http::{HeaderMap, header};
 pub const RESULT: &str = "application/x-git-upload-pack-result";
 const MAX_REQUEST: usize = 16 * 1024 * 1024;
 
-pub fn decode(headers: &HeaderMap, raw: &Bytes) -> Option<Bytes> {
+pub fn decode<'a>(headers: &HeaderMap, raw: &'a [u8]) -> Option<Cow<'a, [u8]>> {
     match headers.get(header::CONTENT_ENCODING) {
-        None => Some(raw.clone()),
+        None => Some(Cow::Borrowed(raw)),
         Some(enc) if enc == "gzip" => {
             let mut decoded = Vec::new();
-            flate2::read::GzDecoder::new(raw.as_ref())
+            flate2::read::GzDecoder::new(raw)
                 .take(MAX_REQUEST as u64 + 1)
                 .read_to_end(&mut decoded)
                 .ok()?;

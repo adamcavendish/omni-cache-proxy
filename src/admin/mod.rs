@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::cache::engine::inventory::Search;
-use crate::config::{Config, DataPlaneAuthMode, secrets::AdminTokenEntry};
+use crate::config::{DataPlaneAuthMode, secrets::AdminTokenEntry};
 pub use crate::metrics;
 use crate::server::ReplicaState;
 use auth::Principal;
@@ -41,7 +41,9 @@ pub struct ReadinessReport {
 }
 
 pub(crate) struct AdminState {
-    pub config: Config,
+    pub auth_header: String,
+    pub data_plane_auth: DataPlaneAuthMode,
+    pub apt_proxy_auth: bool,
     pub tokens: Vec<AdminTokenEntry>,
     pub refresh_manager: RefreshManager,
     pub replica: Arc<ReplicaState>,
@@ -103,18 +105,17 @@ async fn overview(
 ) -> impl IntoResponse {
     let scope = &state.tokens[index].scope;
     let metrics = state.replica.metrics().snapshot();
-    let config = &state.config;
-    let auth_mode = match config.listeners.data_plane.auth_mode {
+    let auth_mode = match state.data_plane_auth {
         DataPlaneAuthMode::Open => "open",
         DataPlaneAuthMode::Mtls => "mtls",
     };
     Json(json!({
-        "public_base_url": config.public_base_url,
-        "storage_epoch": config.storage_epoch,
-        "config_revision": config.config_revision,
+        "public_base_url": state.replica.public_base_url(),
+        "storage_epoch": state.replica.cache().config().storage_epoch,
+        "config_revision": state.replica.config_revision(),
         "data_plane_auth_mode": auth_mode,
         "apt_forward_addr": state.apt_forward_addr,
-        "apt_proxy_auth": config.listeners.apt_forward.proxy_auth_required,
+        "apt_proxy_auth": state.apt_proxy_auth,
         "draining": state.replica.draining.load(Ordering::Acquire),
         "cache": state.replica.cache().cluster_summary().await,
         "metrics": metrics,
@@ -136,8 +137,8 @@ async fn handle_readyz(State(state): State<Arc<AdminState>>) -> Response {
         } else {
             CacheHealthStatus::Ok
         },
-        storage_epoch: state.config.storage_epoch,
-        config_revision: state.config.config_revision,
+        storage_epoch: state.replica.cache().config().storage_epoch,
+        config_revision: state.replica.config_revision(),
     };
     let status = if draining {
         StatusCode::SERVICE_UNAVAILABLE

@@ -81,32 +81,46 @@ impl SpoolManager {
     /// Starts a new staging file. If `expected_len` is already known to exceed the single-object
     /// cap, fails immediately without creating a file on disk.
     pub fn begin(&self, expected_len: Option<u64>) -> Result<SpoolWriter, SpoolError> {
-        if let Some(len) = expected_len
-            && len > self.max_single_object_bytes
-        {
-            return Err(SpoolError::ObjectTooLarge {
-                limit: self.max_single_object_bytes,
-            });
-        }
+        self.prepare(expected_len)()
+    }
 
+    // Compute the path once on the caller. A blocking worker needs only the
+    // file being opened and its budget, even if it outlives the caller.
+    pub(crate) fn prepare(
+        &self,
+        expected_len: Option<u64>,
+    ) -> impl FnOnce() -> Result<SpoolWriter, SpoolError> + use<> {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path = self
             .cache_dir
             .join(format!("{SPOOL_FILE_PREFIX}{pid}-{seq}.tmp"));
-        let file = File::create(&path)?;
+        let max_single_object_bytes = self.max_single_object_bytes;
+        let max_concurrent_fill_bytes = self.max_concurrent_fill_bytes;
+        let in_flight_bytes = self.in_flight_bytes.clone();
+        move || {
+            if let Some(len) = expected_len
+                && len > max_single_object_bytes
+            {
+                return Err(SpoolError::ObjectTooLarge {
+                    limit: max_single_object_bytes,
+                });
+            }
 
-        Ok(SpoolWriter {
-            file,
-            spool: Arc::new(SpoolFile {
-                path,
-                in_flight_bytes: self.in_flight_bytes.clone(),
-                written: AtomicU64::new(0),
-            }),
-            hasher: Sha256::new(),
-            max_single_object_bytes: self.max_single_object_bytes,
-            max_concurrent_fill_bytes: self.max_concurrent_fill_bytes,
-        })
+            let file = File::create(&path)?;
+
+            Ok(SpoolWriter {
+                file,
+                spool: Arc::new(SpoolFile {
+                    path,
+                    in_flight_bytes,
+                    written: AtomicU64::new(0),
+                }),
+                hasher: Sha256::new(),
+                max_single_object_bytes,
+                max_concurrent_fill_bytes,
+            })
+        }
     }
 }
 

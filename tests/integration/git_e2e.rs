@@ -9,12 +9,14 @@ use std::time::Duration;
 use axum::{
     Router,
     extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use bytes::Bytes;
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
 
 use omni_cache_proxy::admin::refresh::ResourceRefreshOutcome;
 use omni_cache_proxy::cache::backend::{InMemoryObjectStore, ObjectStore};
@@ -324,14 +326,12 @@ async fn run_git_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     let cfg_a = make_git_replica_config(origin.addr, spool_a.path(), "http://127.0.0.1:1");
     let cfg_b = make_git_replica_config(origin.addr, spool_b.path(), "http://127.0.0.1:2");
 
-    let replica_a: RunningReplica =
-        spawn_replica(&cfg_a, Arc::clone(&store), clock.clone(), vec![])
-            .await
-            .unwrap();
-    let replica_b: RunningReplica =
-        spawn_replica(&cfg_b, Arc::clone(&store), clock.clone(), vec![])
-            .await
-            .unwrap();
+    let replica_a: RunningReplica = spawn_replica(cfg_a, Arc::clone(&store), clock.clone(), vec![])
+        .await
+        .unwrap();
+    let replica_b: RunningReplica = spawn_replica(cfg_b, store, clock.clone(), vec![])
+        .await
+        .unwrap();
 
     let repo_url_a = format!("http://{}/git/tuna/sample.git", replica_a.data_plane_addr);
     let repo_url_b = format!("http://{}/git/tuna/sample.git", replica_b.data_plane_addr);
@@ -517,7 +517,7 @@ async fn github_partial_mirror_coalesces_checks_visibility_and_expires() {
         );
         let store = store.clone();
         let clock = clock.clone();
-        async move { spawn_replica(&cfg, store, clock, vec![]).await.unwrap() }
+        async move { spawn_replica(cfg, store, clock, vec![]).await.unwrap() }
     };
     let a = spawn("a").await;
     let b = spawn("b").await;
@@ -684,7 +684,7 @@ async fn git_outbound_proxy_covers_discovery_fetch_and_warm_visibility_without_d
         cfg.routes.git.get_mut("tuna").unwrap().proxy = Some("corp".into());
         let store = store.clone();
         let clock = clock.clone();
-        async move { spawn_replica(&cfg, store, clock, vec![]).await.unwrap() }
+        async move { spawn_replica(cfg, store, clock, vec![]).await.unwrap() }
     };
     let url = |node: &RunningReplica, route: &str| {
         format!("http://{}/git/{route}/sample.git", node.data_plane_addr)
@@ -758,4 +758,87 @@ async fn git_outbound_proxy_covers_discovery_fetch_and_warm_visibility_without_d
     assert_eq!(origin.v2_refs_hits.load(Ordering::SeqCst), before);
     c.abort();
     proxy.abort();
+}
+
+#[tokio::test]
+async fn cancelling_a_public_git_fetch_releases_the_reservation_on_both_replicas() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (started, mut fetch) = mpsc::channel(1);
+    let app = Router::new()
+        .route(
+            "/demo.git/info/refs",
+            get(async || {
+                (
+                    [(
+                        http::header::CONTENT_TYPE,
+                        "application/x-git-upload-pack-advertisement",
+                    )],
+                    "000eversion 2\n0012fetch=shallow\n0000",
+                )
+            }),
+        )
+        .route(
+            "/demo.git/git-upload-pack",
+            post(move || async move {
+                started.send(()).await.unwrap();
+                std::future::pending::<StatusCode>().await
+            }),
+        );
+    let origin = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let store = InMemoryObjectStore::new();
+    let clock = Arc::new(MockClock::new(1000));
+    let config = |name| make_git_replica_config(addr, &root.path().join(name), "http://localhost");
+    let a = spawn_replica(config("a"), store.clone(), clock.clone(), vec![])
+        .await
+        .unwrap();
+    let b = spawn_replica(config("b"), store, clock, vec![])
+        .await
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("git-protocol", HeaderValue::from_static("version=2"));
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-git-upload-pack-request"),
+    );
+    let body = Bytes::from_static(
+        b"0011command=fetch00010032want 0123456789abcdef0123456789abcdef01234567\n0009done\n0000",
+    );
+    timeout(Duration::from_secs(5), async {
+        let git = a.state.git();
+        let request = git.handle("tuna", &Method::POST, "demo.git/git-upload-pack", None, &headers, body);
+        tokio::pin!(request);
+        tokio::select! {
+            result = &mut request => panic!("unexpected Git response before cancellation: {}", result.status),
+            started = fetch.recv() => {
+                assert_eq!(started, Some(()));
+                let before = b.state.cache().cluster_summary().await;
+                assert_eq!(before.accounting.active_tickets, 1);
+                assert!(before.accounting.reserved_bytes > 0);
+            },
+        }
+    }).await.unwrap();
+
+    // No lease can expire on the fixed clock. Only cancellation can release the charge.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let summary = b.state.cache().cluster_summary().await;
+            assert!(!summary.degraded);
+            if summary.accounting.active_tickets == 0 {
+                assert_eq!(summary.accounting.reserved_bytes, 0);
+                assert_eq!(summary.accounting.published_entries, 0);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let local = a.state.cache().cluster_summary().await;
+    assert_eq!(local.accounting.active_tickets, 0);
+    assert_eq!(a.state.metrics().snapshot().git_visibility_checks, 1);
+    a.abort();
+    b.abort();
+    origin.abort();
 }

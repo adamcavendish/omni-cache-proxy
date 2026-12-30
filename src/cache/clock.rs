@@ -7,6 +7,12 @@ pub trait Clock: Send + Sync + std::fmt::Debug {
     fn now_secs(&self) -> i64;
 }
 
+impl<C: Clock + ?Sized> Clock for Arc<C> {
+    fn now_secs(&self) -> i64 {
+        (**self).now_secs()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SystemClock;
 
@@ -20,15 +26,15 @@ impl Clock for SystemClock {
 }
 
 /// Deterministic virtual clock for tests (supports advancing and backwards/forwards jumps).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MockClock {
-    now: Arc<AtomicI64>,
+    now: AtomicI64,
 }
 
 impl MockClock {
     pub fn new(initial_secs: i64) -> Self {
         Self {
-            now: Arc::new(AtomicI64::new(initial_secs)),
+            now: AtomicI64::new(initial_secs),
         }
     }
 

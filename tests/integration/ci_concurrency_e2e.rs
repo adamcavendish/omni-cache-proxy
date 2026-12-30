@@ -312,7 +312,7 @@ async fn spawn_ci_replica(
         scope: AdminScope::RefreshRoutes(vec!["*".into()]),
     }];
 
-    spawn_replica(&cfg, store, clock, tokens)
+    spawn_replica(cfg, store, clock, tokens)
         .await
         .expect("spawn CI replica")
 }

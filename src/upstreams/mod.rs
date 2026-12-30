@@ -6,22 +6,20 @@
 
 use std::sync::Arc;
 
-use crate::cache::{clock::Clock, engine::SharedCache, spool::SpoolManager};
+use crate::cache::{engine::SharedCache, spool::SpoolManager};
 use crate::config::secrets::SigningKeyRing;
 use crate::metrics::ProxyMetrics;
 use crate::transport::{Outbound, ReadTimeout};
 
-/// One per replica. Only resources used by independent tasks, streams or
-/// other replicas need their own shared handles.
+/// Services borrowed by every handler on this replica.
 pub(crate) struct Context {
     pub public_base_url: String,
     pub config_revision: u64,
     pub outbound: Outbound,
     pub cache: Arc<SharedCache>,
-    pub spool: Arc<SpoolManager>,
-    pub clock: Arc<dyn Clock>,
-    pub metrics: Arc<ProxyMetrics>,
-    pub signing_keys: Arc<SigningKeyRing>,
+    pub spool: SpoolManager,
+    pub metrics: ProxyMetrics,
+    pub signing_keys: SigningKeyRing,
 }
 
 /// A protocol handler borrows both its protocol state and the services
@@ -33,8 +31,9 @@ pub struct Upstream<'a, A> {
 }
 
 impl<'a, A> Upstream<'a, A> {
+    /// The configured public URL without trailing slashes, for constructing client links.
     pub fn public_base_url(&self) -> &'a str {
-        &self.ctx.public_base_url
+        self.ctx.public_base_url.trim_end_matches('/')
     }
 }
 
@@ -43,16 +42,26 @@ impl<'a, A> Upstream<'a, A> {
 macro_rules! upstream_routes {
     ($adapter:ty, $route:ty) => {
         impl<'replica> Upstream<'replica, $adapter> {
+            /// Whether this replica serves the given route.
             pub fn has_route(&self, route_id: &str) -> bool {
                 self.adapter.routes.contains_key(route_id)
             }
 
-            pub fn route_ids(&self) -> Vec<String> {
-                let mut ids: Vec<_> = self.adapter.routes.keys().cloned().collect();
-                ids.sort();
-                ids
+            /// Iterate over route IDs in lexical order without copying them.
+            pub fn route_ids(&self) -> impl Iterator<Item = &'replica str> + use<'replica> {
+                self.adapter.routes.keys().map(String::as_str)
             }
 
+            pub(crate) fn routes(
+                &self,
+            ) -> impl Iterator<Item = (&'replica str, &'replica $route)> + use<'replica> {
+                self.adapter
+                    .routes
+                    .iter()
+                    .map(|(id, route)| (id.as_str(), route))
+            }
+
+            /// Borrow the configuration used for requests to this route.
             pub fn route_config(&self, route_id: &str) -> Option<&'replica $route> {
                 self.adapter.routes.get(route_id)
             }

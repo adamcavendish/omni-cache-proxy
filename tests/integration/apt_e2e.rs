@@ -226,7 +226,7 @@ async fn spawn_apt_replica(
     origin_addr: SocketAddr,
     keyring_path: &Path,
     store: Arc<dyn ObjectStore>,
-    clock: Arc<MockClock>,
+    clock: MockClock,
     cache_dir: &Path,
     enable_forward_proxy: bool,
 ) -> RunningReplica {
@@ -299,7 +299,7 @@ async fn spawn_apt_replica(
         scope: AdminScope::RefreshRoutes(vec!["apt:debian".into()]),
     }];
 
-    spawn_replica(&cfg, store, clock, tokens)
+    spawn_replica(cfg, store, clock, tokens)
         .await
         .expect("spawn APT replica")
 }
@@ -340,7 +340,7 @@ async fn apt_identifies_the_proxy_on_index_package_and_redirect_requests() {
         addr,
         &keyring,
         InMemoryObjectStore::new(),
-        Arc::new(MockClock::new(1_797_600_000)),
+        MockClock::new(1_797_600_000),
         tmp.path(),
         true,
     )
@@ -400,7 +400,6 @@ async fn run_apt_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
     std::fs::write(&keyring_path, &pub_armored).unwrap();
 
     // 2026-12-18 13:20:00 UTC (inside Date..Valid-Until of the signed fixture)
-    let clock = Arc::new(MockClock::new(1_797_600_000));
     let spool_a = tmp.path().join("spool-a");
     let spool_b = tmp.path().join("spool-b");
 
@@ -408,7 +407,7 @@ async fn run_apt_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
         origin.addr,
         &keyring_path,
         Arc::clone(&store),
-        Arc::clone(&clock),
+        MockClock::new(1_797_600_000),
         &spool_a,
         true,
     )
@@ -417,7 +416,7 @@ async fn run_apt_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
         origin.addr,
         &keyring_path,
         Arc::clone(&store),
-        Arc::clone(&clock),
+        MockClock::new(1_797_600_000),
         &spool_b,
         true,
     )

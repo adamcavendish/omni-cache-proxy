@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::RwLock;
 use url::Url;
 
 use super::Upstream;
@@ -15,6 +15,7 @@ use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
 use crate::cache::spool::SpoolError;
 use crate::config::AptRouteConfig;
+use crate::singleflight::{Flight, Flights};
 use crate::transport::{ApprovedTarget, TargetPolicy};
 use crate::upstreams::apt_verify::{
     AptKeyring, PackageDigest, PackagesCompression, VerifiedRelease, parse_packages_bounded,
@@ -49,8 +50,6 @@ struct InReleaseFetchOutcome {
     from_cache: bool,
 }
 
-type InReleaseFlightRx = watch::Receiver<Option<Result<InReleaseFetchOutcome, String>>>;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AptSurface {
     InRelease {
@@ -71,15 +70,15 @@ enum AptSurface {
 }
 
 pub struct AptAdapter {
-    routes: HashMap<String, AptRouteConfig>,
+    routes: BTreeMap<String, AptRouteConfig>,
     keyrings: HashMap<String, AptKeyring>,
     /// Per-`(route_id, suite)` verified InRelease & parsed `Packages` digest map.
     verified_generations: RwLock<HashMap<(String, String), VerifiedGenerationState>>,
-    in_flight_inrelease: Mutex<HashMap<String, InReleaseFlightRx>>,
+    in_flight_inrelease: Flights<String, Result<InReleaseFetchOutcome, String>>,
 }
 
 impl AptAdapter {
-    pub(crate) fn new(routes: HashMap<String, AptRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(routes: BTreeMap<String, AptRouteConfig>) -> Result<Self, String> {
         let mut keyrings = HashMap::new();
         for (route_id, cfg) in &routes {
             if cfg.keyring_path.exists() {
@@ -93,7 +92,7 @@ impl AptAdapter {
             routes,
             keyrings,
             verified_generations: RwLock::new(HashMap::new()),
-            in_flight_inrelease: Mutex::new(HashMap::new()),
+            in_flight_inrelease: Flights::default(),
         })
     }
 }
@@ -106,7 +105,7 @@ impl Upstream<'_, AptAdapter> {
     }
 
     pub fn rewrite_base_url(&self, route_id: &str) -> String {
-        format!("{}/apt/{route_id}/", self.ctx.public_base_url)
+        format!("{}/apt/{route_id}/", self.public_base_url())
     }
 
     /// Returns all hostnames permitted by configured APT routes (used by APT CONNECT tunnel policy).
@@ -297,7 +296,7 @@ impl Upstream<'_, AptAdapter> {
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
         let key = inrelease_cache_key(route_id, suite);
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         let effective_window = if route.is_security_source {
             0
         } else {
@@ -364,44 +363,25 @@ impl Upstream<'_, AptAdapter> {
         repo_path: &str,
         force_bypass_window: bool,
     ) -> Result<InReleaseFetchOutcome, String> {
+        if force_bypass_window {
+            return self
+                .revalidate_inrelease_from_origin(route_id, route, suite, repo_path)
+                .await;
+        }
         let flight_key = format!("{route_id}/{suite}");
-        let existing_rx = if !force_bypass_window {
-            let mut guard = self.adapter.in_flight_inrelease.lock().await;
-            if let Some(rx) = guard.get(&flight_key) {
-                Some(rx.clone())
-            } else {
-                let (tx, rx) = watch::channel(None);
-                guard.insert(flight_key.clone(), rx);
-                drop(guard);
-
-                let res = self
+        let leader = match self.adapter.in_flight_inrelease.join(flight_key).await {
+            Flight::Leader(leader) => leader,
+            Flight::Follower(Some(result)) => return result,
+            Flight::Follower(None) => {
+                return self
                     .revalidate_inrelease_from_origin(route_id, route, suite, repo_path)
                     .await;
-                let _ = tx.send(Some(res.clone()));
-                self.adapter
-                    .in_flight_inrelease
-                    .lock()
-                    .await
-                    .remove(&flight_key);
-                return res;
             }
-        } else {
-            None
         };
-
-        if let Some(mut rx) = existing_rx {
-            loop {
-                if let Some(res) = rx.borrow().clone() {
-                    return res;
-                }
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        }
-
-        self.revalidate_inrelease_from_origin(route_id, route, suite, repo_path)
-            .await
+        let result = self
+            .revalidate_inrelease_from_origin(route_id, route, suite, repo_path)
+            .await;
+        leader.finish(result)
     }
 
     async fn revalidate_inrelease_from_origin(
@@ -439,8 +419,8 @@ impl Upstream<'_, AptAdapter> {
             .fetch_with_redirects(&upstream_url, route, &cond_headers)
             .await?;
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let now = self.ctx.clock.now_secs();
+        let (resp_headers, response_body) = resp.into_parts();
+        let now = self.ctx.cache.clock().now_secs();
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(ref entry) = cached
@@ -484,14 +464,11 @@ impl Upstream<'_, AptAdapter> {
             }
         }
 
-        let raw_bytes = resp
+        let raw_bytes = response_body
             .bytes()
             .await
             .map_err(|e| format!("failed reading upstream InRelease: {e}"))?;
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
         if status != StatusCode::OK {
             return Ok(InReleaseFetchOutcome {
@@ -503,10 +480,7 @@ impl Upstream<'_, AptAdapter> {
             });
         }
 
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
 
         let retention_ttl = route.metadata_retention_ttl_secs as i64;
         let expires_at = now.saturating_add(retention_ttl);
@@ -559,10 +533,7 @@ impl Upstream<'_, AptAdapter> {
         let verified = match verify_inrelease(keyring, raw_bytes, now_secs) {
             Ok(v) => v,
             Err(_) => {
-                self.ctx
-                    .metrics
-                    .integrity_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.record_integrity_failure();
                 return false;
             }
         };
@@ -666,20 +637,14 @@ impl Upstream<'_, AptAdapter> {
             };
 
         if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return text_error(
                 StatusCode::BAD_GATEWAY,
                 "APT by-hash SHA-256 mismatch against requested digest",
             );
         }
 
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
 
         // If this digest corresponds to a Packages* file in the verified InRelease, parse it!
         self.maybe_index_packages_by_digest(route_id, route, suite, &actual_sha, &body_bytes)
@@ -797,10 +762,7 @@ impl Upstream<'_, AptAdapter> {
                 }
             }
             Err(_) => {
-                self.ctx
-                    .metrics
-                    .integrity_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.record_integrity_failure();
             }
         }
     }
@@ -810,7 +772,7 @@ impl Upstream<'_, AptAdapter> {
         route_id: &str,
         repo_path: &str,
     ) -> Option<PackageDigest> {
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         let map = self.adapter.verified_generations.read().await;
         for ((r_id, _suite), st) in map.iter() {
             if r_id == route_id
@@ -909,20 +871,14 @@ impl Upstream<'_, AptAdapter> {
                 };
 
             if actual_sha != trusted.sha256_hex || body_bytes.len() as u64 != trusted.size {
-                self.ctx
-                    .metrics
-                    .integrity_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.record_integrity_failure();
                 return text_error(
                     StatusCode::BAD_GATEWAY,
                     "APT .deb SHA-256 or Size mismatch against verified Packages index",
                 );
             }
 
-            self.ctx
-                .metrics
-                .origin_full_fetches
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_origin_fetch();
             let mut cache_label = "origin-pass-through";
             let cc = CacheControl::parse_headers(&resp_headers);
             if staged_ok && !cc.forbids_shared_storage() {
@@ -1038,10 +994,7 @@ impl Upstream<'_, AptAdapter> {
         let mut cache_label = "pass-through";
 
         if has_strong_etag && staged_ok && !cc.forbids_shared_storage() {
-            self.ctx
-                .metrics
-                .origin_full_fetches
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_origin_fetch();
             let meta = ObjectEnvelopeMeta {
                 status_code: 200,
                 headers: vec![(
@@ -1109,8 +1062,8 @@ impl Upstream<'_, AptAdapter> {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let body = match resp.bytes().await {
+        let (resp_headers, response_body) = resp.into_parts();
+        let body = match response_body.bytes().await {
             Ok(b) => b,
             Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e.to_string()),
         };
@@ -1118,10 +1071,7 @@ impl Upstream<'_, AptAdapter> {
             .metrics
             .pass_through
             .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(body.len() as u64);
 
         let mut out_headers = HeaderMap::new();
         for hdr in [
@@ -1147,10 +1097,10 @@ impl Upstream<'_, AptAdapter> {
 
     async fn stream_and_verify_to_spool(
         &self,
-        resp: crate::transport::UpstreamResponse,
+        resp: crate::transport::UpstreamResponse<'_>,
     ) -> Result<(Bytes, String, HeaderMap, bool), ProxyHttpResponse> {
         let content_len = resp.content_length();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, mut stream) = resp.into_parts();
         let mut spool_writer = match self.ctx.spool.begin(content_len) {
             Ok(w) => Some(w),
             Err(
@@ -1159,7 +1109,6 @@ impl Upstream<'_, AptAdapter> {
             Err(_) => None,
         };
 
-        let mut stream = resp.into_body();
         let mut hasher = Sha256::new();
         let mut collected = Vec::new();
         let mut total_bytes = 0u64;
@@ -1183,18 +1132,12 @@ impl Upstream<'_, AptAdapter> {
             }
         }
 
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(total_bytes, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(total_bytes);
 
         if let Some(expected_len) = content_len
             && total_bytes != expected_len
         {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return Err(text_error(
                 StatusCode::BAD_GATEWAY,
                 "APT upstream payload truncated",
@@ -1206,12 +1149,12 @@ impl Upstream<'_, AptAdapter> {
         Ok((Bytes::from(collected), actual_sha, resp_headers, staged_ok))
     }
 
-    async fn fetch_with_redirects(
-        &self,
+    async fn fetch_with_redirects<'a>(
+        &'a self,
         initial_url: &str,
-        route: &AptRouteConfig,
+        route: &'a AptRouteConfig,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
         let mut current_url = initial_url.to_owned();
         let mut allowed_hosts = Vec::new();
         if let Ok(u) = Url::parse(&route.upstream_base_url)

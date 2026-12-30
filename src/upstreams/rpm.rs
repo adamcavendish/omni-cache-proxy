@@ -1,6 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
@@ -8,7 +7,7 @@ use flate2::read::GzDecoder;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256, Sha512};
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::RwLock;
 use xz2::read::XzDecoder;
 
 use super::Upstream;
@@ -18,6 +17,7 @@ use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
 use crate::cache::spool::SpoolError;
 use crate::config::RpmRouteConfig;
+use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
 use crate::upstreams::apt_verify::AptKeyring;
 use crate::upstreams::common::{
@@ -457,8 +457,6 @@ pub fn candidate_rpm_repo_splits(
     out
 }
 
-type RepomdFlightRx = watch::Receiver<Option<Result<RepomdFetchOutcome, String>>>;
-
 #[derive(Debug, Clone)]
 struct RepomdFetchOutcome {
     status: StatusCode,
@@ -468,28 +466,49 @@ struct RepomdFetchOutcome {
     cache_status: &'static str,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ParsedRepomdCacheEntry {
     repomd_sha256: String,
-    parsed: Arc<ParsedRepomd>,
+    parsed: ParsedRepomd,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ParsedPrimaryCacheEntry {
     primary_sha256: String,
-    packages: Arc<HashMap<String, RpmPackageSpec>>,
+    packages: HashMap<String, RpmPackageSpec>,
+}
+
+#[derive(Clone, Copy)]
+enum RepomdSource {
+    CacheOnly,
+    AllowOrigin,
+}
+
+enum RepodataFile<'a> {
+    Primary,
+    Href(&'a str),
+}
+
+impl RepodataFile<'_> {
+    fn select(&self, repomd: &ParsedRepomd) -> Option<RepodataFileSpec> {
+        let href = match self {
+            Self::Primary => repomd.primary_href.as_deref()?,
+            Self::Href(href) => href,
+        };
+        repomd.files.get(href).cloned()
+    }
 }
 
 pub struct RpmAdapter {
-    routes: HashMap<String, RpmRouteConfig>,
+    routes: BTreeMap<String, RpmRouteConfig>,
     keyrings: HashMap<String, AptKeyring>,
-    in_flight_repomd: Mutex<HashMap<String, RepomdFlightRx>>,
+    in_flight_repomd: Flights<String, Result<RepomdFetchOutcome, String>>,
     parsed_repomds: RwLock<HashMap<String, ParsedRepomdCacheEntry>>,
     parsed_primaries: RwLock<HashMap<String, ParsedPrimaryCacheEntry>>,
 }
 
 impl RpmAdapter {
-    pub(crate) fn new(routes: HashMap<String, RpmRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(routes: BTreeMap<String, RpmRouteConfig>) -> Result<Self, String> {
         let mut keyrings = HashMap::new();
         for (route_id, cfg) in &routes {
             if let Some(ref kp) = cfg.keyring_path
@@ -503,7 +522,7 @@ impl RpmAdapter {
         Ok(Self {
             routes,
             keyrings,
-            in_flight_repomd: Mutex::new(HashMap::new()),
+            in_flight_repomd: Flights::default(),
             parsed_repomds: RwLock::new(HashMap::new()),
             parsed_primaries: RwLock::new(HashMap::new()),
         })
@@ -518,7 +537,7 @@ impl Upstream<'_, RpmAdapter> {
     }
 
     pub fn repo_base_url(&self, route_id: &str) -> String {
-        format!("{}/rpm/{route_id}", self.ctx.public_base_url)
+        format!("{}/rpm/{route_id}", self.public_base_url())
     }
 
     /// Main HTTP handler for `/rpm/<route_id>/<remainder>`.
@@ -671,7 +690,7 @@ impl Upstream<'_, RpmAdapter> {
         force_origin: bool,
     ) -> ProxyHttpResponse {
         let key = repomd_cache_key(route_id, repo_prefix);
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
@@ -703,60 +722,41 @@ impl Upstream<'_, RpmAdapter> {
         }
 
         let flight_key = format!("{route_id}:{repo_prefix}");
-        let (is_leader, mut rx, tx_opt) = {
-            let mut guard = self.adapter.in_flight_repomd.lock().await;
-            if let Some(existing) = guard.get(&flight_key) {
-                (false, existing.clone(), None)
-            } else {
-                let (tx, rx) = watch::channel(None);
-                guard.insert(flight_key.clone(), rx.clone());
-                (true, rx, Some(tx))
+        let leader = match self.adapter.in_flight_repomd.join(flight_key).await {
+            Flight::Leader(leader) => leader,
+            Flight::Follower(result) => {
+                return match result {
+                    Some(Ok(outcome)) => {
+                        if outcome.status != StatusCode::OK {
+                            return ProxyHttpResponse {
+                                status: outcome.status,
+                                headers: HeaderMap::new(),
+                                body: outcome.body,
+                            };
+                        }
+                        self.ctx
+                            .metrics
+                            .cache_served_bytes
+                            .fetch_add(outcome.body.len() as u64, Ordering::Relaxed);
+                        build_xml_response(
+                            "application/xml",
+                            outcome.body,
+                            outcome.etag.as_deref(),
+                            outcome.last_modified.as_deref(),
+                            client_headers,
+                            outcome.cache_status,
+                        )
+                    }
+                    Some(Err(msg)) => text_error(StatusCode::BAD_GATEWAY, &msg),
+                    None => text_error(StatusCode::BAD_GATEWAY, "repomd singleflight aborted"),
+                };
             }
         };
-
-        if !is_leader {
-            let _ = rx.changed().await;
-            let borrowed = rx.borrow().clone();
-            return match borrowed {
-                Some(Ok(outcome)) => {
-                    if outcome.status != StatusCode::OK {
-                        return ProxyHttpResponse {
-                            status: outcome.status,
-                            headers: HeaderMap::new(),
-                            body: outcome.body,
-                        };
-                    }
-                    self.ctx
-                        .metrics
-                        .cache_served_bytes
-                        .fetch_add(outcome.body.len() as u64, Ordering::Relaxed);
-                    build_xml_response(
-                        "application/xml",
-                        outcome.body,
-                        outcome.etag.as_deref(),
-                        outcome.last_modified.as_deref(),
-                        client_headers,
-                        outcome.cache_status,
-                    )
-                }
-                Some(Err(msg)) => text_error(StatusCode::BAD_GATEWAY, &msg),
-                None => text_error(StatusCode::BAD_GATEWAY, "repomd singleflight aborted"),
-            };
-        }
-
         let result = self
             .fetch_repomd_from_origin(route_id, route, &key, cached.as_ref(), repo_prefix)
             .await;
 
-        {
-            let mut guard = self.adapter.in_flight_repomd.lock().await;
-            guard.remove(&flight_key);
-        }
-        if let Some(tx) = tx_opt {
-            let _ = tx.send(Some(result.clone()));
-        }
-
-        match result {
+        match leader.finish(result) {
             Ok(outcome) => {
                 if outcome.status != StatusCode::OK {
                     let mut headers = HeaderMap::new();
@@ -792,7 +792,7 @@ impl Upstream<'_, RpmAdapter> {
         force_origin: bool,
     ) -> ProxyHttpResponse {
         let key = repomd_asc_cache_key(route_id, repo_prefix);
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
@@ -853,7 +853,7 @@ impl Upstream<'_, RpmAdapter> {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(ref entry) = cached
@@ -889,15 +889,9 @@ impl Upstream<'_, RpmAdapter> {
             }
         }
 
-        let body = resp.bytes().await.unwrap_or_default();
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
+        let body = response_body.bytes().await.unwrap_or_default();
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(body.len() as u64);
         if status != StatusCode::OK {
             return ProxyHttpResponse {
                 status,
@@ -968,7 +962,7 @@ impl Upstream<'_, RpmAdapter> {
             .send_following_redirects(route, &upstream_url, &policy, &req_headers)
             .await?;
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(entry) = cached
@@ -1004,18 +998,12 @@ impl Upstream<'_, RpmAdapter> {
             }
         }
 
-        let raw_bytes = resp
+        let raw_bytes = response_body
             .bytes()
             .await
             .map_err(|e| format!("failed reading upstream repomd.xml: {e}"))?;
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
         if status != StatusCode::OK {
             return Ok(RepomdFetchOutcome {
@@ -1030,10 +1018,7 @@ impl Upstream<'_, RpmAdapter> {
         // If the route configures a keyring_path, require valid OpenPGP detached signature.
         if route.keyring_path.is_some() {
             let Some(keyring) = self.adapter.keyrings.get(route_id) else {
-                self.ctx
-                    .metrics
-                    .integrity_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.record_integrity_failure();
                 return Err(format!("RPM keyring not loaded for route `{route_id}`"));
             };
             let asc_url = join_repo_url(
@@ -1045,10 +1030,7 @@ impl Upstream<'_, RpmAdapter> {
                 .send_following_redirects(route, &asc_url, &policy, &HeaderMap::new())
                 .await?;
             if asc_resp.status() != StatusCode::OK {
-                self.ctx
-                    .metrics
-                    .integrity_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.record_integrity_failure();
                 return Err(format!(
                     "repomd.xml.asc required by keyring_path returned HTTP {}",
                     asc_resp.status()
@@ -1059,10 +1041,7 @@ impl Upstream<'_, RpmAdapter> {
                 .await
                 .map_err(|e| format!("failed reading repomd.xml.asc: {e}"))?;
             if !keyring.verify_detached(&raw_bytes, &asc_bytes) {
-                self.ctx
-                    .metrics
-                    .integrity_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.record_integrity_failure();
                 return Err(
                     "repomd.xml OpenPGP detached signature verification failed against route keyring"
                         .into(),
@@ -1073,10 +1052,7 @@ impl Upstream<'_, RpmAdapter> {
         let parsed = match parse_repomd_xml(&raw_bytes) {
             Ok(p) => p,
             Err(msg) => {
-                self.ctx
-                    .metrics
-                    .integrity_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.record_integrity_failure();
                 return Err(msg);
             }
         };
@@ -1088,7 +1064,7 @@ impl Upstream<'_, RpmAdapter> {
                 mem_key,
                 ParsedRepomdCacheEntry {
                     repomd_sha256: sha_hex.clone(),
-                    parsed: Arc::new(parsed),
+                    parsed,
                 },
             );
         }
@@ -1125,42 +1101,38 @@ impl Upstream<'_, RpmAdapter> {
         })
     }
 
-    async fn resolve_repomd(
+    async fn resolve_repodata_file(
         &self,
         route_id: &str,
         route: &RpmRouteConfig,
         repo_prefix: &str,
-        allow_origin_fetch: bool,
-    ) -> Result<Arc<ParsedRepomd>, String> {
+        source: RepomdSource,
+        file: RepodataFile<'_>,
+    ) -> Result<Option<RepodataFileSpec>, String> {
         let key = repomd_cache_key(route_id, repo_prefix);
         let mem_key = format!("{route_id}:{repo_prefix}");
 
         if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
-            if let Some(cached_parsed) = self
-                .adapter
-                .parsed_repomds
-                .read()
-                .await
-                .get(&mem_key)
-                .cloned()
+            if let Some(cached_parsed) = self.adapter.parsed_repomds.read().await.get(&mem_key)
                 && cached_parsed.repomd_sha256 == entry.sha256_hex
             {
-                return Ok(cached_parsed.parsed);
+                return Ok(file.select(&cached_parsed.parsed));
             }
             if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
-                let parsed = Arc::new(parse_repomd_xml(&opened.body)?);
+                let parsed = parse_repomd_xml(&opened.body)?;
+                let selected = file.select(&parsed);
                 self.adapter.parsed_repomds.write().await.insert(
                     mem_key,
                     ParsedRepomdCacheEntry {
-                        repomd_sha256: entry.sha256_hex.clone(),
-                        parsed: Arc::clone(&parsed),
+                        repomd_sha256: entry.sha256_hex,
+                        parsed,
                     },
                 );
-                return Ok(parsed);
+                return Ok(selected);
             }
         }
 
-        if !allow_origin_fetch {
+        if matches!(source, RepomdSource::CacheOnly) {
             return Err("repomd.xml not present in shared cache".into());
         }
 
@@ -1178,7 +1150,7 @@ impl Upstream<'_, RpmAdapter> {
             .read()
             .await
             .get(&mem_key)
-            .map(|e| Arc::clone(&e.parsed))
+            .map(|e| file.select(&e.parsed))
             .ok_or_else(|| "repomd.xml parsed cache missing after origin fetch".to_owned())
     }
 
@@ -1190,22 +1162,28 @@ impl Upstream<'_, RpmAdapter> {
         rel_href: &str,
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
-        let repomd = match self
-            .resolve_repomd(route_id, route, repo_prefix, true)
+        let spec = match self
+            .resolve_repodata_file(
+                route_id,
+                route,
+                repo_prefix,
+                RepomdSource::AllowOrigin,
+                RepodataFile::Href(rel_href),
+            )
             .await
         {
-            Ok(r) => r,
+            Ok(Some(spec)) => spec,
+            Ok(None) => {
+                return text_error(
+                    StatusCode::NOT_FOUND,
+                    &format!("repodata artifact `{rel_href}` is not listed in current repomd.xml"),
+                );
+            }
             Err(msg) => return text_error(StatusCode::NOT_FOUND, &msg),
-        };
-        let Some(spec) = repomd.files.get(rel_href) else {
-            return text_error(
-                StatusCode::NOT_FOUND,
-                &format!("repodata artifact `{rel_href}` is not listed in current repomd.xml"),
-            );
         };
 
         let key = repodata_file_cache_key(route_id, repo_prefix, rel_href, &spec.checksum.tag());
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
@@ -1233,7 +1211,7 @@ impl Upstream<'_, RpmAdapter> {
         }
 
         match self
-            .fetch_and_publish_repodata_file(route, &key, repo_prefix, spec)
+            .fetch_and_publish_repodata_file(route, &key, repo_prefix, &spec)
             .await
         {
             Ok((body, etag, last_modified, cache_status)) => build_binary_response(
@@ -1263,7 +1241,7 @@ impl Upstream<'_, RpmAdapter> {
             .map_err(|m| (StatusCode::BAD_GATEWAY, m))?;
 
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
         if status != StatusCode::OK {
             return Err((
                 status,
@@ -1281,7 +1259,7 @@ impl Upstream<'_, RpmAdapter> {
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
             ) => {
-                let body = resp.bytes().await.map_err(|e| {
+                let body = response_body.bytes().await.map_err(|e| {
                     (
                         StatusCode::BAD_GATEWAY,
                         format!("oversize read failed: {e}"),
@@ -1291,10 +1269,7 @@ impl Upstream<'_, RpmAdapter> {
                     .metrics
                     .pass_through
                     .fetch_add(1, Ordering::Relaxed);
-                self.ctx
-                    .metrics
-                    .origin_body_bytes
-                    .fetch_add(body.len() as u64, Ordering::Relaxed);
+                self.ctx.metrics.record_origin_bytes(body.len() as u64);
                 return Ok((body, None, None, "oversize-pass-through"));
             }
             Err(e) => {
@@ -1305,7 +1280,7 @@ impl Upstream<'_, RpmAdapter> {
             }
         };
 
-        let mut body_stream = resp.into_body();
+        let mut body_stream = response_body;
         let mut raw_bytes = Vec::new();
         while let Some(frame_res) = body_stream.frame().await {
             let frame = frame_res.map_err(|e| {
@@ -1339,22 +1314,13 @@ impl Upstream<'_, RpmAdapter> {
         let sha256_hex = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(actual_len, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(actual_len);
 
         if let Some(expected_size) = spec.size
             && actual_len != expected_size
         {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return Err((
                 StatusCode::BAD_GATEWAY,
                 format!(
@@ -1365,10 +1331,7 @@ impl Upstream<'_, RpmAdapter> {
         }
 
         if !spec.checksum.verify(&raw_bytes) {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return Err((
                 StatusCode::BAD_GATEWAY,
                 format!(
@@ -1418,79 +1381,61 @@ impl Upstream<'_, RpmAdapter> {
         Ok((body, etag, validator.last_modified, cache_status))
     }
 
-    async fn resolve_primary_packages(
+    async fn resolve_primary_package(
         &self,
         route_id: &str,
         route: &RpmRouteConfig,
         repo_prefix: &str,
-        repomd: &ParsedRepomd,
-    ) -> Result<Arc<HashMap<String, RpmPackageSpec>>, String> {
-        let Some(ref primary_href) = repomd.primary_href else {
-            return Err("repomd.xml does not declare a `primary` metadata entry".into());
-        };
-        let Some(primary_spec) = repomd.files.get(primary_href) else {
-            return Err("primary metadata spec missing from parsed repomd".into());
-        };
-
+        primary: &RepodataFileSpec,
+        package_href: &str,
+    ) -> Result<Option<RpmPackageSpec>, String> {
         let primary_key = repodata_file_cache_key(
             route_id,
             repo_prefix,
-            primary_href,
-            &primary_spec.checksum.tag(),
+            &primary.href,
+            &primary.checksum.tag(),
         );
-        let mem_key = format!("{route_id}:{repo_prefix}:{primary_href}");
+        let mem_key = format!("{route_id}:{repo_prefix}:{}", primary.href);
 
-        // 1. Check in-RAM parsed primary map against current shared cache entry SHA.
+        // Select a single package while the matching generation is borrowed.
+        let mut cached = None;
         if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&primary_key).await {
-            if let Some(cached_parsed) = self
-                .adapter
-                .parsed_primaries
-                .read()
-                .await
-                .get(&mem_key)
-                .cloned()
-                && cached_parsed.primary_sha256 == entry.sha256_hex
+            if let Some(index) = self.adapter.parsed_primaries.read().await.get(&mem_key)
+                && index.primary_sha256 == entry.sha256_hex
             {
-                return Ok(cached_parsed.packages);
+                return Ok(index.packages.get(package_href).cloned());
             }
             if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&primary_key, &entry).await {
-                let parsed = Arc::new(parse_primary_xml(
-                    &opened.body,
-                    primary_href,
-                    route.max_primary_decompressed_bytes,
-                    route.max_primary_entries,
-                )?);
-                self.adapter.parsed_primaries.write().await.insert(
-                    mem_key,
-                    ParsedPrimaryCacheEntry {
-                        primary_sha256: entry.sha256_hex.clone(),
-                        packages: Arc::clone(&parsed),
-                    },
-                );
-                return Ok(parsed);
+                cached = Some((opened.body, entry.sha256_hex));
             }
         }
 
-        // 2. Fetch primary.xml.* from origin, verify against repomd checksum, publish, and parse.
-        let (body, _, _, _) = self
-            .fetch_and_publish_repodata_file(route, &primary_key, repo_prefix, primary_spec)
-            .await
-            .map_err(|(_, msg)| msg)?;
-        let parsed = Arc::new(parse_primary_xml(
+        let (body, primary_sha256) = match cached {
+            Some(hit) => hit,
+            None => {
+                let (body, _, _, _) = self
+                    .fetch_and_publish_repodata_file(route, &primary_key, repo_prefix, primary)
+                    .await
+                    .map_err(|(_, msg)| msg)?;
+                let digest = hex::encode(Sha256::digest(&body));
+                (body, digest)
+            }
+        };
+        let packages = parse_primary_xml(
             &body,
-            primary_href,
+            &primary.href,
             route.max_primary_decompressed_bytes,
             route.max_primary_entries,
-        )?);
-        let sha_hex = hex::encode(Sha256::digest(&body));
+        )?;
+        let selected = packages.get(package_href).cloned();
         self.adapter.parsed_primaries.write().await.insert(
             mem_key,
             ParsedPrimaryCacheEntry {
-                primary_sha256: sha_hex,
-                packages: Arc::clone(&parsed),
+                primary_sha256,
+                packages,
             },
         );
-        Ok(parsed)
+        Ok(selected)
     }
 
     async fn resolve_rpm_package_spec(
@@ -1510,31 +1455,24 @@ impl Upstream<'_, RpmAdapter> {
             .collect();
         let candidates = candidate_rpm_repo_splits(full_rel_path, &known_prefixes);
 
-        // Pass 1: Statelessly check shared cache across all candidate repo_prefixes (0 origin calls on Replica B!).
-        for (repo_prefix, rel_href) in &candidates {
-            if let Ok(repomd) = self
-                .resolve_repomd(route_id, route, repo_prefix, false)
-                .await
-                && let Ok(pkgs) = self
-                    .resolve_primary_packages(route_id, route, repo_prefix, &repomd)
+        // Try every cached repomd before requesting any missing manifest.
+        for source in [RepomdSource::CacheOnly, RepomdSource::AllowOrigin] {
+            for (repo_prefix, rel_href) in &candidates {
+                if let Ok(Some(primary)) = self
+                    .resolve_repodata_file(
+                        route_id,
+                        route,
+                        repo_prefix,
+                        source,
+                        RepodataFile::Primary,
+                    )
                     .await
-                && let Some(spec) = pkgs.get(rel_href)
-            {
-                return Ok((repo_prefix.clone(), rel_href.clone(), spec.clone()));
-            }
-        }
-
-        // Pass 2: Fetch repomd + primary from origin for the best candidate split.
-        for (repo_prefix, rel_href) in &candidates {
-            if let Ok(repomd) = self
-                .resolve_repomd(route_id, route, repo_prefix, true)
-                .await
-                && let Ok(pkgs) = self
-                    .resolve_primary_packages(route_id, route, repo_prefix, &repomd)
-                    .await
-                && let Some(spec) = pkgs.get(rel_href)
-            {
-                return Ok((repo_prefix.clone(), rel_href.clone(), spec.clone()));
+                    && let Ok(Some(spec)) = self
+                        .resolve_primary_package(route_id, route, repo_prefix, &primary, rel_href)
+                        .await
+                {
+                    return Ok((repo_prefix.clone(), rel_href.clone(), spec));
+                }
             }
         }
 
@@ -1568,7 +1506,7 @@ impl Upstream<'_, RpmAdapter> {
             representation: "rpm".into(),
         };
 
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
@@ -1628,17 +1566,11 @@ impl Upstream<'_, RpmAdapter> {
         };
 
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
         if status != StatusCode::OK {
-            let body = resp.bytes().await.unwrap_or_default();
-            self.ctx
-                .metrics
-                .origin_full_fetches
-                .fetch_add(1, Ordering::Relaxed);
-            self.ctx
-                .metrics
-                .origin_body_bytes
-                .fetch_add(body.len() as u64, Ordering::Relaxed);
+            let body = response_body.bytes().await.unwrap_or_default();
+            self.ctx.metrics.record_origin_fetch();
+            self.ctx.metrics.record_origin_bytes(body.len() as u64);
             return ProxyHttpResponse {
                 status,
                 headers: HeaderMap::new(),
@@ -1656,7 +1588,7 @@ impl Upstream<'_, RpmAdapter> {
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
             ) => {
-                let body = match resp.bytes().await {
+                let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
                         return text_error(
@@ -1669,10 +1601,7 @@ impl Upstream<'_, RpmAdapter> {
                     .metrics
                     .pass_through
                     .fetch_add(1, Ordering::Relaxed);
-                self.ctx
-                    .metrics
-                    .origin_body_bytes
-                    .fetch_add(body.len() as u64, Ordering::Relaxed);
+                self.ctx.metrics.record_origin_bytes(body.len() as u64);
                 return build_binary_response(
                     "application/x-rpm",
                     None,
@@ -1690,7 +1619,7 @@ impl Upstream<'_, RpmAdapter> {
             }
         };
 
-        let mut body_stream = resp.into_body();
+        let mut body_stream = response_body;
         let mut raw_bytes = Vec::new();
         while let Some(frame_res) = body_stream.frame().await {
             let frame = match frame_res {
@@ -1730,20 +1659,11 @@ impl Upstream<'_, RpmAdapter> {
         let sha256_hex = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(actual_len, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(actual_len);
 
         if actual_len != spec.size {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return text_error(
                 StatusCode::BAD_GATEWAY,
                 &format!(
@@ -1754,10 +1674,7 @@ impl Upstream<'_, RpmAdapter> {
         }
 
         if !spec.checksum.verify(&raw_bytes) {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return text_error(
                 StatusCode::BAD_GATEWAY,
                 "RPM package failed primary.xml checksum integrity verification",
@@ -1858,16 +1775,13 @@ impl Upstream<'_, RpmAdapter> {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let body = resp.bytes().await.unwrap_or_default();
+        let (resp_headers, response_body) = resp.into_parts();
+        let body = response_body.bytes().await.unwrap_or_default();
         self.ctx
             .metrics
             .pass_through
             .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(body.len() as u64);
 
         let mut headers = HeaderMap::new();
         if let Some(ct) = resp_headers.get(http::header::CONTENT_TYPE) {
@@ -1888,13 +1802,13 @@ impl Upstream<'_, RpmAdapter> {
         }
     }
 
-    async fn send_following_redirects(
-        &self,
-        route: &RpmRouteConfig,
+    async fn send_following_redirects<'a>(
+        &'a self,
+        route: &'a RpmRouteConfig,
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,

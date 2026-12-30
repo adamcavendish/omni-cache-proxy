@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use base64::Engine as _;
@@ -7,7 +6,6 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256, Sha512};
-use tokio::sync::watch;
 
 use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
@@ -16,6 +14,7 @@ use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
 use crate::cache::spool::SpoolError;
 use crate::config::NpmRouteConfig;
+use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, RedirectMode, build_not_modified, build_target_policy,
@@ -224,21 +223,6 @@ struct TrustedTarballSpec {
 }
 
 type PackumentResult = Result<PackumentFetchOutcome, String>;
-type PackumentFlights = Mutex<HashMap<String, watch::Receiver<Option<PackumentResult>>>>;
-
-// Never hold the map lock across I/O. If the leading request is dropped,
-// remove its receiver before a retry can join an abandoned download.
-struct PackumentLeader<'a> {
-    flights: &'a PackumentFlights,
-    key: String,
-    tx: watch::Sender<Option<PackumentResult>>,
-}
-
-impl Drop for PackumentLeader<'_> {
-    fn drop(&mut self) {
-        self.flights.lock().unwrap().remove(&self.key);
-    }
-}
 
 #[derive(Debug, Clone)]
 enum PackumentFetchOutcome {
@@ -315,15 +299,15 @@ fn registry_response_headers(upstream: &HeaderMap, private: bool) -> HeaderMap {
 }
 
 pub struct NpmAdapter {
-    routes: HashMap<String, NpmRouteConfig>,
-    in_flight_packuments: PackumentFlights,
+    routes: BTreeMap<String, NpmRouteConfig>,
+    in_flight_packuments: Flights<String, PackumentResult>,
 }
 
 impl NpmAdapter {
-    pub(crate) fn new(routes: HashMap<String, NpmRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(routes: BTreeMap<String, NpmRouteConfig>) -> Result<Self, String> {
         Ok(Self {
             routes,
-            in_flight_packuments: Mutex::new(HashMap::new()),
+            in_flight_packuments: Flights::default(),
         })
     }
 }
@@ -332,7 +316,7 @@ upstream_routes!(NpmAdapter, NpmRouteConfig);
 
 impl Upstream<'_, NpmAdapter> {
     pub fn registry_url(&self, route_id: &str) -> String {
-        format!("{}/npm/{route_id}/", self.ctx.public_base_url)
+        format!("{}/npm/{route_id}/", self.public_base_url())
     }
 
     /// Main HTTP handler for `/npm/<route_id>/<remainder>`.
@@ -417,7 +401,7 @@ impl Upstream<'_, NpmAdapter> {
                         &metrics.revalidated_hits
                     }
                 }
-                ORIGIN_FILL => &metrics.origin_full_fetches,
+                ORIGIN_FILL => &metrics.transfer.origin_full_fetches,
                 other => {
                     debug_assert!(
                         matches!(
@@ -516,7 +500,7 @@ impl Upstream<'_, NpmAdapter> {
         force_origin: bool,
     ) -> ProxyHttpResponse {
         let key = packument_cache_key(route_id, package, variant);
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
@@ -545,36 +529,17 @@ impl Upstream<'_, NpmAdapter> {
         }
 
         let flight_key = format!("{route_id}:{}:{package}", variant.representation());
-        let (mut rx, leader) = {
-            let mut flights = self.adapter.in_flight_packuments.lock().unwrap();
-            if let Some(existing) = flights.get(&flight_key) {
-                (existing.clone(), None)
-            } else {
-                let (tx, rx) = watch::channel(None);
-                flights.insert(flight_key.clone(), rx.clone());
-                (
-                    rx,
-                    Some(PackumentLeader {
-                        flights: &self.adapter.in_flight_packuments,
-                        key: flight_key,
-                        tx,
-                    }),
-                )
+        let result = match self.adapter.in_flight_packuments.join(flight_key).await {
+            Flight::Leader(leader) => {
+                let result = self
+                    .fetch_packument_from_origin(route, &key, cached.as_ref(), package, variant)
+                    .await;
+                leader.finish(result)
+            }
+            Flight::Follower(result) => {
+                result.unwrap_or_else(|| Err("packument singleflight aborted".into()))
             }
         };
-        let result = if let Some(leader) = leader {
-            let result = self
-                .fetch_packument_from_origin(route, &key, cached.as_ref(), package, variant)
-                .await;
-            let _ = leader.tx.send(Some(result.clone()));
-            result
-        } else {
-            let _ = rx.changed().await;
-            rx.borrow()
-                .clone()
-                .unwrap_or_else(|| Err("packument singleflight aborted".into()))
-        };
-
         match result {
             Ok(PackumentFetchOutcome::RegistryError(response)) => response,
             Ok(PackumentFetchOutcome::Ready {
@@ -645,7 +610,7 @@ impl Upstream<'_, NpmAdapter> {
         )
         .await?;
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(entry) = cached
@@ -675,14 +640,11 @@ impl Upstream<'_, NpmAdapter> {
             }
         }
 
-        let raw_bytes = resp
+        let raw_bytes = response_body
             .bytes()
             .await
             .map_err(|e| format!("failed reading npm packument: {e}"))?;
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
         if status != StatusCode::OK {
             return Ok(PackumentFetchOutcome::RegistryError(ProxyHttpResponse {
@@ -697,10 +659,7 @@ impl Upstream<'_, NpmAdapter> {
         let parsed: serde_json::Value = serde_json::from_slice(&decoded)
             .map_err(|e| format!("upstream npm packument is not valid JSON: {e}"))?;
         if !parsed.is_object() {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return Err("upstream npm packument must be a JSON object".into());
         }
 
@@ -818,7 +777,7 @@ impl Upstream<'_, NpmAdapter> {
             representation: "tgz".into(),
         };
 
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
@@ -870,13 +829,10 @@ impl Upstream<'_, NpmAdapter> {
             return forwarded_archive_head(&resp);
         }
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
         if status != StatusCode::OK {
-            let body = resp.bytes().await.unwrap_or_default();
-            self.ctx
-                .metrics
-                .origin_body_bytes
-                .fetch_add(body.len() as u64, Ordering::Relaxed);
+            let body = response_body.bytes().await.unwrap_or_default();
+            self.ctx.metrics.record_origin_bytes(body.len() as u64);
             return ProxyHttpResponse {
                 status,
                 headers: registry_response_headers(&resp_headers, false),
@@ -893,7 +849,7 @@ impl Upstream<'_, NpmAdapter> {
             Ok(w) => w,
             Err(SpoolError::ObjectTooLarge { .. })
             | Err(SpoolError::ConcurrentBudgetExhausted { .. }) => {
-                let body = match resp.bytes().await {
+                let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
                         return text_error(
@@ -902,10 +858,7 @@ impl Upstream<'_, NpmAdapter> {
                         );
                     }
                 };
-                self.ctx
-                    .metrics
-                    .origin_body_bytes
-                    .fetch_add(body.len() as u64, Ordering::Relaxed);
+                self.ctx.metrics.record_origin_bytes(body.len() as u64);
                 return build_tarball_response(None, None, body, OVERSIZE_PASS_THROUGH);
             }
             Err(e) => {
@@ -916,7 +869,7 @@ impl Upstream<'_, NpmAdapter> {
             }
         };
 
-        let mut body_stream = resp.into_body();
+        let mut body_stream = response_body;
         let mut raw_bytes = Vec::new();
         while let Some(frame_res) = body_stream.frame().await {
             let frame = match frame_res {
@@ -956,18 +909,12 @@ impl Upstream<'_, NpmAdapter> {
         let sha256_hex = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(actual_len, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(actual_len);
 
         if let Some(expected_len) = declared_len
             && actual_len != expected_len
         {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return text_error(
                 StatusCode::BAD_GATEWAY,
                 "upstream npm tarball truncated (Content-Length mismatch)",
@@ -975,10 +922,7 @@ impl Upstream<'_, NpmAdapter> {
         }
 
         if let Err(msg) = verify_tarball_integrity(&raw_bytes, &spec) {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return text_error(StatusCode::BAD_GATEWAY, &msg);
         }
 
@@ -1094,15 +1038,12 @@ impl Upstream<'_, NpmAdapter> {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let raw_body = match resp.bytes().await {
+        let (resp_headers, response_body) = resp.into_parts();
+        let raw_body = match response_body.bytes().await {
             Ok(bytes) => bytes,
             Err(_) => return text_error(StatusCode::BAD_GATEWAY, "failed reading npm response"),
         };
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(raw_body.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(raw_body.len() as u64);
 
         let mut headers = registry_response_headers(&resp_headers, private);
         if *method == Method::HEAD
@@ -1145,7 +1086,7 @@ impl Upstream<'_, NpmAdapter> {
                 {
                     let rewritten_url = format!(
                         "{}/npm/{route_id}/tarballs/{package}/-/{filename}",
-                        self.ctx.public_base_url
+                        self.public_base_url()
                     );
                     dist.insert("tarball".into(), serde_json::Value::String(rewritten_url));
                 }
@@ -1161,14 +1102,14 @@ impl Upstream<'_, NpmAdapter> {
         Ok((rewritten, downstream_etag))
     }
 
-    async fn send_following_redirects(
-        &self,
-        route: &NpmRouteConfig,
+    async fn send_following_redirects<'a>(
+        &'a self,
+        route: &'a NpmRouteConfig,
         method: &Method,
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
         send_read_following_redirects(
             self.client_for(route),
             method,

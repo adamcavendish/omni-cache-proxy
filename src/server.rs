@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -177,32 +178,43 @@ impl AsyncWrite for HyperUpgradedIo {
 
 /// Starts a full Omni Cache Proxy replica (data-plane listener in `open` or `mtls` mode +
 /// optional independent APT forward listener + dedicated admin listener).
+/// Uses a development signing key. Use [`spawn_replica_with_keys`] for deployments.
+///
+/// # Errors
+/// Returns an error if a service cannot be initialized or a listener cannot bind.
 pub async fn spawn_replica(
-    cfg: &Config,
+    cfg: Config,
     store: Arc<dyn ObjectStore>,
-    clock: Arc<dyn Clock>,
+    clock: impl Clock + 'static,
     admin_tokens: Vec<AdminTokenEntry>,
 ) -> Result<RunningReplica, String> {
-    let mut keys = std::collections::BTreeMap::new();
+    let mut keys = BTreeMap::new();
     keys.insert(
         "default".to_owned(),
         b"omni-cache-proxy-default-dev-key".to_vec(),
     );
-    let signing_keys = Arc::new(SigningKeyRing {
+    let signing_keys = SigningKeyRing {
         active_kid: "default".to_owned(),
         keys,
-    });
+    };
     spawn_replica_with_keys(cfg, store, clock, admin_tokens, signing_keys).await
 }
 
-/// Starts a full Omni Cache Proxy replica with an explicit shared `SigningKeyRing`.
+/// Start a replica that owns its route tables and signing keys.
+///
+/// Use the same active and previous key material on each replica to allow
+/// clients to follow signed links across replicas during key rotation.
+///
+/// # Errors
+/// Returns an error if a service cannot be initialized or a listener cannot bind.
 pub async fn spawn_replica_with_keys(
-    cfg: &Config,
+    cfg: Config,
     store: Arc<dyn ObjectStore>,
-    clock: Arc<dyn Clock>,
+    clock: impl Clock + 'static,
     admin_tokens: Vec<AdminTokenEntry>,
-    signing_keys: Arc<SigningKeyRing>,
+    signing_keys: SigningKeyRing,
 ) -> Result<RunningReplica, String> {
+    let outbound = crate::transport::Outbound::load(&cfg)?;
     let cache = SharedCache::new(
         SharedCacheConfig {
             storage_epoch: cfg.storage_epoch,
@@ -214,30 +226,26 @@ pub async fn spawn_replica_with_keys(
             clock_skew_margin_secs: 0,
         },
         store,
-        Arc::clone(&clock),
-    );
-
-    let spool = Arc::new(
-        SpoolManager::new(
-            cfg.storage.cache_dir.clone(),
-            cfg.storage.max_single_object_bytes,
-            cfg.storage.max_concurrent_fill_bytes,
-        )
-        .map_err(|e| format!("failed to initialize cache_dir spool: {e}"))?,
-    );
-
-    let refresh_manager = RefreshManager::new(Arc::clone(&clock));
-    let context = crate::upstreams::Context {
-        public_base_url: cfg.public_base_url.trim_end_matches('/').to_owned(),
-        config_revision: cfg.config_revision,
-        outbound: crate::transport::Outbound::load(cfg)?,
         clock,
-        cache,
+    );
+
+    let spool = SpoolManager::new(
+        cfg.storage.cache_dir,
+        cfg.storage.max_single_object_bytes,
+        cfg.storage.max_concurrent_fill_bytes,
+    )
+    .map_err(|e| format!("failed to initialize cache_dir spool: {e}"))?;
+
+    let context = crate::upstreams::Context {
+        public_base_url: cfg.public_base_url,
+        config_revision: cfg.config_revision,
+        outbound,
+        cache: Arc::new(cache),
         spool,
         signing_keys,
-        metrics: Arc::default(),
+        metrics: Default::default(),
     };
-    let state = Arc::new(ReplicaState::build(cfg, context)?);
+    let state = Arc::new(ReplicaState::build(cfg.routes, context)?);
     let data_router = Router::new()
         .fallback(handle_data_plane)
         .with_state(Arc::clone(&state));
@@ -297,9 +305,8 @@ pub async fn spawn_replica_with_keys(
             apt.any_private_upstream_allowed(),
         );
         // Allow explicit ports from configured APT routes when running local TLS fixtures.
-        for route_id in apt.route_ids() {
-            if let Some(rcfg) = apt.route_config(&route_id)
-                && let Ok(u) = url::Url::parse(&rcfg.upstream_base_url)
+        for (_, rcfg) in apt.routes() {
+            if let Ok(u) = url::Url::parse(&rcfg.upstream_base_url)
                 && let Some(p) = u.port()
                 && !tunnel_policy.allowed_ports.contains(&p)
             {
@@ -329,11 +336,8 @@ pub async fn spawn_replica_with_keys(
                         .preserve_header_case(true)
                         .serve_connection(
                             TokioIo(stream),
-                            service_fn(move |req: Request<Incoming>| {
-                                let forward = Arc::clone(&forward);
-                                async move {
-                                    Ok::<_, std::convert::Infallible>(forward.handle(req).await)
-                                }
+                            service_fn(|req: Request<Incoming>| async {
+                                Ok::<_, std::convert::Infallible>(forward.handle(req).await)
                             }),
                         )
                         .with_upgrades();
@@ -347,9 +351,11 @@ pub async fn spawn_replica_with_keys(
     };
 
     let admin_router = build_admin_router(AdminState {
-        config: cfg.clone(),
+        auth_header: cfg.listeners.admin.auth_header,
+        data_plane_auth: cfg.listeners.data_plane.auth_mode,
+        apt_proxy_auth: cfg.listeners.apt_forward.proxy_auth_required,
         tokens: admin_tokens,
-        refresh_manager,
+        refresh_manager: RefreshManager::new(),
         replica: Arc::clone(&state),
         apt_forward_addr: apt_forward_addr.map(|a| a.to_string()),
     });
@@ -441,7 +447,7 @@ struct AptForward {
 }
 
 impl AptForward {
-    async fn handle(&self, req: Request<Incoming>) -> http::Response<Full<Bytes>> {
+    async fn handle(&self, mut req: Request<Incoming>) -> http::Response<Full<Bytes>> {
         if self.proxy_auth_required {
             let presented = req
                 .headers()
@@ -467,9 +473,9 @@ impl AptForward {
             let authority = req
                 .uri()
                 .authority()
-                .map(|a| a.as_str().to_owned())
+                .map(|a| a.as_str())
                 .unwrap_or_default();
-            let target = match approve_connect_target(&authority, &self.tunnel_policy).await {
+            let target = match approve_connect_target(authority, &self.tunnel_policy).await {
                 Ok(t) => t,
                 Err(_) => {
                     return http::Response::builder()
@@ -516,8 +522,7 @@ impl AptForward {
                 .unwrap();
         };
 
-        let mut clean_headers = req.headers().clone();
-        clean_headers.remove(http::header::PROXY_AUTHORIZATION);
+        req.headers_mut().remove(http::header::PROXY_AUTHORIZATION);
 
         let proxy_resp = apt
             .handle_with_query(
@@ -525,7 +530,7 @@ impl AptForward {
                 req.method(),
                 &repo_path,
                 req.uri().query(),
-                &clean_headers,
+                req.headers(),
             )
             .await;
         let http_resp = proxy_resp.into_http_response();
@@ -552,9 +557,9 @@ impl ProxyHttpResponse {
     }
 }
 
-async fn read_post_body(method: &Method, req: Request<Body>) -> Result<Bytes, Response> {
+async fn read_post_body(method: &Method, body: Body) -> Result<Bytes, Response> {
     if *method == Method::POST {
-        axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
+        axum::body::to_bytes(body, 16 * 1024 * 1024)
             .await
             .map_err(|_| {
                 (
@@ -569,12 +574,12 @@ async fn read_post_body(method: &Method, req: Request<Body>) -> Result<Bytes, Re
 }
 
 async fn handle_data_plane(State(state): State<Arc<ReplicaState>>, req: Request<Body>) -> Response {
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    let query = req.uri().query().map(str::to_owned);
-    let headers = req.headers().clone();
+    let (parts, body) = req.into_parts();
+    let method = parts.method;
+    let headers = parts.headers;
+    let query = parts.uri.query();
 
-    let proxy_resp = match classify_reverse_path(&path) {
+    let proxy_resp = match classify_reverse_path(parts.uri.path()) {
         Ok(ReverseRoute::CratesIo {
             route_id,
             remainder,
@@ -599,24 +604,17 @@ async fn handle_data_plane(State(state): State<Arc<ReplicaState>>, req: Request<
         }) => {
             state
                 .apt()
-                .handle_with_query(&route_id, &method, &remainder, query.as_deref(), &headers)
+                .handle_with_query(&route_id, &method, &remainder, query, &headers)
                 .await
         }
         Ok(ReverseRoute::GitHub { route_id, surface }) => {
-            let req_body = match read_post_body(&method, req).await {
+            let req_body = match read_post_body(&method, body).await {
                 Ok(b) => b,
                 Err(resp) => return resp,
             };
             state
                 .github()
-                .handle(
-                    &route_id,
-                    surface,
-                    &method,
-                    query.as_deref(),
-                    &headers,
-                    req_body,
-                )
+                .handle(&route_id, surface, &method, query, &headers, req_body)
                 .await
         }
         Ok(ReverseRoute::GoProxy {
@@ -668,20 +666,13 @@ async fn handle_data_plane(State(state): State<Arc<ReplicaState>>, req: Request<
             route_id,
             remainder,
         }) => {
-            let req_body = match read_post_body(&method, req).await {
+            let req_body = match read_post_body(&method, body).await {
                 Ok(b) => b,
                 Err(resp) => return resp,
             };
             state
                 .git()
-                .handle(
-                    &route_id,
-                    &method,
-                    &remainder,
-                    query.as_deref(),
-                    &headers,
-                    req_body,
-                )
+                .handle(&route_id, &method, &remainder, query, &headers, req_body)
                 .await
         }
         Ok(ReverseRoute::Releases {
@@ -724,7 +715,7 @@ async fn handle_data_plane(State(state): State<Arc<ReplicaState>>, req: Request<
         }) => {
             state
                 .oci()
-                .handle(&route_id, &method, &remainder, query.as_deref(), &headers)
+                .handle(&route_id, &method, &remainder, query, &headers)
                 .await
         }
         Ok(ReverseRoute::RubyGems {

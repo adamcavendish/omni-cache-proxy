@@ -21,7 +21,7 @@ use omni_cache_proxy::admin::refresh::{
     RefreshJobRecord, RefreshJobStatus, ResourceRefreshOutcome,
 };
 use omni_cache_proxy::cache::backend::{InMemoryObjectStore, ObjectStore, RustFsObjectStore};
-use omni_cache_proxy::cache::clock::MockClock;
+use omni_cache_proxy::cache::clock::{Clock, MockClock};
 use omni_cache_proxy::cache::s3_sigv4::{S3Client, S3Config};
 use omni_cache_proxy::config::secrets::{
     AdminScope, AdminTokenEntry, SecretString, SigningKeyRing, StorageCredentials,
@@ -227,9 +227,9 @@ async fn origin_metadata(State(st): State<MockPypiOrigin>) -> Response {
 async fn spawn_pypi_replica(
     origin_addr: SocketAddr,
     store: Arc<dyn ObjectStore>,
-    clock: Arc<MockClock>,
+    clock: impl Clock + 'static,
     cache_dir: &Path,
-    signing_keys: Arc<SigningKeyRing>,
+    signing_keys: SigningKeyRing,
 ) -> RunningReplica {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dp_addr = probe.local_addr().unwrap();
@@ -293,7 +293,7 @@ async fn spawn_pypi_replica(
         scope: AdminScope::RefreshRoutes(vec!["pypi:default".into()]),
     }];
 
-    spawn_replica_with_keys(&cfg, store, clock, tokens, signing_keys)
+    spawn_replica_with_keys(cfg, store, clock, tokens, signing_keys)
         .await
         .expect("spawn PyPI replica")
 }
@@ -301,7 +301,13 @@ async fn spawn_pypi_replica(
 // A successful downstream EOF no longer waits for the physical PUT or ledger CAS.
 async fn wait_for_spool_cleanup(dir: &Path) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        while std::fs::read_dir(dir).unwrap().next().is_some() {
+        // Poll on the disk worker pool used by staging. Blocking the test's
+        // only runtime thread here can starve the transfer cleaning up.
+        loop {
+            let mut files = tokio::fs::read_dir(dir).await.unwrap();
+            if files.next_entry().await.unwrap().is_none() {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -312,7 +318,6 @@ async fn wait_for_spool_cleanup(dir: &Path) {
 async fn run_pypi_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
     let (wheel_bytes, metadata_bytes) = build_minimal_wheel("demo_pkg", "1.0.0");
     let origin = MockPypiOrigin::start(wheel_bytes.clone(), metadata_bytes.clone()).await;
-    let clock = Arc::new(MockClock::new(200_000));
     let spool_a = tempfile::tempdir().unwrap();
     let spool_b = tempfile::tempdir().unwrap();
 
@@ -320,19 +325,19 @@ async fn run_pypi_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
     let mut keys = BTreeMap::new();
     keys.insert("k1".into(), b"pypi-shared-key-v1".to_vec());
     keys.insert("k2".into(), b"pypi-shared-key-v2".to_vec());
-    let ring_a = Arc::new(SigningKeyRing {
+    let ring_a = SigningKeyRing {
         active_kid: "k1".into(),
         keys: keys.clone(),
-    });
-    let ring_b = Arc::new(SigningKeyRing {
+    };
+    let ring_b = SigningKeyRing {
         active_kid: "k2".into(),
         keys,
-    });
+    };
 
     let replica_a = spawn_pypi_replica(
         origin.addr,
         Arc::clone(&store),
-        Arc::clone(&clock),
+        MockClock::new(200_000),
         spool_a.path(),
         ring_a,
     )
@@ -340,7 +345,7 @@ async fn run_pypi_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
     let replica_b = spawn_pypi_replica(
         origin.addr,
         Arc::clone(&store),
-        Arc::clone(&clock),
+        MockClock::new(200_000),
         spool_b.path(),
         ring_b,
     )
@@ -624,10 +629,10 @@ async fn simple_redirects_resolve_relative_files_and_preserve_sidecar_queries_on
             crate::common::require_proxy_agent,
         ));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let keys = Arc::new(SigningKeyRing {
+    let keys = SigningKeyRing {
         active_kid: "k1".into(),
         keys: BTreeMap::from([("k1".into(), vec![1; 32])]),
-    });
+    };
     let store = InMemoryObjectStore::new();
     let client =
         build_upstream_client(true, Duration::from_secs(3), Duration::from_secs(5)).unwrap();
@@ -636,7 +641,7 @@ async fn simple_redirects_resolve_relative_files_and_preserve_sidecar_queries_on
         let rep = spawn_pypi_replica(
             addr,
             store.clone(),
-            Arc::new(MockClock::new(50_000)),
+            MockClock::new(50_000),
             tmp.path(),
             keys.clone(),
         )
@@ -761,10 +766,10 @@ async fn simple_index_uses_the_served_format_across_replicas() {
             }),
         );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let keys = Arc::new(SigningKeyRing {
+    let keys = SigningKeyRing {
         active_kid: "k1".into(),
         keys: BTreeMap::from([("k1".into(), vec![1; 32])]),
-    });
+    };
     let store = InMemoryObjectStore::new();
     let clock = Arc::new(MockClock::new(50_000));
     let tmp = tempfile::tempdir().unwrap();

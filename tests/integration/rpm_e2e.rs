@@ -323,14 +323,12 @@ async fn run_rpm_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     let cfg_b =
         make_rpm_replica_config(origin.addr, &kr_path, spool_b.path(), "http://127.0.0.1:2");
 
-    let replica_a: RunningReplica =
-        spawn_replica(&cfg_a, Arc::clone(&store), clock.clone(), vec![])
-            .await
-            .unwrap();
-    let replica_b: RunningReplica =
-        spawn_replica(&cfg_b, Arc::clone(&store), clock.clone(), vec![])
-            .await
-            .unwrap();
+    let replica_a: RunningReplica = spawn_replica(cfg_a, Arc::clone(&store), clock.clone(), vec![])
+        .await
+        .unwrap();
+    let replica_b: RunningReplica = spawn_replica(cfg_b, store, clock.clone(), vec![])
+        .await
+        .unwrap();
 
     assert!(replica_a.state.rpm().has_loaded_keyring("elrepo"));
     assert!(replica_b.state.rpm().has_loaded_keyring("elrepo"));

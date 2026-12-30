@@ -267,9 +267,9 @@ async fn data_plane_mtls_enforces_client_cert_and_allows_valid_client() {
     };
 
     let replica = spawn_replica(
-        &cfg,
+        cfg,
         InMemoryObjectStore::new(),
-        Arc::new(MockClock::new(1_000)),
+        MockClock::new(1_000),
         vec![],
     )
     .await

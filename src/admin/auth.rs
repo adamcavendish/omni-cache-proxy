@@ -1,5 +1,5 @@
-use super::{AdminState, error};
-use crate::config::secrets::AdminScope;
+use std::sync::Arc;
+
 use axum::{
     Json,
     extract::{Request, State},
@@ -7,7 +7,9 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::sync::Arc;
+
+use super::{AdminState, error};
+use crate::config::secrets::AdminScope;
 
 #[derive(Clone, Copy)]
 pub(super) struct Principal(pub usize);
@@ -33,7 +35,7 @@ pub(super) async fn authenticate(
     }
 
     let raw_token = headers
-        .get(state.config.listeners.admin.auth_header.as_str())
+        .get(state.auth_header.as_str())
         .or_else(|| headers.get(http::header::AUTHORIZATION))
         .and_then(|v| v.to_str().ok())
         .map(str::trim)

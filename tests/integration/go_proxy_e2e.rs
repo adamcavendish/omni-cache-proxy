@@ -391,14 +391,12 @@ async fn run_go_proxy_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     let cfg_a = make_go_replica_config(origin.addr, spool_a.path(), "http://127.0.0.1:1");
     let cfg_b = make_go_replica_config(origin.addr, spool_b.path(), "http://127.0.0.1:2");
 
-    let replica_a: RunningReplica =
-        spawn_replica(&cfg_a, Arc::clone(&store), clock.clone(), vec![])
-            .await
-            .unwrap();
-    let replica_b: RunningReplica =
-        spawn_replica(&cfg_b, Arc::clone(&store), clock.clone(), vec![])
-            .await
-            .unwrap();
+    let replica_a: RunningReplica = spawn_replica(cfg_a, Arc::clone(&store), clock.clone(), vec![])
+        .await
+        .unwrap();
+    let replica_b: RunningReplica = spawn_replica(cfg_b, store, clock.clone(), vec![])
+        .await
+        .unwrap();
 
     let proxy_a = format!("http://{}/go/default", replica_a.data_plane_addr);
     let proxy_b = format!("http://{}/go/default", replica_b.data_plane_addr);

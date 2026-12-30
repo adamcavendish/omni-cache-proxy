@@ -3,38 +3,32 @@
 mod protocol;
 mod repo;
 
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
+
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
-use std::time::Duration;
 use tokio::time::Instant;
 
+use super::Context;
 use super::common::DEFAULT_PROXY_USER_AGENT;
 use super::crates_io::ProxyHttpResponse;
 use super::http_cache::{CacheControl, has_vary_star};
 use crate::cache::CacheKey;
-use crate::cache::engine::{
-    FillOutcome, LookupResult, OpenResult, ReserveOutcome, SharedCache, SkipReason,
-};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, ReserveOutcome, SkipReason};
 use crate::cache::ledger::{ObjectEnvelopeMeta, PublicationTicket, ValidatorSummary};
-use crate::cache::spool::SpoolManager;
-use crate::metrics::ProxyMetrics;
 use crate::transport::{ApprovedTarget, RouteClient, TargetPolicy};
 use repo::Repository;
 
 pub(super) struct Mirror<'a> {
-    pub cache: &'a Arc<SharedCache>,
-    pub spool: &'a SpoolManager,
-    pub metrics: &'a ProxyMetrics,
+    pub ctx: &'a Context,
     pub client: RouteClient<'a>,
     pub policy: &'a TargetPolicy,
     pub ecosystem: &'static str,
     pub route_id: &'a str,
     pub base: &'a str,
     pub repo: &'a str,
-    pub revision: u64,
     pub ttl: u64,
 }
 
@@ -89,28 +83,28 @@ fn valid_repo(repo: &str) -> bool {
 
 // Drop cancels only reservations for which a physical PUT has not begun.
 // commit_fill owns all ambiguous write outcomes once the ticket is taken.
-struct PendingFill {
-    cache: Arc<SharedCache>,
+struct PendingFill<'a> {
+    ctx: &'a Context,
     key: CacheKey,
     ticket: Option<PublicationTicket>,
 }
 
-impl PendingFill {
+impl PendingFill<'_> {
     async fn cancel(&mut self) {
         if let Some(ticket) = &self.ticket {
-            let _ = self.cache.cancel_ticket(&self.key, ticket, false).await;
+            let _ = self.ctx.cache.cancel_ticket(&self.key, ticket, false).await;
             self.ticket = None;
         }
     }
 }
 
-impl Drop for PendingFill {
+impl Drop for PendingFill<'_> {
     fn drop(&mut self) {
         if let Some(ticket) = self.ticket.take() {
-            let cache = self.cache.clone();
-            let key = self.key.clone();
+            let cache = self.ctx.cache.clone();
+            let shard = self.key.shard_index(cache.config().shard_count);
             tokio::spawn(async move {
-                let _ = cache.cancel_ticket(&key, &ticket, false).await;
+                let _ = cache.cancel_in_shard(shard, &ticket, false).await;
             });
         }
     }
@@ -142,7 +136,7 @@ impl Mirror<'_> {
             resource_id: self.repo.into(),
             representation: format!(
                 "git-v2-sha1:{}:{}",
-                self.revision,
+                self.ctx.config_revision,
                 self.base.trim_end_matches('/')
             ),
         }
@@ -177,7 +171,7 @@ impl Mirror<'_> {
             HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
         );
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        self.metrics.git_visibility_checks.fetch_add(1, Relaxed);
+        self.ctx.metrics.git_visibility_checks.fetch_add(1, Relaxed);
         let response = self
             .client
             .send(&target, http::Method::GET, headers, None)
@@ -193,21 +187,21 @@ impl Mirror<'_> {
             return Err(Prepared::Bypass);
         }
         let body = response.bytes().await.map_err(|_| on_failure())?;
-        self.metrics
-            .origin_body_bytes
-            .fetch_add(body.len() as u64, Relaxed);
+        self.ctx.metrics.record_origin_bytes(body.len() as u64);
         protocol::advertisement(&body)
             .then_some(())
             .ok_or(Prepared::Bypass)
     }
 
     fn hit(&self, result: Vec<u8>, pack_bytes: u64) -> ProxyHttpResponse {
-        self.metrics.git_mirror_hits.fetch_add(1, Relaxed);
-        self.metrics
+        self.ctx.metrics.git_mirror_hits.fetch_add(1, Relaxed);
+        self.ctx
+            .metrics
             .git_mirror_pack_bytes
             .fetch_add(pack_bytes, Relaxed);
-        self.metrics.direct_hits.fetch_add(1, Relaxed);
-        self.metrics
+        self.ctx.metrics.direct_hits.fetch_add(1, Relaxed);
+        self.ctx
+            .metrics
             .cache_served_bytes
             .fetch_add(result.len() as u64, Relaxed);
         let mut headers = HeaderMap::new();
@@ -226,7 +220,7 @@ impl Mirror<'_> {
 
     async fn publish(
         &self,
-        pending: &mut PendingFill,
+        pending: &mut PendingFill<'_>,
         repo: Repository,
         snapshot: Bytes,
         pack: Vec<u8>,
@@ -244,10 +238,15 @@ impl Mirror<'_> {
             headers: vec![],
             content_length: updated.len() as u64,
             sha256_hex: hex::encode(Sha256::digest(&updated)),
-            config_revision: self.revision,
+            config_revision: self.ctx.config_revision,
         };
-        let ticket = pending.ticket.take().expect("reserved before origin fetch");
+        // The commit path settles uncertain writes. Disarm cancellation before its first poll.
+        let Some(ticket) = pending.ticket.take() else {
+            tracing::error!("Git mirror publication missing reservation");
+            return;
+        };
         let outcome = self
+            .ctx
             .cache
             .commit_fill(
                 &pending.key,
@@ -263,45 +262,39 @@ impl Mirror<'_> {
         }
     }
 
-    pub async fn upload<F, Fut>(
+    pub async fn upload(
         &self,
         headers: &HeaderMap,
         body: Bytes,
         query: Option<&str>,
-        forward: F,
-    ) -> ProxyHttpResponse
-    where
-        F: FnOnce(HeaderMap, Bytes) -> Fut,
-        Fut: Future<Output = ProxyHttpResponse>,
-    {
+        forward: impl AsyncFnOnce(&HeaderMap, Bytes) -> ProxyHttpResponse,
+    ) -> ProxyHttpResponse {
         let raw = protocol::decode(headers, &body);
         if raw.as_deref().is_some_and(protocol::is_ls_refs) {
-            self.metrics.git_origin_ls_refs.fetch_add(1, Relaxed);
-            return forward(headers.clone(), body).await;
+            self.ctx.metrics.git_origin_ls_refs.fetch_add(1, Relaxed);
+            return forward(headers, body).await;
         }
-        let limit = self
-            .spool
-            .git_snapshot_limit()
-            .min(self.cache.config().max_bytes_per_shard / 2);
-        let mut pending = PendingFill {
-            cache: self.cache.clone(),
-            key: self.key(),
-            ticket: None,
-        };
-        let mut state = None;
-        let mut upstream = (headers.clone(), body);
-        if let Some(request) = raw
+        let request = raw
             .as_deref()
             .filter(|_| query.is_none() && anonymous(headers) && valid_repo(self.repo))
-            .and_then(protocol::fetch)
-        {
+            .and_then(protocol::fetch);
+        drop(raw);
+
+        let limit = self
+            .ctx
+            .spool
+            .git_snapshot_limit()
+            .min(self.ctx.cache.config().max_bytes_per_shard / 2);
+        let mut state = None;
+        if let Some(request) = request {
+            let mut pending = PendingFill {
+                ctx: self.ctx,
+                key: self.key(),
+                ticket: None,
+            };
             match self.prepare(&mut pending, &request, limit).await {
                 Prepared::Hit(response) => return response,
-                Prepared::Fill(repo, snapshot) => {
-                    // No client credentials, encodings or custom headers on shared fills.
-                    upstream = (public_headers(), request);
-                    state = Some((repo, snapshot));
-                }
+                Prepared::Fill(repo, snapshot) => state = Some((pending, repo, snapshot, request)),
                 Prepared::Bypass => pending.cancel().await,
                 Prepared::Unavailable => {
                     pending.cancel().await;
@@ -313,8 +306,18 @@ impl Mirror<'_> {
             }
         }
 
-        self.metrics.git_origin_fetches.fetch_add(1, Relaxed);
-        let response = forward(upstream.0, upstream.1).await;
+        self.ctx.metrics.git_origin_fetches.fetch_add(1, Relaxed);
+        let (response, state) = match state {
+            Some((pending, repo, snapshot, request)) => {
+                // No client credentials, encodings or custom headers on shared fills.
+                drop(body);
+                (
+                    forward(&public_headers(), request).await,
+                    Some((pending, repo, snapshot)),
+                )
+            }
+            None => (forward(headers, body).await, None),
+        };
         let collect = state.is_some()
             && response.status == StatusCode::OK
             && shareable(&response.headers)
@@ -331,20 +334,21 @@ impl Mirror<'_> {
                 pack.extend_from_slice(chunk);
             }
         });
-        self.metrics.git_origin_pack_bytes.fetch_add(bytes, Relaxed);
-        if complete
-            && collect
-            && let Some((repo, snapshot)) = state
-            && (snapshot.len() + 8 + pack.len()) as u64 <= limit
-        {
-            self.publish(&mut pending, repo, snapshot, pack).await;
-        } else {
-            pending.cancel().await;
+        self.ctx
+            .metrics
+            .git_origin_pack_bytes
+            .fetch_add(bytes, Relaxed);
+        if let Some((mut pending, repo, snapshot)) = state {
+            if complete && collect && (snapshot.len() + 8 + pack.len()) as u64 <= limit {
+                self.publish(&mut pending, repo, snapshot, pack).await;
+            } else {
+                pending.cancel().await;
+            }
         }
         response
     }
 
-    async fn prepare(&self, pending: &mut PendingFill, request: &[u8], limit: u64) -> Prepared {
+    async fn prepare(&self, pending: &mut PendingFill<'_>, request: &[u8], limit: u64) -> Prepared {
         let key = &pending.key;
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut delay = Duration::from_millis(40);
@@ -354,7 +358,7 @@ impl Mirror<'_> {
         // A second replica can publish between negotiation and reservation.
         // Re-read the generation once we own the ticket, before merging.
         loop {
-            let entry = match self.cache.lookup(key).await {
+            let entry = match self.ctx.cache.lookup(key).await {
                 LookupResult::Hit(e) => Some(e),
                 LookupResult::Miss => None,
                 LookupResult::Unavailable(_) => return Prepared::Bypass,
@@ -364,13 +368,13 @@ impl Mirror<'_> {
                 seen = generation;
                 drop(local.take());
                 snapshot = match entry {
-                    Some(entry) => match self.cache.open_full(key, &entry).await {
+                    Some(entry) => match self.ctx.cache.open_full(key, &entry).await {
                         OpenResult::Hit(obj) => obj.body,
                         _ => return Prepared::Bypass,
                     },
                     None => Bytes::new(),
                 };
-                local = Repository::restore(self.spool, limit, snapshot.clone()).await;
+                local = Repository::restore(&self.ctx.spool, limit, snapshot.clone()).await;
                 let Some(repo) = &local else {
                     return Prepared::Bypass;
                 };
@@ -390,7 +394,7 @@ impl Mirror<'_> {
             }
             if pending.ticket.is_some() {
                 if local.is_none() {
-                    local = Repository::restore(self.spool, limit, snapshot.clone()).await;
+                    local = Repository::restore(&self.ctx.spool, limit, snapshot.clone()).await;
                 }
                 let Some(repo) = local else {
                     return Prepared::Bypass;
@@ -401,7 +405,12 @@ impl Mirror<'_> {
                 return Prepared::Fill(repo, snapshot);
             }
             // Cover visibility and upload-pack (120s each), indexing and PUT.
-            match self.cache.reserve_fill_with_lease(key, limit, 300).await {
+            match self
+                .ctx
+                .cache
+                .reserve_fill_with_lease(key, limit, 300)
+                .await
+            {
                 ReserveOutcome::Reserved(t) => pending.ticket = Some(t),
                 ReserveOutcome::Skipped(SkipReason::ActiveTicketExists)
                     if Instant::now() < deadline =>

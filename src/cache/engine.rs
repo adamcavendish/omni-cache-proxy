@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::RwLock;
 
 use crate::cache::CacheKey;
 use crate::cache::backend::{ConditionalGetResult, ObjectStore, StoreError};
@@ -16,6 +16,7 @@ use crate::cache::ledger::{
     ShardLedger, ValidatorSummary, decode_object_envelope, encode_object_envelope, object_header,
 };
 use crate::cache::spool::StagedObject;
+use crate::singleflight::{Flight, Flights};
 
 enum FillBody<'a> {
     Buffered(&'a [u8]),
@@ -123,36 +124,44 @@ struct CachedLedgerSnapshot {
     ledger: ShardLedger,
 }
 
-type InFlightFetch = watch::Receiver<Option<Result<Option<CachedLedgerSnapshot>, String>>>;
+type ShardRead = Result<Option<CachedLedgerSnapshot>, String>;
 
 pub struct SharedCache {
     cfg: SharedCacheConfig,
     store: Arc<dyn ObjectStore>,
-    clock: Arc<dyn Clock>,
+    clock: Box<dyn Clock>,
     /// Last validated shard ledger snapshot per shard (used ONLY for conditional `If-None-Match` GETs).
     snapshots: RwLock<HashMap<u32, CachedLedgerSnapshot>>,
     /// In-process read coalescing per shard so concurrent lookups issue a single conditional GET.
-    in_flight_reads: Mutex<HashMap<u32, InFlightFetch>>,
+    in_flight_reads: Flights<u32, ShardRead>,
     cas_conflicts: AtomicU64,
     quota_rejections: AtomicU64,
 }
 
 impl SharedCache {
+    /// Create an independent cache with empty local snapshots and counters.
+    ///
+    /// # Panics
+    /// Panics if the configuration has zero shards.
     pub fn new(
         cfg: SharedCacheConfig,
         store: Arc<dyn ObjectStore>,
-        clock: Arc<dyn Clock>,
-    ) -> Arc<Self> {
+        clock: impl Clock + 'static,
+    ) -> Self {
         assert!(cfg.shard_count >= 1, "shard_count must be >= 1");
-        Arc::new(Self {
+        Self {
             cfg,
             store,
-            clock,
+            clock: Box::new(clock),
             snapshots: RwLock::new(HashMap::new()),
-            in_flight_reads: Mutex::new(HashMap::new()),
+            in_flight_reads: Flights::default(),
             cas_conflicts: AtomicU64::new(0),
             quota_rejections: AtomicU64::new(0),
-        })
+        }
+    }
+
+    pub(crate) fn clock(&self) -> &dyn Clock {
+        self.clock.as_ref()
     }
 
     pub fn config(&self) -> &SharedCacheConfig {
@@ -173,41 +182,15 @@ impl SharedCache {
 
     /// Reads the authoritative shard ledger with conditional `If-None-Match` reuse and
     /// in-process in-flight read coalescing. Refuses to treat corrupt/incompatible ledgers as empty.
-    async fn fetch_shard_coalesced(
-        &self,
-        shard_id: u32,
-    ) -> Result<Option<CachedLedgerSnapshot>, String> {
-        let existing_rx = {
-            let mut guard = self.in_flight_reads.lock().await;
-            if let Some(rx) = guard.get(&shard_id) {
-                Some(rx.clone())
-            } else {
-                let (tx, rx) = watch::channel(None);
-                guard.insert(shard_id, rx);
-                drop(guard);
-
-                let result = self.fetch_shard_direct(shard_id).await;
-                let _ = tx.send(Some(result.clone()));
-                self.in_flight_reads.lock().await.remove(&shard_id);
-                return result;
-            }
-        };
-
-        let mut rx = existing_rx.expect("in-flight receiver present");
-        loop {
-            if let Some(res) = rx.borrow().clone() {
-                return res;
-            }
-            if rx.changed().await.is_err() {
-                return self.fetch_shard_direct(shard_id).await;
-            }
+    async fn fetch_shard_coalesced(&self, shard_id: u32) -> ShardRead {
+        match self.in_flight_reads.join(shard_id).await {
+            Flight::Follower(Some(result)) => result,
+            Flight::Follower(None) => self.fetch_shard_direct(shard_id).await,
+            Flight::Leader(leader) => leader.finish(self.fetch_shard_direct(shard_id).await),
         }
     }
 
-    async fn fetch_shard_direct(
-        &self,
-        shard_id: u32,
-    ) -> Result<Option<CachedLedgerSnapshot>, String> {
+    async fn fetch_shard_direct(&self, shard_id: u32) -> ShardRead {
         let key = Self::shard_key(shard_id);
         let cached = self.snapshots.read().await.get(&shard_id).cloned();
         let if_none_match = cached.as_ref().map(|c| c.etag.as_str());
@@ -378,7 +361,7 @@ impl SharedCache {
 
         OpenResult::Hit(OpenedObject {
             meta,
-            body: Bytes::copy_from_slice(body_slice),
+            body: obj.bytes.slice_ref(body_slice),
         })
     }
 
@@ -453,11 +436,10 @@ impl SharedCache {
         for pass in 0..2 {
             let now = self.clock.now_secs();
             let epoch = self.cfg.storage_epoch;
-            let kh = key_hash.clone();
 
             match self
-                .mutate_shard(shard_id, move |ledger| {
-                    ledger.reserve_ticket(kh.clone(), worst_case_bytes, now, lease_ttl, epoch)
+                .mutate_shard(shard_id, |ledger| {
+                    ledger.reserve_ticket(key_hash.clone(), worst_case_bytes, now, lease_ttl, epoch)
                 })
                 .await
             {
@@ -590,21 +572,19 @@ impl SharedCache {
             Ok(_) => {}
             Err(StoreError::UnknownOutcome(msg)) => {
                 // Critical safety rule: lost reply / timeout -> quarantine quota, never release!
-                let tid = ticket.ticket_id.clone();
                 let epoch = self.cfg.storage_epoch;
                 let _ = self
                     .mutate_shard(shard_id, move |ledger| {
-                        ledger.quarantine_ticket(&tid, epoch)
+                        ledger.quarantine_ticket(&ticket.ticket_id, epoch)
                     })
                     .await;
                 return FillOutcome::Unavailable(format!("physical put unknown outcome: {msg}"));
             }
             Err(StoreError::PreconditionFailed) => {
-                let tid = ticket.ticket_id.clone();
                 let epoch = self.cfg.storage_epoch;
                 let _ = self
                     .mutate_shard(shard_id, move |ledger| {
-                        ledger.quarantine_ticket(&tid, epoch)
+                        ledger.quarantine_ticket(&ticket.ticket_id, epoch)
                     })
                     .await;
                 return FillOutcome::Unavailable("physical key collision".into());
@@ -618,18 +598,16 @@ impl SharedCache {
         // Step 2: Atomically commit publication ticket in shard CAS ledger.
         let now = self.clock.now_secs();
         let epoch = self.cfg.storage_epoch;
-        let tid = ticket.ticket_id.clone();
-        let sha = meta.sha256_hex.clone();
 
         match self
             .mutate_shard(shard_id, move |ledger| {
                 ledger.commit_publish(
-                    &tid,
+                    &ticket.ticket_id,
                     super::label::Label::from_key(key).map(Box::new),
                     body_offset,
                     body_size,
                     stored_bytes,
-                    sha.clone(),
+                    meta.sha256_hex.clone(),
                     validator.clone(),
                     now,
                     retention_ttl_secs,
@@ -650,10 +628,9 @@ impl SharedCache {
             }
             Err(e) => {
                 // Ledger CAS reply itself might be unknown/lost -> conservatively quarantine.
-                let tid2 = ticket.ticket_id.clone();
                 let _ = self
                     .mutate_shard(shard_id, move |ledger| {
-                        ledger.quarantine_ticket(&tid2, epoch)
+                        ledger.quarantine_ticket(&ticket.ticket_id, epoch)
                     })
                     .await;
                 FillOutcome::Unavailable(e)
@@ -670,8 +647,9 @@ impl SharedCache {
         validator: ValidatorSummary,
         retention_ttl_secs: i64,
     ) -> FillOutcome {
-        let (encoded, _) = encode_object_envelope(meta, raw_body);
-        let worst_case_bytes = encoded.len() as u64;
+        // Only the length is needed for admission. Copy the payload once, after reservation.
+        let worst_case_bytes =
+            (raw_body.len() as u64).saturating_add(object_header(meta).len() as u64);
 
         let ticket = match self.reserve_fill(key, worst_case_bytes).await {
             ReserveOutcome::Reserved(t) => t,
@@ -689,12 +667,21 @@ impl SharedCache {
         move_to_retiring: bool,
     ) -> Result<(), String> {
         let shard_id = key.shard_index(self.cfg.shard_count);
-        let tid = ticket.ticket_id.clone();
+        self.cancel_in_shard(shard_id, ticket, move_to_retiring)
+            .await
+    }
+
+    pub(crate) async fn cancel_in_shard(
+        &self,
+        shard_id: u32,
+        ticket: &PublicationTicket,
+        move_to_retiring: bool,
+    ) -> Result<(), String> {
         let now = self.clock.now_secs();
         let epoch = self.cfg.storage_epoch;
         let _ = self
             .mutate_shard(shard_id, move |ledger| {
-                ledger.cancel_ticket(&tid, move_to_retiring, now, epoch)
+                ledger.cancel_ticket(&ticket.ticket_id, move_to_retiring, now, epoch)
             })
             .await?;
         Ok(())
@@ -834,11 +821,10 @@ impl SharedCache {
             return Ok(0);
         }
 
-        let to_confirm = deleted_keys.clone();
         let confirmed_count = match self
             .mutate_shard(shard_id, move |ledger| {
                 let mut released = 0usize;
-                for pkey in &to_confirm {
+                for pkey in &deleted_keys {
                     if ledger.confirm_retired_deleted(pkey, epoch)? {
                         released += 1;
                     }

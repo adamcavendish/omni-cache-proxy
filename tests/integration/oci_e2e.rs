@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 
 use omni_cache_proxy::admin::refresh::ResourceRefreshOutcome;
 use omni_cache_proxy::cache::backend::{InMemoryObjectStore, ObjectStore};
-use omni_cache_proxy::cache::clock::{Clock, MockClock};
+use omni_cache_proxy::cache::clock::MockClock;
 use omni_cache_proxy::config::{Config, OciRouteConfig, RoutesConfig};
 use omni_cache_proxy::server::{RunningReplica, spawn_replica};
 
@@ -366,21 +366,23 @@ fn make_config(upstream_addr: SocketAddr, spool_dir: &Path) -> Config {
 
 async fn run_oci_scenario(store: Arc<dyn ObjectStore>) {
     let (upstream_addr, upstream, upstream_task) = start_mock_upstream().await;
-    let clock: Arc<dyn Clock> = Arc::new(MockClock::new(1_750_000_000));
 
     let spool_a = tempfile::tempdir().unwrap();
     let spool_b = tempfile::tempdir().unwrap();
     let cfg_a = make_config(upstream_addr, spool_a.path());
     let cfg_b = make_config(upstream_addr, spool_b.path());
 
-    let rep_a: RunningReplica =
-        spawn_replica(&cfg_a, Arc::clone(&store), Arc::clone(&clock), vec![])
-            .await
-            .unwrap();
-    let rep_b: RunningReplica =
-        spawn_replica(&cfg_b, Arc::clone(&store), Arc::clone(&clock), vec![])
-            .await
-            .unwrap();
+    let rep_a: RunningReplica = spawn_replica(
+        cfg_a,
+        Arc::clone(&store),
+        MockClock::new(1_750_000_000),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let rep_b: RunningReplica = spawn_replica(cfg_b, store, MockClock::new(1_750_000_000), vec![])
+        .await
+        .unwrap();
 
     let client = aioduct::TokioClient::builder()
         .connect_timeout(Duration::from_secs(5))

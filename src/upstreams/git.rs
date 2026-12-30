@@ -1,10 +1,9 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, watch};
 
 use super::Upstream;
 use super::git_mirror::{Mirror, shareable};
@@ -13,6 +12,7 @@ use crate::cache::CacheKey;
 use crate::cache::engine::{LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
 use crate::config::GitRouteConfig;
+use crate::singleflight::{Flight, Flights};
 use crate::transport::{ApprovedTarget, TargetPolicy};
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, RedirectMode, build_target_policy, find_header, maybe_gunzip,
@@ -121,8 +121,6 @@ pub fn is_valid_upload_pack_refs(body: &[u8]) -> bool {
     head.contains("git-upload-pack") || head.contains("version 2")
 }
 
-type RefsFlightRx = watch::Receiver<Option<Result<RefsFetchOutcome, String>>>;
-
 #[derive(Debug, Clone)]
 struct RefsFetchOutcome {
     status: StatusCode,
@@ -134,15 +132,15 @@ struct RefsFetchOutcome {
 }
 
 pub struct GitAdapter {
-    routes: HashMap<String, GitRouteConfig>,
-    in_flight_refs: Mutex<HashMap<String, RefsFlightRx>>,
+    routes: BTreeMap<String, GitRouteConfig>,
+    in_flight_refs: Flights<String, Result<RefsFetchOutcome, String>>,
 }
 
 impl GitAdapter {
-    pub(crate) fn new(routes: HashMap<String, GitRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(routes: BTreeMap<String, GitRouteConfig>) -> Result<Self, String> {
         Ok(Self {
             routes,
-            in_flight_refs: Mutex::new(HashMap::new()),
+            in_flight_refs: Flights::default(),
         })
     }
 }
@@ -151,7 +149,7 @@ upstream_routes!(GitAdapter, GitRouteConfig);
 
 impl Upstream<'_, GitAdapter> {
     pub fn git_prefix_url(&self, route_id: &str) -> String {
-        format!("{}/git/{route_id}/", self.ctx.public_base_url)
+        format!("{}/git/{route_id}/", self.public_base_url())
     }
 
     /// Main HTTP handler for `/git/<route_id>/<remainder>`.
@@ -253,20 +251,17 @@ impl Upstream<'_, GitAdapter> {
                     Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
                 };
                 let mirror = Mirror {
-                    cache: &self.ctx.cache,
-                    spool: &self.ctx.spool,
-                    metrics: &self.ctx.metrics,
+                    ctx: self.ctx,
                     client: self.client_for(route),
                     policy: &policy,
                     ecosystem: "git",
                     route_id,
                     repo: &repo_path,
                     base: &route.upstream_base_url,
-                    revision: self.ctx.config_revision,
                     ttl: route.metadata_retention_ttl_secs,
                 };
                 let mut response = mirror
-                    .upload(client_headers, req_body, query, |headers, body| async {
+                    .upload(client_headers, req_body, query, async |headers, body| {
                         self.handle_upload_pack_post(route, &repo_path, headers, body, is_private)
                             .await
                     })
@@ -376,7 +371,7 @@ impl Upstream<'_, GitAdapter> {
             ),
         };
 
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
@@ -411,63 +406,44 @@ impl Upstream<'_, GitAdapter> {
         }
 
         let flight_key = format!("{route_id}:{}:{repo_path}", proto.representation());
-        let (is_leader, mut rx, tx_opt) = {
-            let mut guard = self.adapter.in_flight_refs.lock().await;
-            if let Some(existing) = guard.get(&flight_key) {
-                (false, existing.clone(), None)
-            } else {
-                let (tx, rx) = watch::channel(None);
-                guard.insert(flight_key.clone(), rx.clone());
-                (true, rx, Some(tx))
+        let leader = match self.adapter.in_flight_refs.join(flight_key).await {
+            Flight::Leader(leader) => leader,
+            Flight::Follower(result) => {
+                return match result {
+                    Some(Ok(outcome)) => {
+                        if outcome.status != StatusCode::OK {
+                            return ProxyHttpResponse {
+                                status: outcome.status,
+                                headers: HeaderMap::new(),
+                                body: outcome.body,
+                            };
+                        }
+                        self.ctx
+                            .metrics
+                            .cache_served_bytes
+                            .fetch_add(outcome.body.len() as u64, Ordering::Relaxed);
+                        build_refs_response(
+                            &outcome.content_type,
+                            outcome.body,
+                            outcome.etag.as_deref(),
+                            outcome.last_modified.as_deref(),
+                            client_headers,
+                            outcome.cache_status,
+                        )
+                    }
+                    Some(Err(msg)) => text_error(StatusCode::BAD_GATEWAY, &msg),
+                    None => text_error(
+                        StatusCode::BAD_GATEWAY,
+                        "Git info/refs singleflight aborted",
+                    ),
+                };
             }
         };
-
-        if !is_leader {
-            let _ = rx.changed().await;
-            let borrowed = rx.borrow().clone();
-            return match borrowed {
-                Some(Ok(outcome)) => {
-                    if outcome.status != StatusCode::OK {
-                        return ProxyHttpResponse {
-                            status: outcome.status,
-                            headers: HeaderMap::new(),
-                            body: outcome.body,
-                        };
-                    }
-                    self.ctx
-                        .metrics
-                        .cache_served_bytes
-                        .fetch_add(outcome.body.len() as u64, Ordering::Relaxed);
-                    build_refs_response(
-                        &outcome.content_type,
-                        outcome.body,
-                        outcome.etag.as_deref(),
-                        outcome.last_modified.as_deref(),
-                        client_headers,
-                        outcome.cache_status,
-                    )
-                }
-                Some(Err(msg)) => text_error(StatusCode::BAD_GATEWAY, &msg),
-                None => text_error(
-                    StatusCode::BAD_GATEWAY,
-                    "Git info/refs singleflight aborted",
-                ),
-            };
-        }
-
         let result = self
             .fetch_info_refs_from_origin(route, &key, cached.as_ref(), repo_path, proto)
             .await;
 
-        {
-            let mut guard = self.adapter.in_flight_refs.lock().await;
-            guard.remove(&flight_key);
-        }
-        if let Some(tx) = tx_opt {
-            let _ = tx.send(Some(result.clone()));
-        }
-
-        match result {
+        match leader.finish(result) {
             Ok(outcome) => {
                 if outcome.status != StatusCode::OK {
                     let mut headers = HeaderMap::new();
@@ -540,7 +516,7 @@ impl Upstream<'_, GitAdapter> {
         )
         .await?;
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(entry) = cached
@@ -580,18 +556,12 @@ impl Upstream<'_, GitAdapter> {
             }
         }
 
-        let raw_bytes = resp
+        let raw_bytes = response_body
             .bytes()
             .await
             .map_err(|e| format!("failed reading Git info/refs: {e}"))?;
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
         let body = maybe_gunzip(&resp_headers, &raw_bytes)?;
         let content_type = resp_headers
@@ -612,10 +582,7 @@ impl Upstream<'_, GitAdapter> {
         }
 
         if !is_valid_upload_pack_refs(&body) {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return Err("upstream Git info/refs payload is not a valid Smart HTTP pkt-line".into());
         }
 
@@ -662,7 +629,7 @@ impl Upstream<'_, GitAdapter> {
         &self,
         route: &GitRouteConfig,
         repo_path: &str,
-        client_headers: HeaderMap,
+        client_headers: &HeaderMap,
         req_body: Bytes,
         is_private: bool,
     ) -> ProxyHttpResponse {
@@ -730,16 +697,13 @@ impl Upstream<'_, GitAdapter> {
             "origin response"
         );
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let body = resp.bytes().await.unwrap_or_default();
+        let (resp_headers, response_body) = resp.into_parts();
+        let body = response_body.bytes().await.unwrap_or_default();
         self.ctx
             .metrics
             .pass_through
             .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(body.len() as u64);
 
         let mut headers = HeaderMap::new();
         for hdr_name in [http::header::CONTENT_TYPE, http::header::CONTENT_ENCODING] {
@@ -802,16 +766,13 @@ impl Upstream<'_, GitAdapter> {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let body = resp.bytes().await.unwrap_or_default();
+        let (resp_headers, response_body) = resp.into_parts();
+        let body = response_body.bytes().await.unwrap_or_default();
         self.ctx
             .metrics
             .pass_through
             .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(body.len() as u64);
 
         let mut headers = HeaderMap::new();
         if let Some(ct) = resp_headers.get(http::header::CONTENT_TYPE) {
@@ -832,13 +793,13 @@ impl Upstream<'_, GitAdapter> {
         }
     }
 
-    async fn send_get_following_redirects(
-        &self,
-        route: &GitRouteConfig,
+    async fn send_get_following_redirects<'a>(
+        &'a self,
+        route: &'a GitRouteConfig,
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,

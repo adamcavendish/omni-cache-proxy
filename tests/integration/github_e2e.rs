@@ -509,9 +509,9 @@ async fn origin_lfs_private_download(
 async fn spawn_github_replica(
     origin_addr: SocketAddr,
     store: Arc<dyn ObjectStore>,
-    clock: Arc<MockClock>,
+    clock: MockClock,
     spool_dir: &Path,
-    signing_keys: Arc<SigningKeyRing>,
+    signing_keys: SigningKeyRing,
     public_port_override: Option<u16>,
 ) -> RunningReplica {
     let mut github_routes = BTreeMap::new();
@@ -609,7 +609,7 @@ async fn spawn_github_replica(
         scope: AdminScope::ReadOnly,
     }];
 
-    spawn_replica_with_keys(&cfg, store, clock, tokens, signing_keys)
+    spawn_replica_with_keys(cfg, store, clock, tokens, signing_keys)
         .await
         .expect("spawn GitHub replica")
 }
@@ -647,12 +647,12 @@ async fn archive_prefix_preserves_head_and_isolates_private_redirects() {
     let replica = spawn_github_replica(
         web_addr,
         store.clone(),
-        Arc::new(MockClock::new(1_797_600_000)),
+        MockClock::new(1_797_600_000),
         tmp.path(),
-        Arc::new(SigningKeyRing {
+        SigningKeyRing {
             active_kid: "k1".into(),
             keys: BTreeMap::from([("k1".into(), b"github-lfs-key-gen-1".to_vec())]),
-        }),
+        },
         None,
     )
     .await;
@@ -707,27 +707,26 @@ async fn archive_prefix_preserves_head_and_isolates_private_redirects() {
 async fn run_github_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
     let origin = MockGitHubOrigin::start().await;
     let tmp = tempfile::tempdir().unwrap();
-    let clock = Arc::new(MockClock::new(1_797_600_000));
 
     // Key rotation: Replica A signs with k1; Replica B signs with k2 and verifies both k1 & k2.
     let mut keys_a = BTreeMap::new();
     keys_a.insert("k1".into(), b"github-lfs-key-gen-1".to_vec());
-    let ring_a = Arc::new(SigningKeyRing {
+    let ring_a = SigningKeyRing {
         active_kid: "k1".into(),
         keys: keys_a,
-    });
+    };
     let mut keys_b = BTreeMap::new();
     keys_b.insert("k1".into(), b"github-lfs-key-gen-1".to_vec());
     keys_b.insert("k2".into(), b"github-lfs-key-gen-2".to_vec());
-    let ring_b = Arc::new(SigningKeyRing {
+    let ring_b = SigningKeyRing {
         active_kid: "k2".into(),
         keys: keys_b,
-    });
+    };
 
     let replica_a = spawn_github_replica(
         origin.addr,
         Arc::clone(&store),
-        Arc::clone(&clock),
+        MockClock::new(1_797_600_000),
         &tmp.path().join("spool-a"),
         ring_a,
         None,
@@ -736,7 +735,7 @@ async fn run_github_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
     let replica_b = spawn_github_replica(
         origin.addr,
         Arc::clone(&store),
-        Arc::clone(&clock),
+        MockClock::new(1_797_600_000),
         &tmp.path().join("spool-b"),
         ring_b,
         None,

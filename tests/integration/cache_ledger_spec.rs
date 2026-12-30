@@ -44,7 +44,7 @@ fn make_replica(
     clock: Arc<MockClock>,
     max_bytes_per_shard: u64,
     storage_epoch: u64,
-) -> Arc<SharedCache> {
+) -> SharedCache {
     SharedCache::new(
         SharedCacheConfig {
             storage_epoch,
