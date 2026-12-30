@@ -10,7 +10,6 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf};
 use url::Url;
@@ -18,28 +17,9 @@ use url::Url;
 use crate::cache::spool::StagedObject;
 use crate::config::secrets::StorageCredentials;
 use crate::transport::build_upstream_client;
+use crate::{HttpPhase, OmniCacheProxyError};
 
 type HmacSha256 = Hmac<Sha256>;
-
-#[derive(Debug, Error)]
-pub enum S3Error {
-    #[error("invalid S3 endpoint URL: {0}")]
-    InvalidEndpoint(String),
-    #[error("transport setup failed: {0}")]
-    Transport(String),
-    #[error("S3 HTTP call failed: {0}")]
-    Http(#[from] aioduct::Error),
-    #[error("S3 HTTP send failed: {0}")]
-    Send(Box<aioduct::SendError>),
-    #[error("unexpected S3 status {status}: {body}")]
-    Status { status: StatusCode, body: String },
-}
-
-impl From<aioduct::SendError> for S3Error {
-    fn from(err: aioduct::SendError) -> Self {
-        Self::Send(Box::new(err))
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct S3Config {
@@ -55,7 +35,6 @@ pub struct S3Config {
 pub struct S3PutResult {
     pub status: StatusCode,
     pub etag: Option<String>,
-    pub body: Bytes,
 }
 
 #[derive(Debug, Clone)]
@@ -142,15 +121,14 @@ impl From<Bytes> for Payload {
 }
 
 impl S3Client {
-    pub fn new(cfg: S3Config) -> Result<Self, S3Error> {
+    pub fn new(cfg: S3Config) -> Result<Self, OmniCacheProxyError> {
         let endpoint =
-            Url::parse(&cfg.endpoint).map_err(|e| S3Error::InvalidEndpoint(e.to_string()))?;
+            Url::parse(&cfg.endpoint).map_err(|_| OmniCacheProxyError::InvalidEndpoint)?;
         if endpoint.host_str().is_none_or(|h| h.is_empty()) {
-            return Err(S3Error::InvalidEndpoint("missing host".into()));
+            return Err(OmniCacheProxyError::InvalidEndpoint);
         }
         // S3 storage endpoints frequently run on private/loopback networks inside the cluster.
-        let client = build_upstream_client(true, cfg.connect_timeout, cfg.read_timeout)
-            .map_err(|e| S3Error::Transport(e.to_string()))?;
+        let client = build_upstream_client(true, cfg.connect_timeout, cfg.read_timeout)?;
         Ok(Self {
             client,
             endpoint,
@@ -160,18 +138,17 @@ impl S3Client {
         })
     }
 
-    pub async fn ensure_bucket(&self) -> Result<StatusCode, S3Error> {
+    pub async fn ensure_bucket(&self) -> Result<StatusCode, OmniCacheProxyError> {
         let resp = self
             .send_signed(Method::PUT, "", &[], HeaderMap::new(), Bytes::new())
             .await?;
         let status = resp.status();
-        let body = resp.bytes().await?;
         if status.is_success() || status == StatusCode::CONFLICT {
             Ok(status)
         } else {
-            Err(S3Error::Status {
+            Err(OmniCacheProxyError::StorageStatus {
+                operation: "create bucket",
                 status,
-                body: String::from_utf8_lossy(&body).into_owned(),
             })
         }
     }
@@ -182,7 +159,7 @@ impl S3Client {
         body: Bytes,
         if_none_match: Option<&str>,
         if_match: Option<&str>,
-    ) -> Result<S3PutResult, S3Error> {
+    ) -> Result<S3PutResult, OmniCacheProxyError> {
         self.put_payload(key, body.into(), if_none_match, if_match)
             .await
     }
@@ -194,8 +171,8 @@ impl S3Client {
         key: &str,
         prefix: Bytes,
         staged: &StagedObject,
-    ) -> Result<S3PutResult, S3Error> {
-        let io_error = |e: std::io::Error| S3Error::Transport(e.to_string());
+    ) -> Result<S3PutResult, OmniCacheProxyError> {
+        let io_error = |e: std::io::Error| OmniCacheProxyError::io("prepare staged upload", e);
         let mut file = tokio::fs::File::open(staged.path())
             .await
             .map_err(io_error)?;
@@ -212,7 +189,7 @@ impl S3Client {
             hash.update(&buf[..n]);
         }
         if size != staged.size() {
-            return Err(S3Error::Transport("staged object length changed".into()));
+            return Err(OmniCacheProxyError::Integrity("staged file length"));
         }
         file.rewind().await.map_err(io_error)?;
         let body = StagedBody {
@@ -234,18 +211,18 @@ impl S3Client {
         body: Payload,
         if_none_match: Option<&str>,
         if_match: Option<&str>,
-    ) -> Result<S3PutResult, S3Error> {
+    ) -> Result<S3PutResult, OmniCacheProxyError> {
         let mut headers = HeaderMap::new();
         if let Some(val) = if_none_match {
             headers.insert(
                 HeaderName::from_static("if-none-match"),
-                HeaderValue::from_str(val).map_err(|e| S3Error::Transport(e.to_string()))?,
+                HeaderValue::from_str(val).map_err(|_| OmniCacheProxyError::StorageHeader)?,
             );
         }
         if let Some(val) = if_match {
             headers.insert(
                 HeaderName::from_static("if-match"),
-                HeaderValue::from_str(val).map_err(|e| S3Error::Transport(e.to_string()))?,
+                HeaderValue::from_str(val).map_err(|_| OmniCacheProxyError::StorageHeader)?,
             );
         }
         let resp = self
@@ -253,12 +230,14 @@ impl S3Client {
             .await?;
         let status = resp.status();
         let etag = extract_header_str(resp.headers(), "etag");
-        let resp_body = resp.bytes().await?;
-        Ok(S3PutResult {
-            status,
-            etag,
-            body: resp_body,
-        })
+        if status.is_success() {
+            resp.bytes().await.map_err(|e| {
+                OmniCacheProxyError::http(false, HttpPhase::Body, e.is_timeout())
+                    .context("S3 PUT")
+                    .uncertain()
+            })?;
+        }
+        Ok(S3PutResult { status, etag })
     }
 
     pub async fn get_object_raw(
@@ -266,25 +245,25 @@ impl S3Client {
         key: &str,
         range: Option<&str>,
         if_none_match: Option<&str>,
-    ) -> Result<Response, S3Error> {
+    ) -> Result<Response, OmniCacheProxyError> {
         let mut headers = HeaderMap::new();
         if let Some(r) = range {
             headers.insert(
                 HeaderName::from_static("range"),
-                HeaderValue::from_str(r).map_err(|e| S3Error::Transport(e.to_string()))?,
+                HeaderValue::from_str(r).map_err(|_| OmniCacheProxyError::StorageHeader)?,
             );
         }
         if let Some(val) = if_none_match {
             headers.insert(
                 HeaderName::from_static("if-none-match"),
-                HeaderValue::from_str(val).map_err(|e| S3Error::Transport(e.to_string()))?,
+                HeaderValue::from_str(val).map_err(|_| OmniCacheProxyError::StorageHeader)?,
             );
         }
         self.send_signed(Method::GET, key, &[], headers, Bytes::new())
             .await
     }
 
-    pub async fn head_object(&self, key: &str) -> Result<S3HeadResult, S3Error> {
+    pub async fn head_object(&self, key: &str) -> Result<S3HeadResult, OmniCacheProxyError> {
         let resp = self
             .send_signed(Method::HEAD, key, &[], HeaderMap::new(), Bytes::new())
             .await?;
@@ -299,22 +278,29 @@ impl S3Client {
         })
     }
 
-    pub async fn delete_object(&self, key: &str) -> Result<StatusCode, S3Error> {
+    pub async fn delete_object(&self, key: &str) -> Result<StatusCode, OmniCacheProxyError> {
         let resp = self
             .send_signed(Method::DELETE, key, &[], HeaderMap::new(), Bytes::new())
             .await?;
         let status = resp.status();
-        let _ = resp.bytes().await?;
+        let _ = resp.bytes().await.map_err(|e| {
+            OmniCacheProxyError::http(false, HttpPhase::Body, e.is_timeout()).context("S3")
+        })?;
         Ok(status)
     }
 
-    pub async fn list_objects_v2(&self, prefix: &str) -> Result<(StatusCode, Bytes), S3Error> {
+    pub async fn list_objects_v2(
+        &self,
+        prefix: &str,
+    ) -> Result<(StatusCode, Bytes), OmniCacheProxyError> {
         let query = vec![("list-type", "2"), ("prefix", prefix)];
         let resp = self
             .send_signed(Method::GET, "", &query, HeaderMap::new(), Bytes::new())
             .await?;
         let status = resp.status();
-        let body = resp.bytes().await?;
+        let body = resp.bytes().await.map_err(|e| {
+            OmniCacheProxyError::http(false, HttpPhase::Body, e.is_timeout()).context("S3")
+        })?;
         Ok((status, body))
     }
 
@@ -325,7 +311,7 @@ impl S3Client {
         query: &[(&str, &str)],
         extra_headers: HeaderMap,
         body: impl Into<Payload>,
-    ) -> Result<Response, S3Error> {
+    ) -> Result<Response, OmniCacheProxyError> {
         let now = OffsetDateTime::now_utc();
         let amz_date = format!(
             "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
@@ -409,22 +395,24 @@ impl S3Client {
             url_str.push_str(&canonical_query);
         }
 
+        let writing = method == Method::PUT;
         let mut req = self
             .client
-            .request(method, &url_str)?
+            .request(method, &url_str)
+            .map_err(|_| OmniCacheProxyError::http(false, HttpPhase::Build, false).context("S3"))?
             .header(
                 HeaderName::from_static("x-amz-content-sha256"),
                 HeaderValue::from_str(&payload_hash)
-                    .map_err(|e| S3Error::Transport(e.to_string()))?,
+                    .map_err(|_| OmniCacheProxyError::StorageHeader)?,
             )
             .header(
                 HeaderName::from_static("x-amz-date"),
-                HeaderValue::from_str(&amz_date).map_err(|e| S3Error::Transport(e.to_string()))?,
+                HeaderValue::from_str(&amz_date).map_err(|_| OmniCacheProxyError::StorageHeader)?,
             )
             .header(
                 http::header::AUTHORIZATION,
                 HeaderValue::from_str(&authorization)
-                    .map_err(|e| S3Error::Transport(e.to_string()))?,
+                    .map_err(|_| OmniCacheProxyError::StorageHeader)?,
             );
 
         for (name, val) in extra_headers {
@@ -438,7 +426,11 @@ impl S3Client {
             Payload::Streaming { body, .. } => req.body_stream(body),
         };
 
-        Ok(req.send().await?)
+        req.send().await.map_err(|e| {
+            let err =
+                OmniCacheProxyError::http(false, HttpPhase::Request, e.is_timeout()).context("S3");
+            if writing { err.uncertain() } else { err }
+        })
     }
 }
 

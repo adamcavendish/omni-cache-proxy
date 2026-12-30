@@ -17,6 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
+use crate::OmniCacheProxyError;
 use crate::cache::CacheKey;
 use crate::cache::engine::{FillOutcome, SharedCache};
 use crate::cache::ledger::{ObjectEnvelopeMeta, ValidatorSummary};
@@ -31,17 +32,15 @@ const STAGE_QUEUE: usize = 8;
 const READER_TIMEOUT: Duration = Duration::from_millis(250);
 const RECONNECT: Duration = Duration::from_secs(2);
 
-pub(super) async fn begin(spool: &SpoolManager, length: Option<u64>) -> Option<SpoolWriter> {
+pub(super) async fn begin(
+    spool: &SpoolManager,
+    length: Option<u64>,
+) -> Result<SpoolWriter, OmniCacheProxyError> {
     let open = tokio::task::spawn_blocking(spool.prepare(length));
-    let writer = timeout(STAGE_TIMEOUT, open)
+    timeout(STAGE_TIMEOUT, open)
         .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(Result::ok);
-    if writer.is_none() {
-        tracing::debug!("PyPI staging unavailable");
-    }
-    writer
+        .map_err(|_| OmniCacheProxyError::TaskTimeout("open PyPI spool"))?
+        .map_err(|_| OmniCacheProxyError::WorkerStopped("open PyPI spool"))?
 }
 
 pub(super) fn response(
@@ -68,20 +67,20 @@ struct Origin {
 }
 
 impl Origin {
-    fn failed(&self) -> io::Error {
+    fn failed(&self, error: OmniCacheProxyError) -> OmniCacheProxyError {
         self.body
             .metrics
             .integrity_failures
             .fetch_add(1, Ordering::Relaxed);
-        io::Error::other("incomplete or invalid PyPI download")
+        error
     }
 
-    async fn next(mut self) -> io::Result<Option<(Bytes, Self)>> {
+    async fn next(mut self) -> Result<Option<(Bytes, Self)>, OmniCacheProxyError> {
         if self.done {
             return Ok(None);
         }
         while let Some(frame) = self.body.frame().await {
-            let Ok(mut data) = frame.map_err(|_| self.failed())?.into_data() else {
+            let Ok(mut data) = frame.map_err(|e| self.failed(e))?.into_data() else {
                 continue;
             };
             if data.is_empty() {
@@ -89,8 +88,14 @@ impl Origin {
             }
             let len = data.len() as u64;
             self.received += len;
-            if self.length.is_some_and(|n| self.received > n) {
-                return Err(self.failed());
+            if let Some(expected) = self.length
+                && self.received > expected
+            {
+                return Err(self.failed(OmniCacheProxyError::LengthMismatch {
+                    resource: "PyPI download",
+                    expected,
+                    actual: self.received,
+                }));
             }
             if self.expected.is_some() {
                 self.hash.update(&data);
@@ -111,12 +116,18 @@ impl Origin {
                 return Ok(Some((data, self)));
             }
         }
-        if self.length.is_some_and(|n| self.received != n) {
-            return Err(self.failed());
+        if let Some(expected) = self.length
+            && self.received != expected
+        {
+            return Err(self.failed(OmniCacheProxyError::LengthMismatch {
+                resource: "PyPI download",
+                expected,
+                actual: self.received,
+            }));
         }
         if let Some(expected) = &self.expected {
             if !expected.eq_ignore_ascii_case(&hex::encode(self.hash.finalize_reset())) {
-                return Err(self.failed());
+                return Err(self.failed(OmniCacheProxyError::Integrity("PyPI SHA-256")));
             }
             self.body
                 .metrics
@@ -131,7 +142,7 @@ impl Origin {
 pub(super) fn verified(
     upstream: UpstreamResponse<'_>,
     expected: Option<String>,
-) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static + use<> {
+) -> impl Stream<Item = Result<Bytes, OmniCacheProxyError>> + Send + 'static + use<> {
     let origin = Origin {
         length: upstream.content_length(),
         body: upstream.into_download(),
@@ -252,7 +263,7 @@ struct Reader {
 }
 
 impl Reader {
-    async fn next(mut self) -> io::Result<Option<(Bytes, Self)>> {
+    async fn next(mut self) -> Result<Option<(Bytes, Self)>, OmniCacheProxyError> {
         loop {
             if self.pending.is_none() {
                 self.pending = self.live.recv().await;
@@ -262,16 +273,26 @@ impl Reader {
                 None => self
                     .completion
                     .borrow()
-                    .ok_or_else(|| io::Error::other("PyPI transfer interrupted"))?,
+                    .ok_or(OmniCacheProxyError::ReadCancelled)?,
             };
             if self.offset < end {
-                if self.replay.is_none() {
-                    let mut file = tokio::fs::File::open(self.file.path()).await?;
-                    file.seek(io::SeekFrom::Start(self.offset)).await?;
-                    self.replay = Some(file);
-                }
+                let replay = match &mut self.replay {
+                    Some(file) => file,
+                    None => {
+                        let mut file = tokio::fs::File::open(self.file.path())
+                            .await
+                            .map_err(|e| OmniCacheProxyError::io("open PyPI replay", e))?;
+                        file.seek(io::SeekFrom::Start(self.offset))
+                            .await
+                            .map_err(|e| OmniCacheProxyError::io("seek PyPI replay", e))?;
+                        self.replay.insert(file)
+                    }
+                };
                 let mut bytes = vec![0; (end - self.offset).min(CHUNK as u64) as usize];
-                self.replay.as_mut().unwrap().read_exact(&mut bytes).await?;
+                replay
+                    .read_exact(&mut bytes)
+                    .await
+                    .map_err(|e| OmniCacheProxyError::io("read PyPI replay", e))?;
                 self.offset += bytes.len() as u64;
                 return Ok(Some((bytes.into(), self)));
             }
@@ -292,7 +313,7 @@ impl Reader {
 struct Staging {
     queue: mpsc::Sender<Bytes>,
     written: watch::Receiver<u64>,
-    worker: tokio::task::JoinHandle<Option<SpoolWriter>>,
+    worker: tokio::task::JoinHandle<Result<SpoolWriter, OmniCacheProxyError>>,
 }
 
 impl Staging {
@@ -305,19 +326,19 @@ impl Staging {
             while rx.recv_many(&mut batch, STAGE_QUEUE).await != 0 {
                 let write = tokio::task::spawn_blocking(move || {
                     for bytes in batch.drain(..) {
-                        writer.write_chunk(&bytes).ok()?;
+                        writer.write_chunk(&bytes)?;
                         offset += bytes.len() as u64;
                     }
-                    Some((writer, batch, offset))
+                    Ok::<_, OmniCacheProxyError>((writer, batch, offset))
                 });
-                let Ok(Some(result)) = write.await else {
-                    tracing::debug!("PyPI staging write failed or exceeded quota");
-                    return None;
-                };
-                (writer, batch, offset) = result;
-                progress.send(offset).ok()?;
+                (writer, batch, offset) = write
+                    .await
+                    .map_err(|_| OmniCacheProxyError::WorkerStopped("write PyPI spool"))??;
+                progress
+                    .send(offset)
+                    .map_err(|_| OmniCacheProxyError::ReadCancelled)?;
             }
-            Some(writer)
+            Ok(writer)
         });
         Self {
             queue,
@@ -333,10 +354,13 @@ impl Staging {
         )
     }
 
-    async fn finish(self) -> Option<SpoolWriter> {
+    async fn finish(self) -> Result<SpoolWriter, OmniCacheProxyError> {
         drop(self.queue);
         // Keep the progress receiver alive until the last queued write.
-        let result = self.worker.await.ok()?;
+        let result = self
+            .worker
+            .await
+            .map_err(|_| OmniCacheProxyError::WorkerStopped("finish PyPI spool"))?;
         drop(self.written);
         result
     }
@@ -455,7 +479,7 @@ impl Leader {
     pub(super) fn start(
         self,
         headers: HeaderMap,
-        stream: impl Stream<Item = io::Result<Bytes>> + Send + 'static,
+        stream: impl Stream<Item = Result<Bytes, OmniCacheProxyError>> + Send + 'static,
         writer: SpoolWriter,
         publication: Publication,
     ) -> Response {
@@ -499,7 +523,7 @@ impl Leader {
             if let (Some(mut leader), Some(stage)) = (leader, staging) {
                 // Readers have already received EOF. Finish the spool before
                 // allowing any late arrivals to replay the complete file.
-                let Ok(Some(writer)) = timeout(Duration::from_secs(5), stage.finish()).await else {
+                let Ok(Ok(writer)) = timeout(Duration::from_secs(5), stage.finish()).await else {
                     tracing::debug!("PyPI staging did not complete");
                     return;
                 };
@@ -644,7 +668,10 @@ mod tests {
     async fn exhausted_quota_preserves_the_prefix_and_forwards_the_rest() {
         let tmp = tempfile::tempdir().unwrap();
         let spool = SpoolManager::new(tmp.path().to_owned(), 32, 5).unwrap();
-        assert!(begin(&spool, Some(33)).await.is_none());
+        assert!(matches!(
+            begin(&spool, Some(33)).await,
+            Err(OmniCacheProxyError::ObjectTooLarge { limit: 32 })
+        ));
         let writer = spool.begin(None).unwrap();
         let mut transfer = Transfer::new(HeaderMap::new(), &writer);
         let mut staging = Some(Staging::new(writer));

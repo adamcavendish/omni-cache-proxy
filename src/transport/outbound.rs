@@ -18,9 +18,10 @@ use http::{HeaderMap, Method, header};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 
-use super::{ApprovedTarget, TransportError, build_client, ssrf::SsrfGuardedResolver};
+use super::{ApprovedTarget, build_client, ssrf::SsrfGuardedResolver};
 use crate::config::{Config, ProxyRules, secrets::load_secret_env_or_file};
 use crate::metrics::{ProxyMetrics, TransferCounters};
+use crate::{HttpPhase, OmniCacheProxyError};
 
 fn record_failure(metrics: &TransferCounters, timeout: bool) {
     metrics.outbound_proxy_errors.fetch_add(1, Relaxed);
@@ -42,7 +43,7 @@ pub(crate) type DownloadBody = MeteredBody<Arc<TransferCounters>>;
 
 impl<M: Borrow<TransferCounters> + Unpin> Body for MeteredBody<M> {
     type Data = Bytes;
-    type Error = aioduct::Error;
+    type Error = OmniCacheProxyError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -50,8 +51,14 @@ impl<M: Borrow<TransferCounters> + Unpin> Body for MeteredBody<M> {
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let frame = Pin::new(&mut self.inner).poll_frame(cx);
         let metrics = self.metrics.borrow();
-        match &frame {
-            Poll::Ready(Some(Ok(frame))) => {
+        frame.map(|frame| {
+            frame.map(|result| {
+                let frame = result.map_err(|e| {
+                    if self.proxied {
+                        record_failure(metrics, e.is_timeout());
+                    }
+                    OmniCacheProxyError::http(self.proxied, HttpPhase::Body, e.is_timeout())
+                })?;
                 if let Some(chunk) = frame.data_ref() {
                     let count = chunk.len() as u64;
                     if self.proxied {
@@ -61,11 +68,9 @@ impl<M: Borrow<TransferCounters> + Unpin> Body for MeteredBody<M> {
                         metrics.origin_body_bytes.fetch_add(count, Relaxed);
                     }
                 }
-            }
-            Poll::Ready(Some(Err(e))) if self.proxied => record_failure(metrics, e.is_timeout()),
-            _ => {}
-        }
-        frame
+                Ok(frame)
+            })
+        })
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -93,7 +98,7 @@ impl std::ops::Deref for UpstreamResponse<'_> {
 }
 
 impl MeteredBody<&TransferCounters> {
-    pub(crate) async fn bytes(self) -> Result<Bytes, aioduct::Error> {
+    pub(crate) async fn bytes(self) -> Result<Bytes, OmniCacheProxyError> {
         Ok(self.collect().await?.to_bytes())
     }
 }
@@ -123,9 +128,13 @@ impl<'a> UpstreamResponse<'a> {
         }
     }
 
-    pub(crate) async fn bytes(self) -> Result<Bytes, aioduct::Error> {
+    pub(crate) async fn bytes(self) -> Result<Bytes, OmniCacheProxyError> {
         if !self.proxied {
-            return self.response.bytes().await;
+            return self
+                .response
+                .bytes()
+                .await
+                .map_err(|e| OmniCacheProxyError::http(false, HttpPhase::Body, e.is_timeout()));
         }
         self.into_body().bytes().await
     }
@@ -146,7 +155,13 @@ impl Resolve for ProxyResolver {
         port: u16,
     ) -> Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
         let addresses = self.resolve_all(host, port);
-        Box::pin(async move { Ok(addresses.await?[0]) })
+        Box::pin(async move {
+            addresses
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
+        })
     }
 
     fn resolve_all(
@@ -198,26 +213,32 @@ pub(crate) struct Outbound {
 }
 
 impl Outbound {
-    pub(crate) fn load(cfg: &Config) -> Result<Self, String> {
+    pub(crate) fn load(cfg: &Config) -> Result<Self, OmniCacheProxyError> {
         Self::with_timeouts(cfg, [30, 60, 120])
     }
 
-    fn with_timeouts(cfg: &Config, [short, medium, long]: [u64; 3]) -> Result<Self, String> {
-        let rules = cfg
-            .transport
-            .rules(&cfg.proxies)
-            .map_err(|e| e.to_string())?;
+    fn with_timeouts(
+        cfg: &Config,
+        [short, medium, long]: [u64; 3],
+    ) -> Result<Self, OmniCacheProxyError> {
+        let rules = cfg.transport.rules(&cfg.proxies)?;
         let mut proxies = BTreeMap::new();
         for (name, definition) in &cfg.proxies {
-            let url = definition.endpoint(name).map_err(|e| e.to_string())?;
+            let url = definition.endpoint(name)?;
             let mut config = match url.scheme() {
                 "https" => ProxyConfig::https(url.as_str()),
                 _ => ProxyConfig::http(url.as_str()),
             }
-            .map_err(|_| format!("invalid endpoint for proxy {name}"))?;
+            .map_err(|_| {
+                OmniCacheProxyError::config(
+                    format!("proxies.{name}.url"),
+                    "is not a valid proxy endpoint",
+                )
+            })?;
             if let Some(env) = &definition.basic_auth_env {
-                let secret = load_secret_env_or_file(env)?
-                    .ok_or_else(|| format!("missing credentials for proxy {name}"))?;
+                let secret = load_secret_env_or_file(env)?.ok_or_else(|| {
+                    OmniCacheProxyError::config(format!("proxies.{name}"), "requires credentials")
+                })?;
                 let (user, password) = secret
                     .expose()
                     .split_once(':')
@@ -227,7 +248,10 @@ impl Outbound {
                             && !secret.expose().chars().any(char::is_control)
                     })
                     .ok_or_else(|| {
-                        format!("invalid credentials for proxy {name}, expected user:password")
+                        OmniCacheProxyError::config(
+                            format!("proxies.{name}"),
+                            "requires user:password credentials",
+                        )
                     })?;
                 config = config.basic_auth(user, password);
             }
@@ -271,7 +295,10 @@ impl Outbound {
     }
 }
 
-fn build_pool(proxies: &BTreeMap<String, Proxy>, read_secs: u64) -> Result<Pool, String> {
+fn build_pool(
+    proxies: &BTreeMap<String, Proxy>,
+    read_secs: u64,
+) -> Result<Pool, OmniCacheProxyError> {
     let mut clients = BTreeMap::new();
     for (name, proxy) in std::iter::once(("direct", None)).chain(
         proxies
@@ -285,7 +312,6 @@ fn build_pool(proxies: &BTreeMap<String, Proxy>, read_secs: u64) -> Result<Pool,
                 Duration::from_secs(read_secs),
                 proxy,
             )
-            .map_err(|_| format!("cannot build transport for {name}"))
         };
         clients.insert(
             name.to_owned(),
@@ -318,9 +344,12 @@ impl<'a> RouteClient<'a> {
         method: Method,
         mut headers: HeaderMap,
         body: Option<Bytes>,
-    ) -> Result<UpstreamResponse<'a>, TransportError> {
+    ) -> Result<UpstreamResponse<'a>, OmniCacheProxyError> {
         let name = self.rules.select(self.choice, &target.url);
-        let pair = self.clients.get(name).ok_or(TransportError::MissingProxy)?;
+        let pair = self
+            .clients
+            .get(name)
+            .ok_or(OmniCacheProxyError::MissingProxy)?;
         let client = if self.private {
             &pair.private
         } else {
@@ -329,7 +358,8 @@ impl<'a> RouteClient<'a> {
         // Only the proxy's CONNECT handshake may carry proxy credentials.
         headers.remove(header::PROXY_AUTHORIZATION);
         let mut request = client
-            .request(method, target.url.as_str())?
+            .request(method, target.url.as_str())
+            .map_err(|_| OmniCacheProxyError::http(name != "direct", HttpPhase::Build, false))?
             .force_addr(target.peer_addr)
             .headers(headers);
         if let Some(body) = body {
@@ -337,7 +367,9 @@ impl<'a> RouteClient<'a> {
         }
         if name == "direct" {
             return Ok(UpstreamResponse {
-                response: request.send().await?,
+                response: request.send().await.map_err(|e| {
+                    OmniCacheProxyError::http(false, HttpPhase::Request, e.is_timeout())
+                })?,
                 metrics: self.metrics,
                 proxied: false,
             });
@@ -346,12 +378,7 @@ impl<'a> RouteClient<'a> {
         metrics.outbound_proxy_requests.fetch_add(1, Relaxed);
         let response = request.send().await.map_err(|e| {
             record_failure(&metrics.transfer, e.is_timeout());
-            // Do not expose the URL, proxy response or credentials to the caller.
-            if e.is_timeout() {
-                TransportError::ProxyTimeout
-            } else {
-                TransportError::ProxyRequest
-            }
+            OmniCacheProxyError::http(true, HttpPhase::Request, e.is_timeout())
         })?;
         Ok(UpstreamResponse {
             response,

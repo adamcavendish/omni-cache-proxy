@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use omni_cache_proxy::OmniCacheProxyError;
 use omni_cache_proxy::cache::backend::RustFsObjectStore;
 use omni_cache_proxy::cache::clock::SystemClock;
 use omni_cache_proxy::cache::engine::SharedCache;
@@ -102,7 +103,16 @@ async fn periodic_gc(cache: &SharedCache, interval_secs: u64) -> ! {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+async fn run() -> Result<(), OmniCacheProxyError> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .json()
@@ -135,10 +145,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let client = aioduct::TokioClient::builder()
                 .connect_timeout(timeout)
                 .read_timeout(timeout)
-                .build()?;
-            let resp = client.get(&url)?.send().await?;
+                .build()
+                .map_err(|_| OmniCacheProxyError::HttpClient)?;
+            let resp = client
+                .get(&url)
+                .map_err(|_| OmniCacheProxyError::InvalidUrl)?
+                .send()
+                .await
+                .map_err(|e| OmniCacheProxyError::Http {
+                    proxied: false,
+                    phase: omni_cache_proxy::HttpPhase::Request,
+                    timeout: e.is_timeout(),
+                })?;
             if resp.status() != http::StatusCode::OK {
-                return Err(format!("healthcheck `{url}` returned HTTP {}", resp.status()).into());
+                return Err(OmniCacheProxyError::Healthcheck(resp.status()));
             }
             println!("ok: {url}");
         }
@@ -146,10 +166,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cfg = Config::from_toml_file(&config)?;
             let strict_secrets = env_flag("OCP_STRICT_SECRETS");
 
-            let access_key = load_secret_env_or_file("OCP_S3_ACCESS_KEY")?
-                .ok_or("OCP_S3_ACCESS_KEY or OCP_S3_ACCESS_KEY_FILE is required")?;
-            let secret_key = load_secret_env_or_file("OCP_S3_SECRET_KEY")?
-                .ok_or("OCP_S3_SECRET_KEY or OCP_S3_SECRET_KEY_FILE is required")?;
+            let access_key = load_secret_env_or_file("OCP_S3_ACCESS_KEY")?.ok_or(
+                OmniCacheProxyError::MissingSecret {
+                    variable: "OCP_S3_ACCESS_KEY",
+                },
+            )?;
+            let secret_key = load_secret_env_or_file("OCP_S3_SECRET_KEY")?.ok_or(
+                OmniCacheProxyError::MissingSecret {
+                    variable: "OCP_S3_SECRET_KEY",
+                },
+            )?;
 
             let s3 = S3Client::new(S3Config {
                 endpoint: cfg.storage.endpoint.clone(),
@@ -162,7 +188,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 connect_timeout: Duration::from_secs(5),
                 read_timeout: Duration::from_secs(30),
             })?;
-            let _ = s3.ensure_bucket().await;
+            if let Err(error) = s3.ensure_bucket().await {
+                tracing::warn!(%error, "bucket creation failed, continuing with storage checks");
+            }
 
             let mut tokens = Vec::new();
             if let Some(read_tok) = load_secret_env_or_file("OCP_ADMIN_READ_TOKEN")? {
@@ -194,10 +222,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(sec) => sec.expose().as_bytes().to_vec(),
                 None => {
                     if strict_secrets {
-                        return Err(
-                            "OCP_SIGNING_KEY or OCP_SIGNING_KEY_FILE is required when OCP_STRICT_SECRETS=1"
-                                .into(),
-                        );
+                        return Err(OmniCacheProxyError::MissingSecret {
+                            variable: "OCP_SIGNING_KEY",
+                        });
                     }
                     tracing::warn!(
                         active_kid = %active_kid,

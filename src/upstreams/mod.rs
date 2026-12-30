@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::cache::{engine::SharedCache, spool::SpoolManager};
+use crate::cache::{CacheKey, engine::SharedCache, ledger::PublishedEntry, spool::SpoolManager};
 use crate::config::secrets::SigningKeyRing;
 use crate::metrics::ProxyMetrics;
 use crate::transport::{Outbound, ReadTimeout};
@@ -31,6 +31,18 @@ pub struct Upstream<'a, A> {
 }
 
 impl<'a, A> Upstream<'a, A> {
+    /// Use only for requests that can still be served from the origin.
+    /// Publication always rereads the ledger, even after a failed lookup.
+    async fn lookup_for_forwarding(&self, key: &CacheKey) -> Option<PublishedEntry> {
+        match self.ctx.cache.lookup(key).await {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::debug!(%error, "cache unavailable, forward to origin");
+                None
+            }
+        }
+    }
+
     /// The configured public URL without trailing slashes, for constructing client links.
     pub fn public_base_url(&self) -> &'a str {
         self.ctx.public_base_url.trim_end_matches('/')

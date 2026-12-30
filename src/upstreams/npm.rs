@@ -4,15 +4,15 @@ use std::sync::atomic::Ordering;
 use base64::Engine as _;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 use sha2::{Digest, Sha256, Sha512};
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::NpmRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
@@ -107,27 +107,27 @@ pub enum NpmSurface {
 /// Handles both encoded (`@scope%2fpkg`) and unencoded (`@scope/pkg`) scoped package names,
 /// as well as rewritten tarball paths (`tarballs/<pkg>/-/<file>.tgz`) and direct tarball paths
 /// (`<pkg>/-/<file>.tgz`).
-pub fn parse_npm_path(remainder: &str) -> Result<NpmSurface, String> {
+pub fn parse_npm_path(remainder: &str) -> Result<NpmSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty npm registry path".into());
+        return Err(OmniCacheProxyError::InvalidPath("npm"));
     }
     if trimmed.contains('\\') || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("invalid control or backslash character in npm path".into());
+        return Err(OmniCacheProxyError::InvalidPath("npm"));
     }
 
     if let Some(spec) = trimmed.strip_prefix("-/npm/v1/attestations/") {
         if remainder != trimmed {
-            return Err("invalid npm attestation path".into());
+            return Err(OmniCacheProxyError::InvalidPath("npm"));
         }
         let (name, version) = spec
             .rsplit_once('@')
-            .ok_or("missing npm attestation version")?;
+            .ok_or(OmniCacheProxyError::InvalidPath("npm"))?;
         return Ok(NpmSurface::Attestations {
             package: normalize_npm_package_name(name)?,
             version: version
                 .parse()
-                .map_err(|_| "invalid npm attestation version")?,
+                .map_err(|_| OmniCacheProxyError::InvalidPath("npm"))?,
         });
     }
 
@@ -143,9 +143,9 @@ pub fn parse_npm_path(remainder: &str) -> Result<NpmSurface, String> {
     Ok(NpmSurface::Packument { package })
 }
 
-fn parse_tarball_subpath(subpath: &str) -> Result<NpmSurface, String> {
+fn parse_tarball_subpath(subpath: &str) -> Result<NpmSurface, OmniCacheProxyError> {
     let Some((raw_pkg, filename)) = subpath.split_once("/-/") else {
-        return Err("invalid npm tarball path (expected <pkg>/-/<file>)".into());
+        return Err(OmniCacheProxyError::InvalidPath("npm"));
     };
     let package = normalize_npm_package_name(raw_pkg)?;
     validate_tarball_filename(filename)?;
@@ -156,26 +156,26 @@ fn parse_tarball_subpath(subpath: &str) -> Result<NpmSurface, String> {
 }
 
 /// Normalizes an npm package name (`pkg`, `@scope/pkg`, `@scope%2fpkg`, `@scope%2Fpkg`).
-pub fn normalize_npm_package_name(raw: &str) -> Result<String, String> {
+pub fn normalize_npm_package_name(raw: &str) -> Result<String, OmniCacheProxyError> {
     let decoded = raw.replace("%2f", "/").replace("%2F", "/");
     if decoded.is_empty()
         || decoded.contains("..")
         || decoded.contains('?')
         || decoded.contains('#')
     {
-        return Err(format!("invalid npm package name `{raw}`"));
+        return Err(OmniCacheProxyError::InvalidPath("npm"));
     }
     if let Some(rest) = decoded.strip_prefix('@') {
         let Some((scope, name)) = rest.split_once('/') else {
-            return Err(format!("invalid scoped npm package name `{raw}`"));
+            return Err(OmniCacheProxyError::InvalidPath("npm"));
         };
         if !is_valid_npm_segment(scope) || !is_valid_npm_segment(name) || name.contains('/') {
-            return Err(format!("invalid scoped npm package name `{raw}`"));
+            return Err(OmniCacheProxyError::InvalidPath("npm"));
         }
         Ok(format!("@{scope}/{name}"))
     } else {
         if decoded.contains('/') || !is_valid_npm_segment(&decoded) {
-            return Err(format!("invalid npm package name `{raw}`"));
+            return Err(OmniCacheProxyError::InvalidPath("npm"));
         }
         Ok(decoded)
     }
@@ -192,7 +192,7 @@ fn is_valid_npm_segment(seg: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
 }
 
-fn validate_tarball_filename(filename: &str) -> Result<(), String> {
+fn validate_tarball_filename(filename: &str) -> Result<(), OmniCacheProxyError> {
     if filename.is_empty()
         || filename.contains('/')
         || filename.contains("..")
@@ -200,7 +200,7 @@ fn validate_tarball_filename(filename: &str) -> Result<(), String> {
         || filename.contains('#')
         || !filename.ends_with(".tgz")
     {
-        return Err(format!("invalid npm tarball filename `{filename}`"));
+        return Err(OmniCacheProxyError::InvalidPath("npm"));
     }
     Ok(())
 }
@@ -222,8 +222,6 @@ struct TrustedTarballSpec {
     digest_tag: String,
 }
 
-type PackumentResult = Result<PackumentFetchOutcome, String>;
-
 #[derive(Debug, Clone)]
 enum PackumentFetchOutcome {
     Ready {
@@ -234,32 +232,11 @@ enum PackumentFetchOutcome {
     RegistryError(ProxyHttpResponse),
 }
 
-#[derive(Debug)]
-enum TarballLookupError {
+enum TarballLookup {
+    Found(TrustedTarballSpec),
     Missing,
     Registry(StatusCode, Option<HeaderValue>),
-    InvalidMetadata,
 }
-
-impl TarballLookupError {
-    fn into_response(self) -> ProxyHttpResponse {
-        match self {
-            Self::Missing => text_error(StatusCode::NOT_FOUND, "tarball not found in npm metadata"),
-            Self::Registry(status, retry_after) => {
-                let mut response = text_error(status, "upstream npm metadata lookup failed");
-                if let Some(delay) = retry_after {
-                    response.headers.insert(http::header::RETRY_AFTER, delay);
-                }
-                response
-            }
-            Self::InvalidMetadata => text_error(
-                StatusCode::BAD_GATEWAY,
-                "could not obtain trusted npm metadata",
-            ),
-        }
-    }
-}
-
 fn retry_after(headers: &HeaderMap) -> Option<HeaderValue> {
     let value = headers.get(http::header::RETRY_AFTER)?;
     let text = value.to_str().ok()?;
@@ -300,11 +277,13 @@ fn registry_response_headers(upstream: &HeaderMap, private: bool) -> HeaderMap {
 
 pub struct NpmAdapter {
     routes: BTreeMap<String, NpmRouteConfig>,
-    in_flight_packuments: Flights<String, PackumentResult>,
+    in_flight_packuments: Flights<String, Result<PackumentFetchOutcome, OmniCacheProxyError>>,
 }
 
 impl NpmAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, NpmRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, NpmRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_packuments: Flights::default(),
@@ -436,7 +415,7 @@ impl Upstream<'_, NpmAdapter> {
                 return ResourceRefreshResult {
                     resource: raw_package.to_owned(),
                     outcome: ResourceRefreshOutcome::Failed,
-                    detail: Some(msg),
+                    detail: Some(msg.to_string()),
                 };
             }
         };
@@ -501,10 +480,7 @@ impl Upstream<'_, NpmAdapter> {
     ) -> ProxyHttpResponse {
         let key = packument_cache_key(route_id, package, variant);
         let now = self.ctx.cache.clock().now_secs();
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         if !force_origin
             && let Some(ref entry) = cached
@@ -514,7 +490,7 @@ impl Upstream<'_, NpmAdapter> {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
             && let Ok((rewritten, downstream_etag)) =
                 self.rewrite_packument(route_id, package, &opened.body)
         {
@@ -537,7 +513,7 @@ impl Upstream<'_, NpmAdapter> {
                 leader.finish(result)
             }
             Flight::Follower(result) => {
-                result.unwrap_or_else(|| Err("packument singleflight aborted".into()))
+                result.unwrap_or_else(|| Err(OmniCacheProxyError::ReadCancelled))
             }
         };
         match result {
@@ -568,7 +544,7 @@ impl Upstream<'_, NpmAdapter> {
         cached: Option<&crate::cache::ledger::PublishedEntry>,
         package: &str,
         variant: PackumentVariant,
-    ) -> Result<PackumentFetchOutcome, String> {
+    ) -> Result<PackumentFetchOutcome, OmniCacheProxyError> {
         let upstream_url = format!(
             "{}/{}",
             route.upstream_registry_url.trim_end_matches('/'),
@@ -631,7 +607,7 @@ impl Upstream<'_, NpmAdapter> {
                 .revise_revalidated(key, entry, validator)
                 .await;
 
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(key, entry).await {
                 return Ok(PackumentFetchOutcome::Ready {
                     raw_body: opened.body,
                     last_modified: entry.validator.last_modified.clone(),
@@ -640,10 +616,7 @@ impl Upstream<'_, NpmAdapter> {
             }
         }
 
-        let raw_bytes = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading npm packument: {e}"))?;
+        let raw_bytes = response_body.bytes().await?;
         self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
         if status != StatusCode::OK {
@@ -657,10 +630,10 @@ impl Upstream<'_, NpmAdapter> {
         let decoded = maybe_gunzip(&resp_headers, &raw_bytes)?;
         // Validate that the packument is a valid JSON object before caching.
         let parsed: serde_json::Value = serde_json::from_slice(&decoded)
-            .map_err(|e| format!("upstream npm packument is not valid JSON: {e}"))?;
+            .map_err(|_| OmniCacheProxyError::InvalidMetadata("npm packument"))?;
         if !parsed.is_object() {
             self.ctx.metrics.record_integrity_failure();
-            return Err("upstream npm packument must be a JSON object".into());
+            return Err(OmniCacheProxyError::InvalidMetadata("npm packument"));
         }
 
         let validator = extract_validator_summary(&resp_headers);
@@ -716,15 +689,15 @@ impl Upstream<'_, NpmAdapter> {
         route: &NpmRouteConfig,
         package: &str,
         filename: &str,
-    ) -> Result<TrustedTarballSpec, TarballLookupError> {
+    ) -> Result<TarballLookup, OmniCacheProxyError> {
         // 1. Try cached Corgi or Full packuments first.
         for variant in [PackumentVariant::Corgi, PackumentVariant::Full] {
             let key = packument_cache_key(route_id, package, variant);
-            if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
-                && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
-                && let Ok(spec) = extract_tarball_spec(&opened.body, filename)
+            if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
+                && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await
+                && let Ok(Some(spec)) = extract_tarball_spec(&opened.body, filename)
             {
-                return Ok(spec);
+                return Ok(TarballLookup::Found(spec));
             }
         }
 
@@ -732,21 +705,23 @@ impl Upstream<'_, NpmAdapter> {
         let key = packument_cache_key(route_id, package, PackumentVariant::Corgi);
         let outcome = self
             .fetch_packument_from_origin(route, &key, None, package, PackumentVariant::Corgi)
-            .await
-            .map_err(|_| TarballLookupError::InvalidMetadata)?;
+            .await?;
         match outcome {
             PackumentFetchOutcome::Ready { raw_body, .. } => {
-                extract_tarball_spec(&raw_body, filename)
+                Ok(extract_tarball_spec(&raw_body, filename)?
+                    .map_or(TarballLookup::Missing, TarballLookup::Found))
             }
             PackumentFetchOutcome::RegistryError(response)
                 if response.status.is_client_error() || response.status.is_server_error() =>
             {
-                Err(TarballLookupError::Registry(
+                Ok(TarballLookup::Registry(
                     response.status,
                     response.headers.get(http::header::RETRY_AFTER).cloned(),
                 ))
             }
-            PackumentFetchOutcome::RegistryError(_) => Err(TarballLookupError::InvalidMetadata),
+            PackumentFetchOutcome::RegistryError(_) => {
+                Err(OmniCacheProxyError::InvalidMetadata("npm packument"))
+            }
         }
     }
 
@@ -763,8 +738,23 @@ impl Upstream<'_, NpmAdapter> {
             .resolve_trusted_tarball(route_id, route, package, filename)
             .await
         {
-            Ok(s) => s,
-            Err(error) => return error.into_response(),
+            Ok(TarballLookup::Found(spec)) => spec,
+            Ok(TarballLookup::Missing) => {
+                return text_error(StatusCode::NOT_FOUND, "tarball not found in npm metadata");
+            }
+            Ok(TarballLookup::Registry(status, delay)) => {
+                let mut response = text_error(status, "upstream npm metadata lookup failed");
+                if let Some(delay) = delay {
+                    response.headers.insert(http::header::RETRY_AFTER, delay);
+                }
+                return response;
+            }
+            Err(_) => {
+                return text_error(
+                    StatusCode::BAD_GATEWAY,
+                    "could not obtain trusted npm metadata",
+                );
+            }
         };
 
         let key = CacheKey {
@@ -778,7 +768,7 @@ impl Upstream<'_, NpmAdapter> {
         };
 
         let now = self.ctx.cache.clock().now_secs();
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
@@ -803,7 +793,7 @@ impl Upstream<'_, NpmAdapter> {
             {
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 return build_tarball_response(etag, last_modified, opened.body, DIRECT_HIT);
             }
         }
@@ -831,7 +821,10 @@ impl Upstream<'_, NpmAdapter> {
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
         if status != StatusCode::OK {
-            let body = response_body.bytes().await.unwrap_or_default();
+            let body = match response_body.bytes().await {
+                Ok(body) => body,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+            };
             self.ctx.metrics.record_origin_bytes(body.len() as u64);
             return ProxyHttpResponse {
                 status,
@@ -845,10 +838,9 @@ impl Upstream<'_, NpmAdapter> {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
+        let spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
-            Err(SpoolError::ObjectTooLarge { .. })
-            | Err(SpoolError::ConcurrentBudgetExhausted { .. }) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -869,41 +861,9 @@ impl Upstream<'_, NpmAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("upstream npm tarball stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream npm tarball exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         let sha256_hex = staged.sha256_hex().to_owned();
@@ -963,7 +923,7 @@ impl Upstream<'_, NpmAdapter> {
             PASS_THROUGH
         };
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
                 &self.ctx.cache,
                 &key,
@@ -1075,9 +1035,9 @@ impl Upstream<'_, NpmAdapter> {
         route_id: &str,
         package: &str,
         raw_json: &[u8],
-    ) -> Result<(Bytes, String), String> {
+    ) -> Result<(Bytes, String), OmniCacheProxyError> {
         let mut val: serde_json::Value = serde_json::from_slice(raw_json)
-            .map_err(|e| format!("invalid npm packument JSON: {e}"))?;
+            .map_err(|_| OmniCacheProxyError::InvalidMetadata("npm packument"))?;
         if let Some(versions) = val.get_mut("versions").and_then(|v| v.as_object_mut()) {
             for (_ver, ver_obj) in versions.iter_mut() {
                 if let Some(dist) = ver_obj.get_mut("dist").and_then(|d| d.as_object_mut())
@@ -1109,7 +1069,7 @@ impl Upstream<'_, NpmAdapter> {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         send_read_following_redirects(
             self.client_for(route),
             method,
@@ -1149,23 +1109,23 @@ fn extract_tarball_filename_from_url(raw_url: &str) -> Option<&str> {
 fn extract_tarball_spec(
     raw_packument: &[u8],
     filename: &str,
-) -> Result<TrustedTarballSpec, TarballLookupError> {
-    let val: serde_json::Value =
-        serde_json::from_slice(raw_packument).map_err(|_| TarballLookupError::InvalidMetadata)?;
+) -> Result<Option<TrustedTarballSpec>, OmniCacheProxyError> {
+    let val: serde_json::Value = serde_json::from_slice(raw_packument)
+        .map_err(|_| OmniCacheProxyError::InvalidMetadata("npm packument"))?;
     let versions = val
         .get("versions")
         .and_then(serde_json::Value::as_object)
-        .ok_or(TarballLookupError::InvalidMetadata)?;
+        .ok_or(OmniCacheProxyError::InvalidMetadata("npm packument"))?;
     // An incomplete entry cannot prove absence. Still accept a matching
     // version when an unrelated entry in the same packument is malformed.
-    let mut missing = TarballLookupError::Missing;
+    let mut missing = Ok(None);
     for ver_obj in versions.values() {
         let dist = &ver_obj["dist"];
         let Some((tarball_url, candidate)) = dist["tarball"]
             .as_str()
             .and_then(|url| extract_tarball_filename_from_url(url).map(|name| (url, name)))
         else {
-            missing = TarballLookupError::InvalidMetadata;
+            missing = Err(OmniCacheProxyError::InvalidMetadata("npm packument"));
             continue;
         };
         if candidate != filename {
@@ -1187,17 +1147,17 @@ fn extract_tarball_spec(
         } else if let Some(ref s1) = shasum_sha1_hex {
             format!("sha1-{}", &s1[..16])
         } else {
-            return Err(TarballLookupError::InvalidMetadata);
+            return Err(OmniCacheProxyError::InvalidMetadata("npm packument"));
         };
 
-        return Ok(TrustedTarballSpec {
+        return Ok(Some(TrustedTarballSpec {
             upstream_url: tarball_url.to_owned(),
             integrity_sha512,
             shasum_sha1_hex,
             digest_tag,
-        });
+        }));
     }
-    Err(missing)
+    missing
 }
 
 fn parse_sri_sha512(integrity: &str) -> Option<Vec<u8>> {
@@ -1212,25 +1172,28 @@ fn parse_sri_sha512(integrity: &str) -> Option<Vec<u8>> {
     None
 }
 
-fn verify_tarball_integrity(body: &[u8], spec: &TrustedTarballSpec) -> Result<(), String> {
+fn verify_tarball_integrity(
+    body: &[u8],
+    spec: &TrustedTarballSpec,
+) -> Result<(), OmniCacheProxyError> {
     if let Some(ref expected_sha512) = spec.integrity_sha512 {
         let actual = Sha512::digest(body);
         if actual.as_slice() != expected_sha512.as_slice() {
-            return Err("npm tarball failed SRI sha512 integrity check".into());
+            return Err(OmniCacheProxyError::Integrity("npm SHA-512"));
         }
         return Ok(());
     }
     if let Some(ref expected_sha1) = spec.shasum_sha1_hex {
         let actual = hex::encode(sha1_digest(body));
         if &actual != expected_sha1 {
-            return Err("npm tarball failed dist.shasum SHA-1 integrity check".into());
+            return Err(OmniCacheProxyError::Integrity("npm SHA-1"));
         }
         return Ok(());
     }
-    Err("npm tarball has no verifiable integrity digest".into())
+    Err(OmniCacheProxyError::InvalidDigest("npm tarball"))
 }
 
-fn build_registry_policy(route: &NpmRouteConfig) -> Result<TargetPolicy, String> {
+fn build_registry_policy(route: &NpmRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
     build_target_policy(
         &route.upstream_registry_url,
         &[],
@@ -1238,7 +1201,7 @@ fn build_registry_policy(route: &NpmRouteConfig) -> Result<TargetPolicy, String>
     )
 }
 
-fn build_tarball_policy(route: &NpmRouteConfig) -> Result<TargetPolicy, String> {
+fn build_tarball_policy(route: &NpmRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
     build_target_policy(
         &route.upstream_registry_url,
         &route.allowed_tarball_hosts,
@@ -1404,7 +1367,9 @@ mod tests {
             }
         });
         let raw = serde_json::to_vec(&packument).unwrap();
-        let spec = extract_tarball_spec(&raw, "tiny-1.0.0.tgz").expect("spec extracted");
+        let spec = extract_tarball_spec(&raw, "tiny-1.0.0.tgz")
+            .expect("valid packument")
+            .expect("spec extracted");
         assert!(verify_tarball_integrity(payload, &spec).is_ok());
         assert!(verify_tarball_integrity(b"tampered", &spec).is_err());
     }

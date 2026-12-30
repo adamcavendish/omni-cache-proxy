@@ -13,10 +13,36 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::OmniCacheProxyError;
 use crate::cache::ledger::{PublishedEntry, ValidatorSummary};
+use crate::cache::spool::{SpoolWriter, StagedObject};
 use crate::transport::{ApprovedTarget, RouteClient, TargetPolicy};
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::http_cache::extract_validator_summary;
+
+/// Read a buffered artifact while staging the exact same bytes. A failed
+/// write must stop verification even if the origin sent the full payload.
+pub(super) async fn stage_body(
+    mut body: impl http_body::Body<Data = Bytes, Error = OmniCacheProxyError> + Unpin,
+    mut writer: SpoolWriter,
+) -> Result<(Vec<u8>, StagedObject), OmniCacheProxyError> {
+    use http_body_util::BodyExt;
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        if let Some(chunk) = frame?.data_ref() {
+            writer.write_chunk(chunk)?;
+            bytes.extend_from_slice(chunk);
+        }
+    }
+    Ok((bytes, writer.finish()?))
+}
+
+pub(super) fn staging_status(error: &OmniCacheProxyError) -> StatusCode {
+    match error.root() {
+        OmniCacheProxyError::Io { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
 
 /// Default `User-Agent` sent on upstream requests when the caller did not supply one.
 /// Required by public mirrors (e.g. TUNA nginx WAF) that reject empty `User-Agent`.
@@ -28,12 +54,11 @@ pub fn build_target_policy(
     upstream_base_url: &str,
     extra_allowed_hosts: &[String],
     allow_private_upstream: bool,
-) -> Result<TargetPolicy, String> {
-    let parsed =
-        Url::parse(upstream_base_url).map_err(|e| format!("invalid upstream_base_url: {e}"))?;
+) -> Result<TargetPolicy, OmniCacheProxyError> {
+    let parsed = Url::parse(upstream_base_url).map_err(|_| OmniCacheProxyError::InvalidUrl)?;
     let host = parsed
         .host_str()
-        .ok_or_else(|| "upstream_base_url missing host".to_owned())?
+        .ok_or(OmniCacheProxyError::InvalidUrl)?
         .to_ascii_lowercase();
     let mut allowed_hosts = vec![host];
     for extra in extra_allowed_hosts {
@@ -66,7 +91,7 @@ pub async fn send_get_following_redirects<'a>(
     max_redirect_hops: usize,
     default_user_agent: Option<&'static str>,
     label: &str,
-) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
     send_read_following_redirects(
         client,
         &Method::GET,
@@ -96,7 +121,7 @@ pub(super) async fn send_index_get<'a>(
     headers: &HeaderMap,
     max_hops: usize,
     label: &str,
-) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
     let policy = build_target_policy(url, &[], allow_private)?;
     let response = send_read_following_redirects(
         client,
@@ -111,14 +136,14 @@ pub(super) async fn send_index_get<'a>(
     .await?;
     // Index responses are rewritten locally and cannot relay a broken redirect.
     if response.status().is_redirection() && response.status() != StatusCode::NOT_MODIFIED {
-        return Err(format!("unusable {label} index redirect"));
+        return Err(OmniCacheProxyError::InvalidRedirect);
     }
     Ok(response)
 }
 
 /// Append a sidecar suffix to the path without changing an encoded query.
-pub(super) fn sidecar_url(raw: &str, suffix: &str) -> Result<String, String> {
-    let mut url = Url::parse(raw).map_err(|e| e.to_string())?;
+pub(super) fn sidecar_url(raw: &str, suffix: &str) -> Result<String, OmniCacheProxyError> {
+    let mut url = Url::parse(raw).map_err(|_| OmniCacheProxyError::InvalidUrl)?;
     url.set_path(&format!("{}{suffix}", url.path()));
     url.set_fragment(None);
     Ok(url.into())
@@ -135,18 +160,16 @@ pub(super) async fn send_read_following_redirects<'a>(
     max_redirect_hops: usize,
     mode: RedirectMode,
     label: &str,
-) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
     let default_user_agent = match mode {
         RedirectMode::FirstHop(ua) => ua,
         _ => Some(DEFAULT_PROXY_USER_AGENT),
     };
     let mut current_url = initial_url.to_owned();
     for hop in 0..=max_redirect_hops {
-        let target = ApprovedTarget::approve(&current_url, policy)
-            .await
-            .map_err(|e| format!("{label} target rejected: {e}"))?;
+        let target = ApprovedTarget::approve(&current_url, policy).await?;
         if !matches!(*method, Method::HEAD | Method::GET) {
-            return Err(format!("unsupported {label} method {method}"));
+            return Err(OmniCacheProxyError::UnsupportedMethod);
         }
         let mut headers = HeaderMap::new();
         if let Some(ua) = default_user_agent
@@ -165,10 +188,7 @@ pub(super) async fn send_read_following_redirects<'a>(
                 headers.insert(name.clone(), val.clone());
             }
         }
-        let resp = client
-            .send(&target, method.clone(), headers, None)
-            .await
-            .map_err(|e| format!("{label} upstream request failed: {e}"))?;
+        let resp = client.send(&target, method.clone(), headers, None).await?;
         tracing::debug!(
             surface = label,
             hop,
@@ -182,22 +202,22 @@ pub(super) async fn send_read_following_redirects<'a>(
                 .and_then(|v| v.to_str().ok())
         {
             if hop == max_redirect_hops {
-                return Err(format!("too many redirects from {label} upstream"));
+                return Err(OmniCacheProxyError::RedirectLimit);
             }
             let next = target
                 .url
                 .join(loc)
-                .map_err(|e| format!("invalid {label} redirect URL: {e}"))?;
+                .map_err(|_| OmniCacheProxyError::InvalidRedirect)?;
             if matches!(mode, RedirectMode::SameOriginIndex) && next.origin() != target.url.origin()
             {
-                return Err(format!("{label} index redirect changed origin"));
+                return Err(OmniCacheProxyError::CrossOriginRedirect);
             }
             current_url = next.to_string();
             continue;
         }
         return Ok(resp);
     }
-    Err(format!("too many redirects from {label} upstream"))
+    Err(OmniCacheProxyError::RedirectLimit)
 }
 
 /// Serve metadata for a verified archive without reading or counting the body.
@@ -296,17 +316,17 @@ pub fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'
 }
 
 /// Decompresses a gzip buffer into `Bytes`.
-pub fn gunzip_bytes(raw: &[u8]) -> Result<Bytes, String> {
+pub fn gunzip_bytes(raw: &[u8]) -> Result<Bytes, OmniCacheProxyError> {
     let mut decoder = GzDecoder::new(raw);
     let mut out = Vec::new();
     decoder
         .read_to_end(&mut out)
-        .map_err(|e| format!("gzip decode failed: {e}"))?;
+        .map_err(|e| OmniCacheProxyError::decode("gzip", e))?;
     Ok(Bytes::from(out))
 }
 
 /// Decompresses `raw` when `Content-Encoding: gzip` is present; otherwise copies `raw`.
-pub fn maybe_gunzip(headers: &HeaderMap, raw: &[u8]) -> Result<Bytes, String> {
+pub fn maybe_gunzip(headers: &HeaderMap, raw: &[u8]) -> Result<Bytes, OmniCacheProxyError> {
     let is_gz = headers
         .get(http::header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -319,7 +339,10 @@ pub fn maybe_gunzip(headers: &HeaderMap, raw: &[u8]) -> Result<Bytes, String> {
 }
 
 /// Standard plain-text UTF-8 error response.
-pub fn text_error(status: StatusCode, msg: &str) -> ProxyHttpResponse {
+pub fn text_error(
+    status: StatusCode,
+    msg: &(impl std::fmt::Display + ?Sized),
+) -> ProxyHttpResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
@@ -328,7 +351,7 @@ pub fn text_error(status: StatusCode, msg: &str) -> ProxyHttpResponse {
     ProxyHttpResponse {
         status,
         headers,
-        body: Bytes::from(msg.to_owned()),
+        body: Bytes::from(msg.to_string()),
     }
 }
 
@@ -354,6 +377,35 @@ pub fn build_not_modified(etag: Option<&str>, cache_status: &'static str) -> Pro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_disk_write_stops_buffered_staging_and_releases_the_budget() {
+        use crate::cache::spool::SpoolManager;
+        use http_body_util::BodyExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spool = SpoolManager::new(dir.path().into(), 100, 100).unwrap();
+        let mut writer = spool.begin(None).unwrap();
+        writer.fail_writes();
+        let body = http_body_util::Full::new(bytes::Bytes::from_static(b"complete"))
+            .map_err(|never| match never {});
+        let Err(error) = stage_body(body, writer).await else {
+            panic!("staged after write failure")
+        };
+        assert!(matches!(
+            error,
+            OmniCacheProxyError::Io {
+                operation: "write spool file",
+                ..
+            }
+        ));
+        assert_eq!(
+            staging_status(&error.context("test")),
+            http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(spool.in_flight_bytes(), 0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn builds_target_policy_deduplicating_hosts_and_adding_custom_port() {

@@ -3,15 +3,15 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::GoProxyRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::{ApprovedTarget, TargetPolicy};
@@ -44,19 +44,19 @@ pub enum GoProxySurface {
 }
 
 /// Parses a path remainder under `/go/<route_id>/` into a typed Go Module Proxy surface.
-pub fn parse_go_proxy_path(remainder: &str) -> Result<GoProxySurface, String> {
+pub fn parse_go_proxy_path(remainder: &str) -> Result<GoProxySurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_start_matches('/');
     if trimmed.is_empty() {
-        return Err("empty Go module proxy path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Go module"));
     }
     if trimmed.contains('\\') || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("invalid control or backslash character in Go proxy path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Go module"));
     }
 
     if let Some(sumdb_rest) = trimmed.strip_prefix("sumdb/") {
         let (host, path) = sumdb_rest
             .split_once('/')
-            .ok_or_else(|| "invalid sumdb path: missing host/path".to_owned())?;
+            .ok_or(OmniCacheProxyError::InvalidPath("Go module"))?;
         if host.is_empty()
             || path.is_empty()
             || host.contains("..")
@@ -64,7 +64,7 @@ pub fn parse_go_proxy_path(remainder: &str) -> Result<GoProxySurface, String> {
                 .split('/')
                 .any(|s| s.is_empty() || s == "." || s == "..")
         {
-            return Err("invalid sumdb host or path segment".into());
+            return Err(OmniCacheProxyError::InvalidPath("Go module"));
         }
         return Ok(GoProxySurface::SumDb {
             host: host.to_ascii_lowercase(),
@@ -80,7 +80,7 @@ pub fn parse_go_proxy_path(remainder: &str) -> Result<GoProxySurface, String> {
     }
 
     let Some((module, v_rest)) = trimmed.split_once("/@v/") else {
-        return Err("unsupported Go module proxy path (expected /@v/... or /@latest)".into());
+        return Err(OmniCacheProxyError::InvalidPath("Go module"));
     };
     validate_module_path(module)?;
 
@@ -91,7 +91,7 @@ pub fn parse_go_proxy_path(remainder: &str) -> Result<GoProxySurface, String> {
     }
 
     if v_rest.contains('/') || v_rest.is_empty() {
-        return Err("invalid version filename in /@v/".into());
+        return Err(OmniCacheProxyError::InvalidPath("Go module"));
     }
 
     if let Some(ver) = v_rest.strip_suffix(".info") {
@@ -116,22 +116,22 @@ pub fn parse_go_proxy_path(remainder: &str) -> Result<GoProxySurface, String> {
         });
     }
 
-    Err("unsupported /@v/ artifact extension (expected list, .info, .mod, or .zip)".into())
+    Err(OmniCacheProxyError::InvalidPath("Go module"))
 }
 
-fn validate_module_path(module: &str) -> Result<(), String> {
+fn validate_module_path(module: &str) -> Result<(), OmniCacheProxyError> {
     if module.is_empty() || module.starts_with('/') || module.ends_with('/') {
-        return Err("empty or malformed Go module path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Go module"));
     }
     for seg in module.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." || seg.contains('?') || seg.contains('#') {
-            return Err(format!("invalid Go module path segment `{seg}`"));
+            return Err(OmniCacheProxyError::InvalidPath("Go module"));
         }
     }
     Ok(())
 }
 
-fn validate_version(version: &str) -> Result<(), String> {
+fn validate_version(version: &str) -> Result<(), OmniCacheProxyError> {
     if version.is_empty()
         || version == "."
         || version == ".."
@@ -139,7 +139,7 @@ fn validate_version(version: &str) -> Result<(), String> {
         || version.contains('?')
         || version.contains('#')
     {
-        return Err(format!("invalid Go module version `{version}`"));
+        return Err(OmniCacheProxyError::InvalidPath("Go module"));
     }
     Ok(())
 }
@@ -156,11 +156,13 @@ struct MetadataFetchOutcome {
 
 pub struct GoProxyAdapter {
     routes: BTreeMap<String, GoProxyRouteConfig>,
-    in_flight_metadata: Flights<String, Result<MetadataFetchOutcome, String>>,
+    in_flight_metadata: Flights<String, Result<MetadataFetchOutcome, OmniCacheProxyError>>,
 }
 
 impl GoProxyAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, GoProxyRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, GoProxyRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_metadata: Flights::default(),
@@ -327,7 +329,7 @@ impl Upstream<'_, GoProxyAdapter> {
             return ResourceRefreshResult {
                 resource: module_path.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
-                detail: Some(msg),
+                detail: Some(msg.to_string()),
             };
         }
 
@@ -413,10 +415,7 @@ impl Upstream<'_, GoProxyAdapter> {
         };
 
         let now = self.ctx.cache.clock().now_secs();
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         if !force_origin
             && let Some(ref entry) = cached
@@ -426,7 +425,7 @@ impl Upstream<'_, GoProxyAdapter> {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
             self.ctx
@@ -511,7 +510,7 @@ impl Upstream<'_, GoProxyAdapter> {
         upstream_rel_path: &str,
         validate_json_info: bool,
         default_content_type: &str,
-    ) -> Result<MetadataFetchOutcome, String> {
+    ) -> Result<MetadataFetchOutcome, OmniCacheProxyError> {
         let upstream_url = format!(
             "{}/{}",
             route.upstream_base_url.trim_end_matches('/'),
@@ -558,7 +557,7 @@ impl Upstream<'_, GoProxyAdapter> {
                 .revise_revalidated(key, entry, validator)
                 .await;
 
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(key, entry).await {
                 self.ctx
                     .metrics
                     .revalidated_hits
@@ -581,10 +580,7 @@ impl Upstream<'_, GoProxyAdapter> {
             }
         }
 
-        let raw_bytes = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading Go proxy metadata response: {e}"))?;
+        let raw_bytes = response_body.bytes().await?;
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
@@ -609,7 +605,7 @@ impl Upstream<'_, GoProxyAdapter> {
 
         if validate_json_info && !is_valid_go_info_json(&body) {
             self.ctx.metrics.record_integrity_failure();
-            return Err("upstream /@latest payload is not a valid Go .info JSON object".into());
+            return Err(OmniCacheProxyError::InvalidMetadata("Go .info"));
         }
 
         let validator = extract_validator_summary(&resp_headers);
@@ -668,7 +664,7 @@ impl Upstream<'_, GoProxyAdapter> {
         };
 
         let now = self.ctx.cache.clock().now_secs();
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
@@ -699,7 +695,7 @@ impl Upstream<'_, GoProxyAdapter> {
                 return range_resp;
             }
 
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 self.ctx
                     .metrics
@@ -747,7 +743,10 @@ impl Upstream<'_, GoProxyAdapter> {
             .to_owned();
 
         if status != StatusCode::OK {
-            let body = response_body.bytes().await.unwrap_or_default();
+            let body = match response_body.bytes().await {
+                Ok(body) => body,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+            };
             self.ctx.metrics.record_origin_fetch();
             self.ctx.metrics.record_origin_bytes(body.len() as u64);
             let mut headers = HeaderMap::new();
@@ -775,10 +774,9 @@ impl Upstream<'_, GoProxyAdapter> {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
 
-        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
+        let spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
-            Err(SpoolError::ObjectTooLarge { .. })
-            | Err(SpoolError::ConcurrentBudgetExhausted { .. }) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -810,41 +808,9 @@ impl Upstream<'_, GoProxyAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_collected = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("upstream Go artifact stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream Go artifact exceeded configured single-object limit mid-stream",
-                    );
-                }
-                raw_collected.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_collected, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         drop(staged);
@@ -918,7 +884,7 @@ impl Upstream<'_, GoProxyAdapter> {
 
         // If the client requested a single byte range on a .zip and we just filled it, satisfy it cleanly.
         if validation == ArtifactValidation::ZipMagic
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
                 &self.ctx.cache,
                 &key,
@@ -1022,7 +988,10 @@ impl Upstream<'_, GoProxyAdapter> {
 
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+        };
         self.ctx
             .metrics
             .pass_through
@@ -1096,7 +1065,10 @@ impl Upstream<'_, GoProxyAdapter> {
 
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+        };
         self.ctx
             .metrics
             .pass_through
@@ -1128,7 +1100,7 @@ impl Upstream<'_, GoProxyAdapter> {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,
@@ -1149,27 +1121,30 @@ enum ArtifactValidation {
     ZipMagic,
 }
 
-fn validate_artifact_payload(kind: ArtifactValidation, body: &[u8]) -> Result<(), String> {
+fn validate_artifact_payload(
+    kind: ArtifactValidation,
+    body: &[u8],
+) -> Result<(), OmniCacheProxyError> {
     match kind {
         ArtifactValidation::InfoJson => {
             if is_valid_go_info_json(body) {
                 Ok(())
             } else {
-                Err("invalid Go .info JSON payload (missing Version field)".into())
+                Err(OmniCacheProxyError::InvalidMetadata("Go .info"))
             }
         }
         ArtifactValidation::ModText => {
             if std::str::from_utf8(body).is_ok() {
                 Ok(())
             } else {
-                Err("invalid Go .mod payload (not valid UTF-8)".into())
+                Err(OmniCacheProxyError::InvalidUtf8("Go .mod"))
             }
         }
         ArtifactValidation::ZipMagic => {
             if body.len() >= 4 && (&body[..4] == b"PK\x03\x04" || &body[..4] == b"PK\x05\x06") {
                 Ok(())
             } else {
-                Err("invalid Go .zip payload (missing ZIP magic header)".into())
+                Err(OmniCacheProxyError::InvalidEncoding("Go .zip"))
             }
         }
     }
@@ -1185,7 +1160,7 @@ fn is_valid_go_info_json(body: &[u8]) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
-fn build_route_policy(route: &GoProxyRouteConfig) -> Result<TargetPolicy, String> {
+fn build_route_policy(route: &GoProxyRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
     build_target_policy(
         &route.upstream_base_url,
         &route.allowed_redirect_hosts,

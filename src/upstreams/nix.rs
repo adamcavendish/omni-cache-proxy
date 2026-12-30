@@ -21,15 +21,15 @@ use base64::Engine as _;
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 use ring::signature::{ED25519, UnparsedPublicKey};
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::NixRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
@@ -75,7 +75,7 @@ pub fn nixbase32_encode(bytes: &[u8]) -> String {
 }
 
 /// Decodes a Nix base32 string into raw bytes (strict validation of alphabet and padding bits).
-pub fn nixbase32_decode(encoded: &str) -> Result<Vec<u8>, String> {
+pub fn nixbase32_decode(encoded: &str) -> Result<Vec<u8>, OmniCacheProxyError> {
     let chars = encoded.as_bytes();
     if chars.is_empty() {
         return Ok(Vec::new());
@@ -87,8 +87,7 @@ pub fn nixbase32_decode(encoded: &str) -> Result<Vec<u8>, String> {
         let digit = NIXBASE32_CHARS
             .iter()
             .position(|&c| c == ch)
-            .ok_or_else(|| format!("invalid Nix base32 character `{}`", ch as char))?
-            as u8;
+            .ok_or(OmniCacheProxyError::InvalidEncoding("Nix base32"))? as u8;
         let b = n * 5;
         let i = b / 8;
         let j = b % 8;
@@ -98,7 +97,7 @@ pub fn nixbase32_decode(encoded: &str) -> Result<Vec<u8>, String> {
             if i + 1 < out_len {
                 out[i + 1] |= overflow;
             } else if overflow != 0 {
-                return Err("non-zero trailing padding bits in Nix base32".into());
+                return Err(OmniCacheProxyError::InvalidEncoding("Nix base32"));
             }
         }
     }
@@ -116,20 +115,20 @@ pub struct NixTrustedKey {
 }
 
 /// Parses a Nix `trusted-public-keys` entry (`<name>:<base64(32-byte-ed25519-key)>`).
-pub fn parse_nix_public_key(raw: &str) -> Result<NixTrustedKey, String> {
+pub fn parse_nix_public_key(raw: &str) -> Result<NixTrustedKey, OmniCacheProxyError> {
     let trimmed = raw.trim();
     let (name, b64) = trimmed
         .split_once(':')
-        .ok_or_else(|| "expected `<key-name>:<base64>` format".to_owned())?;
+        .ok_or(OmniCacheProxyError::InvalidEncoding("Nix public key"))?;
     if name.is_empty() || name.contains(char::is_whitespace) {
-        return Err("empty or whitespace key name".into());
+        return Err(OmniCacheProxyError::InvalidEncoding("Nix public key"));
     }
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(b64.trim())
-        .map_err(|e| format!("invalid base64 public key: {e}"))?;
+        .map_err(|_| OmniCacheProxyError::InvalidEncoding("base64"))?;
     let public_key: [u8; 32] = decoded
         .try_into()
-        .map_err(|_| "Ed25519 public key must be exactly 32 bytes".to_owned())?;
+        .map_err(|_| OmniCacheProxyError::InvalidEncoding("Ed25519 public key"))?;
     Ok(NixTrustedKey {
         name: name.to_owned(),
         public_key,
@@ -151,13 +150,13 @@ pub struct ParsedNarInfo {
 impl ParsedNarInfo {
     /// Computes the canonical Nix Ed25519 signature fingerprint:
     /// `1;<StorePath>;<NarHash>;<NarSize>;<sorted-full-store-path-refs-comma-joined>`.
-    pub fn fingerprint(&self) -> Result<String, String> {
+    pub fn fingerprint(&self) -> Result<String, OmniCacheProxyError> {
         let store_dir = self
             .store_path
             .rsplit_once('/')
             .map(|(dir, _)| dir)
             .filter(|d| !d.is_empty())
-            .ok_or_else(|| format!("invalid StorePath `{}`", self.store_path))?;
+            .ok_or(OmniCacheProxyError::InvalidMetadata("Nix"))?;
 
         let mut full_refs: Vec<String> = self
             .references
@@ -181,7 +180,10 @@ impl ParsedNarInfo {
     }
 
     /// Verifies that at least one `Sig:` line validly signs `fingerprint()` under `trusted_keys`.
-    pub fn verify_any_signature(&self, trusted_keys: &[NixTrustedKey]) -> Result<(), String> {
+    pub fn verify_any_signature(
+        &self,
+        trusted_keys: &[NixTrustedKey],
+    ) -> Result<(), OmniCacheProxyError> {
         if trusted_keys.is_empty() {
             return Ok(());
         }
@@ -197,16 +199,19 @@ impl ParsedNarInfo {
                 }
             }
         }
-        Err("no .narinfo Sig matched any configured trusted_public_keys".into())
+        Err(OmniCacheProxyError::UntrustedSignature)
     }
 }
 
 /// Parses and structurally validates a Nix `.narinfo` payload.
-pub fn parse_narinfo(raw: &[u8], max_bytes: usize) -> Result<ParsedNarInfo, String> {
+pub fn parse_narinfo(raw: &[u8], max_bytes: usize) -> Result<ParsedNarInfo, OmniCacheProxyError> {
     if raw.len() > max_bytes {
-        return Err(format!(".narinfo exceeded {} byte cap", max_bytes));
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "Nix",
+            limit: max_bytes as u64,
+        });
     }
-    let text = std::str::from_utf8(raw).map_err(|e| format!(".narinfo is not valid UTF-8: {e}"))?;
+    let text = std::str::from_utf8(raw).map_err(|_| OmniCacheProxyError::InvalidUtf8("Nix"))?;
 
     let mut store_path = None;
     let mut url = None;
@@ -223,7 +228,7 @@ pub fn parse_narinfo(raw: &[u8], max_bytes: usize) -> Result<ParsedNarInfo, Stri
             continue;
         }
         let Some((k, v)) = trimmed.split_once(':') else {
-            return Err(format!("malformed .narinfo line `{trimmed}`"));
+            return Err(OmniCacheProxyError::InvalidMetadata("Nix"));
         };
         let key = k.trim();
         let val = v.trim();
@@ -234,14 +239,14 @@ pub fn parse_narinfo(raw: &[u8], max_bytes: usize) -> Result<ParsedNarInfo, Stri
             "NarSize" => {
                 nar_size = Some(
                     val.parse::<u64>()
-                        .map_err(|e| format!("invalid NarSize `{val}`: {e}"))?,
+                        .map_err(|_| OmniCacheProxyError::InvalidMetadata("Nix"))?,
                 );
             }
             "FileHash" => file_hash = Some(val.to_owned()),
             "FileSize" => {
                 file_size = Some(
                     val.parse::<u64>()
-                        .map_err(|e| format!("invalid FileSize `{val}`: {e}"))?,
+                        .map_err(|_| OmniCacheProxyError::InvalidMetadata("Nix"))?,
                 );
             }
             "References" => {
@@ -260,18 +265,16 @@ pub fn parse_narinfo(raw: &[u8], max_bytes: usize) -> Result<ParsedNarInfo, Stri
         }
     }
 
-    let store_path = store_path.ok_or_else(|| ".narinfo missing StorePath".to_owned())?;
+    let store_path = store_path.ok_or(OmniCacheProxyError::MissingEntry("narinfo StorePath"))?;
     if !store_path.starts_with('/') {
-        return Err(format!(
-            ".narinfo StorePath `{store_path}` must be absolute"
-        ));
+        return Err(OmniCacheProxyError::InvalidMetadata("Nix"));
     }
-    let url = url.ok_or_else(|| ".narinfo missing URL".to_owned())?;
+    let url = url.ok_or(OmniCacheProxyError::MissingEntry("narinfo URL"))?;
     if url.is_empty() || url.contains("..") || url.starts_with('/') || url.contains("://") {
-        return Err(format!(".narinfo contains unsafe URL `{url}`"));
+        return Err(OmniCacheProxyError::InvalidUrl);
     }
-    let nar_hash = nar_hash.ok_or_else(|| ".narinfo missing NarHash".to_owned())?;
-    let nar_size = nar_size.ok_or_else(|| ".narinfo missing NarSize".to_owned())?;
+    let nar_hash = nar_hash.ok_or(OmniCacheProxyError::MissingEntry("narinfo NarHash"))?;
+    let nar_size = nar_size.ok_or(OmniCacheProxyError::MissingEntry("narinfo NarSize"))?;
 
     Ok(ParsedNarInfo {
         store_path,
@@ -340,13 +343,13 @@ fn is_safe_segment(seg: &str) -> bool {
 }
 
 /// Classifies and validates a `/nix/<route>/<remainder>` relative path.
-pub fn parse_nix_path(remainder: &str) -> Result<NixSurface, String> {
+pub fn parse_nix_path(remainder: &str) -> Result<NixSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty Nix binary cache path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Nix"));
     }
     if trimmed.contains('\\') || trimmed.contains('?') || trimmed.contains('#') {
-        return Err("invalid characters in Nix binary cache path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Nix"));
     }
 
     if trimmed == "nix-cache-info" {
@@ -359,12 +362,12 @@ pub fn parse_nix_path(remainder: &str) -> Result<NixSurface, String> {
                 store_hash: hash.to_owned(),
             });
         }
-        return Err(format!("invalid .narinfo store hash `{hash}`"));
+        return Err(OmniCacheProxyError::InvalidPath("Nix"));
     }
 
     let segments: Vec<&str> = trimmed.split('/').collect();
     if segments.iter().any(|s| !is_safe_segment(s)) {
-        return Err(format!("invalid Nix path segment in `{trimmed}`"));
+        return Err(OmniCacheProxyError::InvalidPath("Nix"));
     }
 
     match segments.as_slice() {
@@ -381,7 +384,7 @@ pub fn parse_nix_path(remainder: &str) -> Result<NixSurface, String> {
                 filename: (*filename).to_owned(),
             })
         }
-        _ => Err(format!("unsupported Nix binary cache surface `{trimmed}`")),
+        _ => Err(OmniCacheProxyError::InvalidPath("Nix")),
     }
 }
 
@@ -398,18 +401,18 @@ struct MetaFetchOutcome {
 pub struct NixAdapter {
     routes: BTreeMap<String, NixRouteConfig>,
     trusted_keys: HashMap<String, Vec<NixTrustedKey>>,
-    in_flight_meta: Flights<String, Result<MetaFetchOutcome, String>>,
+    in_flight_meta: Flights<String, Result<MetaFetchOutcome, OmniCacheProxyError>>,
 }
 
 impl NixAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, NixRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, NixRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         let mut trusted_keys = HashMap::new();
         for (id, cfg) in &routes {
             let mut parsed = Vec::with_capacity(cfg.trusted_public_keys.len());
             for raw_key in &cfg.trusted_public_keys {
-                parsed.push(parse_nix_public_key(raw_key).map_err(|e| {
-                    format!("routes.nix.{id}.trusted_public_keys invalid `{raw_key}`: {e}")
-                })?);
+                parsed.push(parse_nix_public_key(raw_key)?);
             }
             trusted_keys.insert(id.clone(), parsed);
         }
@@ -437,7 +440,7 @@ impl Upstream<'_, NixAdapter> {
             .unwrap_or_default()
     }
 
-    fn policy_for(&self, route: &NixRouteConfig) -> Result<TargetPolicy, String> {
+    fn policy_for(&self, route: &NixRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
         build_target_policy(
             &route.upstream_base_url,
             &route.allowed_redirect_hosts,
@@ -680,7 +683,7 @@ impl Upstream<'_, NixAdapter> {
             Err(err) => ResourceRefreshResult {
                 resource: rel_path.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
-                detail: Some(err),
+                detail: Some(err.to_string()),
             },
         }
     }
@@ -796,7 +799,7 @@ impl Upstream<'_, NixAdapter> {
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -810,7 +813,7 @@ impl Upstream<'_, NixAdapter> {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -867,12 +870,12 @@ impl Upstream<'_, NixAdapter> {
         max_bytes: usize,
         verify_narinfo: bool,
         force_revalidate: bool,
-    ) -> Result<MetaFetchOutcome, String> {
+    ) -> Result<MetaFetchOutcome, OmniCacheProxyError> {
         let flight_key = format!("{route_id}:{surface_name}:{rel_path}:{force_revalidate}");
         let leader = match self.adapter.in_flight_meta.join(flight_key).await {
             Flight::Leader(leader) => leader,
             Flight::Follower(Some(result)) => return result,
-            Flight::Follower(None) => return Err("Nix metadata singleflight leader aborted".into()),
+            Flight::Follower(None) => return Err(OmniCacheProxyError::ReadCancelled),
         };
         let result = self
             .fetch_or_revalidate_meta_inner(
@@ -900,12 +903,9 @@ impl Upstream<'_, NixAdapter> {
         max_bytes: usize,
         verify_narinfo: bool,
         force_revalidate: bool,
-    ) -> Result<MetaFetchOutcome, String> {
+    ) -> Result<MetaFetchOutcome, OmniCacheProxyError> {
         let key = nix_cache_key(route_id, surface_name, rel_path);
-        let prev_entry = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(e) => Some(e),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let prev_entry = self.lookup_for_forwarding(&key).await;
 
         if !force_revalidate
             && let Some(ref e) = prev_entry
@@ -915,7 +915,7 @@ impl Upstream<'_, NixAdapter> {
                 &HeaderMap::new(),
                 self.ctx.cache.clock().now_secs(),
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, e).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, e).await
         {
             let ct = find_header(&opened.meta.headers, "content-type")
                 .unwrap_or(default_ct)
@@ -974,7 +974,7 @@ impl Upstream<'_, NixAdapter> {
                 .cache
                 .revise_revalidated(&key, &prev, merged_validator.clone())
                 .await;
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &prev).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &prev).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -1008,17 +1008,13 @@ impl Upstream<'_, NixAdapter> {
             });
         }
 
-        let raw = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed to read Nix metadata body: {e}"))?;
+        let raw = response_body.bytes().await?;
         if raw.len() > max_bytes {
             self.ctx.metrics.record_integrity_failure();
-            return Err(format!(
-                "Nix metadata `{rel_path}` exceeded cap ({} > {})",
-                raw.len(),
-                max_bytes
-            ));
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "Nix",
+                limit: max_bytes as u64,
+            });
         }
 
         if verify_narinfo {
@@ -1096,7 +1092,7 @@ impl Upstream<'_, NixAdapter> {
         let key = nix_cache_key(route_id, "nar", &rel_path);
         let default_ct = "application/x-nix-nar";
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
@@ -1122,7 +1118,7 @@ impl Upstream<'_, NixAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -1182,11 +1178,9 @@ impl Upstream<'_, NixAdapter> {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
-        let mut spool_writer = match self.ctx.spool.begin(content_len_hint) {
+        let spool_writer = match self.ctx.spool.begin(content_len_hint) {
             Ok(w) => w,
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -1227,41 +1221,9 @@ impl Upstream<'_, NixAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("Nix NAR stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "Nix NAR exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         let actual_sha256 = staged.sha256_hex().to_owned();

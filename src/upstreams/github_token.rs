@@ -6,28 +6,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 
+use crate::OmniCacheProxyError;
 use crate::config::secrets::SigningKeyRing;
 
 type HmacSha256 = Hmac<Sha256>;
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum LfsTokenError {
-    #[error("no active signing key configured")]
-    NoActiveKey,
-    #[error("malformed sealed LFS action token")]
-    Malformed,
-    #[error("unknown signing key id `{0}`")]
-    UnknownKid(String),
-    #[error("invalid sealed LFS token signature")]
-    InvalidSignature,
-    #[error("sealed LFS token expired")]
-    Expired,
-    #[error("sealed LFS token route mismatch")]
-    RouteMismatch,
-}
 
 /// Encrypted + HMAC-authenticated Git LFS download action callback bound to
 /// `(route_id, repo_scope, oid, size, exp)`.
@@ -68,8 +52,10 @@ fn xor_keystream(key_bytes: &[u8], nonce: &[u8], data: &[u8]) -> Vec<u8> {
 pub fn seal_lfs_action(
     keyring: &SigningKeyRing,
     payload: &SealedLfsAction,
-) -> Result<String, LfsTokenError> {
-    let (kid, key_bytes) = keyring.active_key().ok_or(LfsTokenError::NoActiveKey)?;
+) -> Result<String, OmniCacheProxyError> {
+    let (kid, key_bytes) = keyring
+        .active_key()
+        .ok_or(OmniCacheProxyError::NoActiveKey)?;
     let json = serde_json::to_vec(payload).expect("SealedLfsAction serialization infallible");
 
     let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -97,52 +83,52 @@ pub fn verify_lfs_action(
     token: &str,
     expected_route_id: &str,
     now_secs: i64,
-) -> Result<SealedLfsAction, LfsTokenError> {
+) -> Result<SealedLfsAction, OmniCacheProxyError> {
     let mut parts = token.split('.');
-    let kid = parts.next().ok_or(LfsTokenError::Malformed)?;
-    let b64_nonce = parts.next().ok_or(LfsTokenError::Malformed)?;
-    let b64_ct = parts.next().ok_or(LfsTokenError::Malformed)?;
-    let b64_sig = parts.next().ok_or(LfsTokenError::Malformed)?;
+    let kid = parts.next().ok_or(OmniCacheProxyError::MalformedToken)?;
+    let b64_nonce = parts.next().ok_or(OmniCacheProxyError::MalformedToken)?;
+    let b64_ct = parts.next().ok_or(OmniCacheProxyError::MalformedToken)?;
+    let b64_sig = parts.next().ok_or(OmniCacheProxyError::MalformedToken)?;
     if parts.next().is_some()
         || kid.is_empty()
         || b64_nonce.is_empty()
         || b64_ct.is_empty()
         || b64_sig.is_empty()
     {
-        return Err(LfsTokenError::Malformed);
+        return Err(OmniCacheProxyError::MalformedToken);
     }
 
     let key_bytes = keyring
         .verify_key(kid)
-        .ok_or_else(|| LfsTokenError::UnknownKid(kid.to_owned()))?;
+        .ok_or(OmniCacheProxyError::UnknownKid)?;
     let expected_sig = URL_SAFE_NO_PAD
         .decode(b64_sig)
-        .map_err(|_| LfsTokenError::Malformed)?;
+        .map_err(|_| OmniCacheProxyError::MalformedToken)?;
 
     let signing_input = format!("lfs1.{kid}.{b64_nonce}.{b64_ct}");
     let mut mac = HmacSha256::new_from_slice(key_bytes).expect("HMAC accepts any key length");
     mac.update(signing_input.as_bytes());
     mac.verify_slice(&expected_sig)
-        .map_err(|_| LfsTokenError::InvalidSignature)?;
+        .map_err(|_| OmniCacheProxyError::InvalidSignature)?;
 
     let nonce = URL_SAFE_NO_PAD
         .decode(b64_nonce)
-        .map_err(|_| LfsTokenError::Malformed)?;
+        .map_err(|_| OmniCacheProxyError::MalformedToken)?;
     if nonce.len() != 16 {
-        return Err(LfsTokenError::Malformed);
+        return Err(OmniCacheProxyError::MalformedToken);
     }
     let ciphertext = URL_SAFE_NO_PAD
         .decode(b64_ct)
-        .map_err(|_| LfsTokenError::Malformed)?;
+        .map_err(|_| OmniCacheProxyError::MalformedToken)?;
     let plaintext = xor_keystream(key_bytes, &nonce, &ciphertext);
     let payload: SealedLfsAction =
-        serde_json::from_slice(&plaintext).map_err(|_| LfsTokenError::Malformed)?;
+        serde_json::from_slice(&plaintext).map_err(|_| OmniCacheProxyError::MalformedToken)?;
 
     if payload.route_id != expected_route_id {
-        return Err(LfsTokenError::RouteMismatch);
+        return Err(OmniCacheProxyError::RouteMismatch);
     }
     if now_secs >= payload.exp {
-        return Err(LfsTokenError::Expired);
+        return Err(OmniCacheProxyError::TokenExpired);
     }
     Ok(payload)
 }
@@ -193,12 +179,12 @@ mod tests {
         // Wrong route fails closed.
         assert_eq!(
             verify_lfs_action(&new_ring, &token, "other", 1_500),
-            Err(LfsTokenError::RouteMismatch)
+            Err(OmniCacheProxyError::RouteMismatch)
         );
         // Expired fails closed.
         assert_eq!(
             verify_lfs_action(&new_ring, &token, "default", 2_000),
-            Err(LfsTokenError::Expired)
+            Err(OmniCacheProxyError::TokenExpired)
         );
         // Tampered ciphertext/signature fails closed.
         let mut tampered = token.clone();

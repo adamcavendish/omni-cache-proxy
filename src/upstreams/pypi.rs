@@ -14,9 +14,10 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::Upstream;
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
 use crate::config::PypiRouteConfig;
 use crate::singleflight::{Flight, Flights};
@@ -45,17 +46,18 @@ use download::{Claim, Downloads};
 use format::Accept;
 pub use format::SimpleFormat;
 
-type IndexResult = Result<ProxyHttpResponse, String>;
 type IndexFlightKey = (String, String, Accept);
 
 pub struct PypiAdapter {
     routes: BTreeMap<String, PypiRouteConfig>,
-    in_flight_indexes: Flights<IndexFlightKey, IndexResult>,
+    in_flight_indexes: Flights<IndexFlightKey, Result<ProxyHttpResponse, OmniCacheProxyError>>,
     downloads: Downloads,
 }
 
 impl PypiAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, PypiRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, PypiRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_indexes: Flights::default(),
@@ -285,11 +287,11 @@ impl Upstream<'_, PypiAdapter> {
         project: &str,
         accept: &Accept,
         client_headers: &HeaderMap,
-    ) -> Option<IndexResult> {
+    ) -> Option<Result<ProxyHttpResponse, OmniCacheProxyError>> {
         let preferred = accept.preferred();
         for format in std::iter::once(preferred).chain(accept.fallback()) {
             let key = project_index_cache_key(route_id, project, format);
-            let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await else {
+            let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await else {
                 continue;
             };
             if !can_reuse_without_revalidation(
@@ -300,7 +302,7 @@ impl Upstream<'_, PypiAdapter> {
             ) {
                 continue;
             }
-            let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await else {
+            let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await else {
                 return None;
             };
             // A previously requested HTML-only page is not evidence that a
@@ -338,7 +340,7 @@ impl Upstream<'_, PypiAdapter> {
         route: &PypiRouteConfig,
         project: &str,
         accept: &Accept,
-    ) -> IndexResult {
+    ) -> Result<ProxyHttpResponse, OmniCacheProxyError> {
         // A JSON-only request cannot share an HTML fallback with pip.
         let flight_key = (route_id.to_owned(), project.to_owned(), accept.clone());
         let leader = match self.adapter.in_flight_indexes.join(flight_key).await {
@@ -362,13 +364,10 @@ impl Upstream<'_, PypiAdapter> {
         route: &PypiRouteConfig,
         project: &str,
         accept: &Accept,
-    ) -> IndexResult {
+    ) -> Result<ProxyHttpResponse, OmniCacheProxyError> {
         let preferred = accept.preferred();
         let key = project_index_cache_key(route_id, project, preferred);
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
         let upstream_url = format!(
             "{}/{project}/",
             route.upstream_simple_url.trim_end_matches('/')
@@ -407,7 +406,7 @@ impl Upstream<'_, PypiAdapter> {
             && (headers.contains_key(http::header::IF_NONE_MATCH)
                 || headers.contains_key(http::header::IF_MODIFIED_SINCE))
             && (media.is_none() || actual == Some(preferred))
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             let (body, etag) = self.rewrite_project_index(
                 route_id,
@@ -467,24 +466,24 @@ impl Upstream<'_, PypiAdapter> {
             return Ok(ProxyHttpResponse {
                 status,
                 headers,
-                body: response_body.bytes().await.unwrap_or_default(),
+                body: response_body.bytes().await?,
             });
         }
         if status == StatusCode::NOT_ACCEPTABLE {
             return Ok(not_acceptable());
         }
         if status != StatusCode::OK {
-            return Err(format!("PyPI upstream returned HTTP {status}"));
+            return Err(OmniCacheProxyError::DependencyStatus {
+                resource: "PyPI",
+                status,
+            });
         }
 
-        let format = actual.ok_or("unsupported PyPI project index Content-Type")?;
+        let format = actual.ok_or(OmniCacheProxyError::InvalidMetadata("PyPI"))?;
         let Some(content_type) = accept.content_type(format, origin_type) else {
             return Ok(not_acceptable());
         };
-        let raw_bytes = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading PyPI project index: {e}"))?;
+        let raw_bytes = response_body.bytes().await?;
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
         let decoded = maybe_gunzip(&resp_headers, raw_bytes)?;
@@ -547,12 +546,12 @@ impl Upstream<'_, PypiAdapter> {
         project: &str,
         format: SimpleFormat,
         raw_body: &[u8],
-    ) -> Result<(Bytes, String), String> {
+    ) -> Result<(Bytes, String), OmniCacheProxyError> {
         let mut base_url = Url::parse(&format!(
             "{}/{project}/",
             route.upstream_simple_url.trim_end_matches('/')
         ))
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| OmniCacheProxyError::InvalidUrl)?;
         if let Some(path) = index_path {
             base_url.set_path(path);
         }
@@ -589,14 +588,14 @@ impl Upstream<'_, PypiAdapter> {
         base_url: &Url,
         raw_body: &[u8],
         exp: i64,
-    ) -> Result<Bytes, String> {
+    ) -> Result<Bytes, OmniCacheProxyError> {
         let mut doc: serde_json::Value = serde_json::from_slice(raw_body)
-            .map_err(|e| format!("invalid PEP 691 JSON from upstream: {e}"))?;
+            .map_err(|_| OmniCacheProxyError::InvalidMetadata("PyPI"))?;
 
         let files = doc
             .get_mut("files")
             .and_then(|v| v.as_array_mut())
-            .ok_or("invalid PEP 691 project index: missing files array")?;
+            .ok_or(OmniCacheProxyError::InvalidMetadata("PyPI"))?;
         for item in files {
             let Some(obj) = item.as_object_mut() else {
                 continue;
@@ -644,8 +643,7 @@ impl Upstream<'_, PypiAdapter> {
                     metadata_sha256,
                     exp,
                 },
-            )
-            .map_err(|e| e.to_string())?;
+            )?;
 
             let proxy_url = format!(
                 "{}/pypi/{route_id}/files/{sealed}/{filename}",
@@ -666,9 +664,9 @@ impl Upstream<'_, PypiAdapter> {
         base_url: &Url,
         raw_body: &[u8],
         exp: i64,
-    ) -> Result<Bytes, String> {
+    ) -> Result<Bytes, OmniCacheProxyError> {
         let html = std::str::from_utf8(raw_body)
-            .map_err(|_| "PyPI Simple HTML is not valid UTF-8".to_owned())?;
+            .map_err(|_| OmniCacheProxyError::InvalidUtf8("Simple HTML"))?;
 
         // Match `<a ...>...</a>` tags case-insensitively without altering other attributes
         // (`data-requires-python`, `data-yanked`, `data-core-metadata`, `data-dist-info-metadata`).
@@ -866,7 +864,7 @@ impl Upstream<'_, PypiAdapter> {
         let allow_cache = shareable_request(client_headers);
         if allow_cache
             && let Some(ref key) = cache_key
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(key).await
         {
             if method == Method::HEAD {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
@@ -891,7 +889,7 @@ impl Upstream<'_, PypiAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return buffered(resp);
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(key, &entry).await {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 self.ctx
                     .metrics
@@ -998,7 +996,9 @@ impl Upstream<'_, PypiAdapter> {
 
         if let (Some(leader), Some(key), Some(sha)) = (leader, cache_key, expected_sha.as_deref())
             && cacheable
-            && let Some(writer) = download::begin(&self.ctx.spool, length).await
+            && let Ok(writer) = download::begin(&self.ctx.spool, length)
+                .await
+                .inspect_err(|error| tracing::debug!(%error, "PyPI staging unavailable"))
         {
             let publication = download::Publication {
                 cache: self.ctx.cache.clone(),
@@ -1039,7 +1039,7 @@ impl Upstream<'_, PypiAdapter> {
         route: &'a PypiRouteConfig,
         method: &Method,
         client_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         let mut current_url = initial_url.to_owned();
         let mut allowed_hosts = route.allowed_file_hosts.clone();
         if let Ok(u) = Url::parse(&route.upstream_simple_url)
@@ -1059,9 +1059,7 @@ impl Upstream<'_, PypiAdapter> {
             {
                 policy.allowed_ports.push(port);
             }
-            let target = ApprovedTarget::approve(&current_url, &policy)
-                .await
-                .map_err(|e| format!("PyPI file hop rejected: {e}"))?;
+            let target = ApprovedTarget::approve(&current_url, &policy).await?;
 
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -1093,8 +1091,7 @@ impl Upstream<'_, PypiAdapter> {
             let resp = self
                 .client_for(route)
                 .send(&target, method.clone(), headers, None)
-                .await
-                .map_err(|e| format!("PyPI upstream file fetch failed: {e}"))?;
+                .await?;
 
             tracing::debug!(
                 surface = "pypi_file",
@@ -1111,13 +1108,13 @@ impl Upstream<'_, PypiAdapter> {
                 let next = target
                     .url
                     .join(loc)
-                    .map_err(|e| format!("invalid PyPI redirect location: {e}"))?;
+                    .map_err(|_| OmniCacheProxyError::InvalidRedirect)?;
                 current_url = next.into();
                 continue;
             }
             return Ok(resp);
         }
-        Err("exceeded maximum PyPI redirect hops".into())
+        Err(OmniCacheProxyError::RedirectLimit)
     }
 
     /// Refresh each supported representation. Static indexes may offer only HTML.
@@ -1147,8 +1144,14 @@ impl Upstream<'_, PypiAdapter> {
         for fmt in [SimpleFormat::Json, SimpleFormat::Html] {
             let key = project_index_cache_key(route_id, &normalized, fmt);
             let prev_gen = match self.ctx.cache.lookup(&key).await {
-                LookupResult::Hit(e) => Some(e.generation),
-                _ => None,
+                Ok(entry) => entry.map(|e| e.generation),
+                Err(error) => {
+                    return ResourceRefreshResult {
+                        resource: normalized,
+                        outcome: ResourceRefreshOutcome::Failed,
+                        detail: Some(error.to_string()),
+                    };
+                }
             };
             match self
                 .revalidate_project_index_from_origin(
@@ -1161,7 +1164,7 @@ impl Upstream<'_, PypiAdapter> {
             {
                 Ok(out) if out.status == StatusCode::OK => {
                     supported = true;
-                    if let LookupResult::Hit(now_entry) = self.ctx.cache.lookup(&key).await
+                    if let Ok(Some(now_entry)) = self.ctx.cache.lookup(&key).await
                         && prev_gen != Some(now_entry.generation)
                     {
                         any_updated = true;
@@ -1179,7 +1182,7 @@ impl Upstream<'_, PypiAdapter> {
                     return ResourceRefreshResult {
                         resource: normalized,
                         outcome: ResourceRefreshOutcome::Failed,
-                        detail: Some(e),
+                        detail: Some(e.to_string()),
                     };
                 }
             }
@@ -1283,7 +1286,7 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn maybe_gunzip(headers: &HeaderMap, raw: Bytes) -> Result<Bytes, String> {
+fn maybe_gunzip(headers: &HeaderMap, raw: Bytes) -> Result<Bytes, OmniCacheProxyError> {
     let is_gzip = headers
         .get(http::header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -1295,7 +1298,7 @@ fn maybe_gunzip(headers: &HeaderMap, raw: Bytes) -> Result<Bytes, String> {
     let mut out = Vec::new();
     decoder
         .read_to_end(&mut out)
-        .map_err(|e| format!("gzip decode failed: {e}"))?;
+        .map_err(|e| OmniCacheProxyError::decode("gzip", e))?;
     Ok(Bytes::from(out))
 }
 
@@ -1339,11 +1342,11 @@ fn buffered(response: ProxyHttpResponse) -> Response {
     response.into_http_response().map(Body::from)
 }
 
-fn file_error(status: StatusCode, msg: &str) -> Response {
+fn file_error(status: StatusCode, msg: &(impl std::fmt::Display + ?Sized)) -> Response {
     buffered(text_error(status, msg))
 }
 
-fn text_error(status: StatusCode, msg: &str) -> ProxyHttpResponse {
+fn text_error(status: StatusCode, msg: &(impl std::fmt::Display + ?Sized)) -> ProxyHttpResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
@@ -1352,7 +1355,7 @@ fn text_error(status: StatusCode, msg: &str) -> ProxyHttpResponse {
     ProxyHttpResponse {
         status,
         headers,
-        body: Bytes::from(msg.to_owned()),
+        body: Bytes::from(msg.to_string()),
     }
 }
 

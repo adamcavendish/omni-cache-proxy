@@ -13,8 +13,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+use omni_cache_proxy::OmniCacheProxyError;
 use omni_cache_proxy::cache::backend::{
-    ConditionalGetResult, InMemoryObjectStore, ObjectStore, StoreError, StoreFuture, StoredObject,
+    ConditionalGetResult, InMemoryObjectStore, ObjectStore, StoreFuture, StoredObject,
 };
 use omni_cache_proxy::cache::clock::MockClock;
 use omni_cache_proxy::cache::spool::StagedObject;
@@ -386,7 +387,7 @@ impl ObjectStore for GatedStore {
             self.started.add_permits(1);
             self.release.acquire().await.unwrap().forget();
             if self.fail {
-                return Err(StoreError::Unavailable("injected PUT failure".into()));
+                return Err(OmniCacheProxyError::StoreUnavailable);
             }
             self.inner.put_staged_if_absent(key, prefix, staged).await
         })

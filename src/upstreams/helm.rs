@@ -19,15 +19,15 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 use url::Url;
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::HelmRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
@@ -65,13 +65,13 @@ fn is_safe_segment(seg: &str) -> bool {
 }
 
 /// Classifies and validates a `/helm/<route>/<remainder>` relative path.
-pub fn parse_helm_path(remainder: &str) -> Result<HelmSurface, String> {
+pub fn parse_helm_path(remainder: &str) -> Result<HelmSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty Helm repository path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Helm"));
     }
     if trimmed.contains('\\') || trimmed.contains('?') || trimmed.contains('#') {
-        return Err("invalid characters in Helm repository path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Helm"));
     }
 
     if trimmed == "index.yaml" {
@@ -80,7 +80,7 @@ pub fn parse_helm_path(remainder: &str) -> Result<HelmSurface, String> {
 
     let segments: Vec<&str> = trimmed.split('/').collect();
     if segments.iter().any(|s| !is_safe_segment(s)) {
-        return Err(format!("invalid Helm path segment in `{trimmed}`"));
+        return Err(OmniCacheProxyError::InvalidPath("Helm"));
     }
 
     let leaf = *segments.last().unwrap();
@@ -95,7 +95,7 @@ pub fn parse_helm_path(remainder: &str) -> Result<HelmSurface, String> {
         });
     }
 
-    Err(format!("unsupported Helm repository surface `{trimmed}`"))
+    Err(OmniCacheProxyError::InvalidPath("Helm"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,16 +125,18 @@ fn extract_leaf_filename(raw_url: &str) -> Option<String> {
     }
 }
 
-fn resolve_chart_upstream_url(upstream_base_url: &str, raw_url: &str) -> Result<String, String> {
+fn resolve_chart_upstream_url(
+    upstream_base_url: &str,
+    raw_url: &str,
+) -> Result<String, OmniCacheProxyError> {
     if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
         return Ok(raw_url.to_owned());
     }
     let base_with_slash = format!("{}/", upstream_base_url.trim_end_matches('/'));
-    let base =
-        Url::parse(&base_with_slash).map_err(|e| format!("invalid Helm upstream_base_url: {e}"))?;
+    let base = Url::parse(&base_with_slash).map_err(|_| OmniCacheProxyError::InvalidUrl)?;
     base.join(raw_url.trim_start_matches('/'))
         .map(|u| u.to_string())
-        .map_err(|e| format!("invalid relative Helm chart URL `{raw_url}`: {e}"))
+        .map_err(|_| OmniCacheProxyError::InvalidUrl)
 }
 
 /// Parses a standard Helm `index.yaml` into a lookup map from normalized relative path
@@ -143,12 +145,15 @@ pub fn parse_helm_index_yaml(
     raw: &[u8],
     upstream_base_url: &str,
     max_bytes: usize,
-) -> Result<HashMap<String, HelmChartEntry>, String> {
+) -> Result<HashMap<String, HelmChartEntry>, OmniCacheProxyError> {
     if raw.len() > max_bytes {
-        return Err(format!("Helm index.yaml exceeded {} byte cap", max_bytes));
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "Helm index.yaml",
+            limit: max_bytes as u64,
+        });
     }
-    let text =
-        std::str::from_utf8(raw).map_err(|e| format!("Helm index.yaml is not valid UTF-8: {e}"))?;
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| OmniCacheProxyError::InvalidUtf8("Helm index.yaml"))?;
 
     let mut map = HashMap::new();
     let mut in_entries = false;
@@ -311,12 +316,15 @@ pub fn rewrite_helm_index_yaml(
     public_base_url: &str,
     route_id: &str,
     max_bytes: usize,
-) -> Result<Bytes, String> {
+) -> Result<Bytes, OmniCacheProxyError> {
     if raw.len() > max_bytes {
-        return Err(format!("Helm index.yaml exceeded {} byte cap", max_bytes));
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "Helm index.yaml",
+            limit: max_bytes as u64,
+        });
     }
-    let text =
-        std::str::from_utf8(raw).map_err(|e| format!("Helm index.yaml is not valid UTF-8: {e}"))?;
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| OmniCacheProxyError::InvalidUtf8("Helm index.yaml"))?;
     let base = public_base_url.trim_end_matches('/');
 
     let mut out = String::with_capacity(text.len());
@@ -399,11 +407,13 @@ struct IndexFetchOutcome {
 
 pub struct HelmAdapter {
     routes: BTreeMap<String, HelmRouteConfig>,
-    in_flight_index: Flights<String, Result<IndexFetchOutcome, String>>,
+    in_flight_index: Flights<String, Result<IndexFetchOutcome, OmniCacheProxyError>>,
 }
 
 impl HelmAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, HelmRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, HelmRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_index: Flights::default(),
@@ -418,7 +428,7 @@ impl Upstream<'_, HelmAdapter> {
         format!("{}/helm/{route_id}", self.public_base_url())
     }
 
-    fn policy_for(&self, route: &HelmRouteConfig) -> Result<TargetPolicy, String> {
+    fn policy_for(&self, route: &HelmRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
         build_target_policy(
             &route.upstream_base_url,
             &route.allowed_chart_hosts,
@@ -548,7 +558,7 @@ impl Upstream<'_, HelmAdapter> {
             Err(e) => ResourceRefreshResult {
                 resource: "index.yaml".into(),
                 outcome: ResourceRefreshOutcome::Failed,
-                detail: Some(e),
+                detail: Some(e.to_string()),
             },
         }
     }
@@ -658,7 +668,7 @@ impl Upstream<'_, HelmAdapter> {
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -672,7 +682,7 @@ impl Upstream<'_, HelmAdapter> {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 match rewrite_helm_index_yaml(
                     &opened.body,
                     self.public_base_url(),
@@ -738,12 +748,12 @@ impl Upstream<'_, HelmAdapter> {
         route_id: &str,
         route: &HelmRouteConfig,
         force_revalidate: bool,
-    ) -> Result<IndexFetchOutcome, String> {
+    ) -> Result<IndexFetchOutcome, OmniCacheProxyError> {
         let flight_key = format!("{route_id}:index.yaml:{force_revalidate}");
         let leader = match self.adapter.in_flight_index.join(flight_key).await {
             Flight::Leader(leader) => leader,
             Flight::Follower(Some(result)) => return result,
-            Flight::Follower(None) => return Err("Helm index singleflight leader aborted".into()),
+            Flight::Follower(None) => return Err(OmniCacheProxyError::ReadCancelled),
         };
         let result = self
             .fetch_or_revalidate_index_inner(route_id, route, force_revalidate)
@@ -756,12 +766,9 @@ impl Upstream<'_, HelmAdapter> {
         route_id: &str,
         route: &HelmRouteConfig,
         force_revalidate: bool,
-    ) -> Result<IndexFetchOutcome, String> {
+    ) -> Result<IndexFetchOutcome, OmniCacheProxyError> {
         let key = helm_cache_key(route_id, "index", "index.yaml");
-        let prev_entry = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(e) => Some(e),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let prev_entry = self.lookup_for_forwarding(&key).await;
 
         if !force_revalidate
             && let Some(ref e) = prev_entry
@@ -771,7 +778,7 @@ impl Upstream<'_, HelmAdapter> {
                 &HeaderMap::new(),
                 self.ctx.cache.clock().now_secs(),
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, e).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, e).await
         {
             return Ok(IndexFetchOutcome {
                 status: StatusCode::OK,
@@ -825,7 +832,7 @@ impl Upstream<'_, HelmAdapter> {
                 .cache
                 .revise_revalidated(&key, &prev, merged_validator.clone())
                 .await;
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &prev).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &prev).await {
                 self.ctx
                     .metrics
                     .revalidated_hits
@@ -854,17 +861,14 @@ impl Upstream<'_, HelmAdapter> {
             });
         }
 
-        let raw_wire = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading Helm index.yaml: {e}"))?;
+        let raw_wire = response_body.bytes().await?;
         let raw = maybe_gunzip(&resp_headers, &raw_wire)?;
         if raw.len() > route.max_index_bytes as usize {
             self.ctx.metrics.record_integrity_failure();
-            return Err(format!(
-                "Helm index.yaml exceeded {} byte cap",
-                route.max_index_bytes
-            ));
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "Helm index.yaml",
+                limit: route.max_index_bytes,
+            });
         }
 
         // Validate UTF-8 and index structure before caching.
@@ -931,16 +935,16 @@ impl Upstream<'_, HelmAdapter> {
         route_id: &str,
         route: &HelmRouteConfig,
         rel_path: &str,
-    ) -> Result<Option<HelmChartEntry>, ProxyHttpResponse> {
+    ) -> Result<Option<HelmChartEntry>, OmniCacheProxyError> {
         let idx_out = match self.fetch_or_revalidate_index(route_id, route, false).await {
             Ok(out) if out.status.is_success() => out,
             Ok(out) => {
-                return Err(text_error(
-                    out.status,
-                    &format!("Helm index.yaml returned HTTP {}", out.status.as_u16()),
-                ));
+                return Err(OmniCacheProxyError::DependencyStatus {
+                    resource: "Helm index.yaml",
+                    status: out.status,
+                });
             }
-            Err(msg) => return Err(text_error(StatusCode::BAD_GATEWAY, &msg)),
+            Err(msg) => return Err(msg),
         };
         let entries = match parse_helm_index_yaml(
             &idx_out.body,
@@ -948,7 +952,7 @@ impl Upstream<'_, HelmAdapter> {
             route.max_index_bytes as usize,
         ) {
             Ok(m) => m,
-            Err(e) => return Err(text_error(StatusCode::BAD_GATEWAY, &e)),
+            Err(e) => return Err(e),
         };
 
         let leaf = rel_path.rsplit('/').next().unwrap_or(rel_path);
@@ -965,7 +969,7 @@ impl Upstream<'_, HelmAdapter> {
         let key = helm_cache_key(route_id, "chart", rel_path);
         let default_ct = "application/gzip";
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
@@ -991,7 +995,7 @@ impl Upstream<'_, HelmAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -1006,7 +1010,7 @@ impl Upstream<'_, HelmAdapter> {
 
         let chart_entry = match self.resolve_chart(route_id, route, rel_path).await {
             Ok(entry) => entry,
-            Err(response) => return response,
+            Err(error) => return text_error(error.dependency_status(), &error),
         };
         let (upstream_url, expected_sha256) = match chart_entry {
             Some(ce) => (ce.upstream_url, ce.sha256_hex),
@@ -1069,11 +1073,9 @@ impl Upstream<'_, HelmAdapter> {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
-        let mut spool_writer = match self.ctx.spool.begin(content_len_hint) {
+        let spool_writer = match self.ctx.spool.begin(content_len_hint) {
             Ok(w) => w,
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -1114,41 +1116,9 @@ impl Upstream<'_, HelmAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("Helm chart stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "Helm chart exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         let actual_sha256 = staged.sha256_hex().to_owned();
@@ -1224,14 +1194,14 @@ impl Upstream<'_, HelmAdapter> {
         let key = helm_cache_key(route_id, "prov", rel_path);
         let default_ct = "text/plain; charset=utf-8";
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -1261,7 +1231,7 @@ impl Upstream<'_, HelmAdapter> {
                 route.upstream_base_url.trim_end_matches('/'),
                 rel_path
             ),
-            Err(response) => return response,
+            Err(error) => return text_error(error.dependency_status(), &error),
         };
         let resp = match send_get_following_redirects(
             self.client_for(route),

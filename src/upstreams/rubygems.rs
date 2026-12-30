@@ -16,14 +16,14 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::RubyGemsRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
@@ -65,13 +65,13 @@ fn is_safe_segment(seg: &str) -> bool {
 }
 
 /// Classifies and validates a `/rubygems/<route>/<remainder>` relative path.
-pub fn parse_rubygems_path(remainder: &str) -> Result<RubyGemsSurface, String> {
+pub fn parse_rubygems_path(remainder: &str) -> Result<RubyGemsSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty RubyGems path".into());
+        return Err(OmniCacheProxyError::InvalidPath("RubyGems"));
     }
     if trimmed.contains('\\') || trimmed.contains('?') || trimmed.contains('#') {
-        return Err("invalid characters in RubyGems path".into());
+        return Err(OmniCacheProxyError::InvalidPath("RubyGems"));
     }
 
     match trimmed {
@@ -87,7 +87,7 @@ pub fn parse_rubygems_path(remainder: &str) -> Result<RubyGemsSurface, String> {
 
     let segments: Vec<&str> = trimmed.split('/').collect();
     if segments.iter().any(|s| !is_safe_segment(s)) {
-        return Err(format!("invalid RubyGems path segment in `{trimmed}`"));
+        return Err(OmniCacheProxyError::InvalidPath("RubyGems"));
     }
 
     match segments.as_slice() {
@@ -106,7 +106,7 @@ pub fn parse_rubygems_path(remainder: &str) -> Result<RubyGemsSurface, String> {
                 filename: (*filename).to_owned(),
             })
         }
-        _ => Err(format!("unsupported RubyGems surface `{trimmed}`")),
+        _ => Err(OmniCacheProxyError::InvalidPath("RubyGems")),
     }
 }
 
@@ -115,15 +115,15 @@ pub fn parse_rubygems_path(remainder: &str) -> Result<RubyGemsSurface, String> {
 pub fn parse_compact_index_info(
     raw: &[u8],
     max_bytes: usize,
-) -> Result<HashMap<String, String>, String> {
+) -> Result<HashMap<String, String>, OmniCacheProxyError> {
     if raw.len() > max_bytes {
-        return Err(format!(
-            "RubyGems compact index /info exceeded {} byte cap",
-            max_bytes
-        ));
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "RubyGems",
+            limit: max_bytes as u64,
+        });
     }
-    let text = std::str::from_utf8(raw)
-        .map_err(|e| format!("RubyGems /info document is not valid UTF-8: {e}"))?;
+    let text =
+        std::str::from_utf8(raw).map_err(|_| OmniCacheProxyError::InvalidUtf8("RubyGems"))?;
 
     let mut out = HashMap::new();
     for line in text.lines() {
@@ -195,11 +195,13 @@ struct IndexFetchOutcome {
 
 pub struct RubyGemsAdapter {
     routes: BTreeMap<String, RubyGemsRouteConfig>,
-    in_flight_index: Flights<String, Result<IndexFetchOutcome, String>>,
+    in_flight_index: Flights<String, Result<IndexFetchOutcome, OmniCacheProxyError>>,
 }
 
 impl RubyGemsAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, RubyGemsRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, RubyGemsRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_index: Flights::default(),
@@ -225,7 +227,7 @@ impl Upstream<'_, RubyGemsAdapter> {
         &self,
         base_url: &str,
         route: &RubyGemsRouteConfig,
-    ) -> Result<TargetPolicy, String> {
+    ) -> Result<TargetPolicy, OmniCacheProxyError> {
         build_target_policy(
             base_url,
             &route.allowed_redirect_hosts,
@@ -479,7 +481,7 @@ impl Upstream<'_, RubyGemsAdapter> {
             Err(err) => ResourceRefreshResult {
                 resource: rel_path,
                 outcome: ResourceRefreshOutcome::Failed,
-                detail: Some(err),
+                detail: Some(err.to_string()),
             },
         }
     }
@@ -596,7 +598,7 @@ impl Upstream<'_, RubyGemsAdapter> {
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -629,7 +631,7 @@ impl Upstream<'_, RubyGemsAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -661,7 +663,7 @@ impl Upstream<'_, RubyGemsAdapter> {
                 }
                 // Re-check cached Range if caller requested incremental byte slice (Bundler Compact Index).
                 if client_headers.contains_key(http::header::RANGE)
-                    && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+                    && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
                     && let Some((range_resp, served)) = try_serve_cached_range(
                         &self.ctx.cache,
                         &key,
@@ -707,13 +709,13 @@ impl Upstream<'_, RubyGemsAdapter> {
         default_ct: &str,
         max_bytes: usize,
         force_revalidate: bool,
-    ) -> Result<IndexFetchOutcome, String> {
+    ) -> Result<IndexFetchOutcome, OmniCacheProxyError> {
         let flight_key = format!("{route_id}:{surface_name}:{rel_path}:{force_revalidate}");
         let leader = match self.adapter.in_flight_index.join(flight_key).await {
             Flight::Leader(leader) => leader,
             Flight::Follower(Some(result)) => return result,
             Flight::Follower(None) => {
-                return Err("RubyGems index singleflight leader aborted".into());
+                return Err(OmniCacheProxyError::ReadCancelled);
             }
         };
         let result = self
@@ -742,12 +744,9 @@ impl Upstream<'_, RubyGemsAdapter> {
         default_ct: &str,
         max_bytes: usize,
         force_revalidate: bool,
-    ) -> Result<IndexFetchOutcome, String> {
+    ) -> Result<IndexFetchOutcome, OmniCacheProxyError> {
         let key = rubygems_cache_key(route_id, surface_name, rel_path);
-        let prev_entry = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(e) => Some(e),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let prev_entry = self.lookup_for_forwarding(&key).await;
 
         if !force_revalidate
             && let Some(ref e) = prev_entry
@@ -757,7 +756,7 @@ impl Upstream<'_, RubyGemsAdapter> {
                 &HeaderMap::new(),
                 self.ctx.cache.clock().now_secs(),
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, e).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, e).await
         {
             let ct = find_header(&opened.meta.headers, "content-type")
                 .unwrap_or(default_ct)
@@ -812,7 +811,7 @@ impl Upstream<'_, RubyGemsAdapter> {
                 .cache
                 .revise_revalidated(&key, &prev, merged_validator.clone())
                 .await;
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &prev).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &prev).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -846,17 +845,13 @@ impl Upstream<'_, RubyGemsAdapter> {
             });
         }
 
-        let raw = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed to read RubyGems index body: {e}"))?;
+        let raw = response_body.bytes().await?;
         if raw.len() > max_bytes {
             self.ctx.metrics.record_integrity_failure();
-            return Err(format!(
-                "RubyGems index `{rel_path}` exceeded max cap ({} > {})",
-                raw.len(),
-                max_bytes
-            ));
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "RubyGems",
+                limit: max_bytes as u64,
+            });
         }
 
         // Validate /info/<gem> syntax before publishing to cache.
@@ -924,14 +919,14 @@ impl Upstream<'_, RubyGemsAdapter> {
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
         let key = rubygems_cache_key(route_id, "gemspec", rel_path);
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or("application/octet-stream")
                     .to_owned();
@@ -1045,7 +1040,7 @@ impl Upstream<'_, RubyGemsAdapter> {
         route_id: &str,
         route: &RubyGemsRouteConfig,
         filename: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, OmniCacheProxyError> {
         let candidates = gem_filename_candidates(filename);
         let mut last_err = None;
         for (gem_name, ver_platform) in candidates {
@@ -1072,10 +1067,10 @@ impl Upstream<'_, RubyGemsAdapter> {
                 }
                 Ok(out) if out.status == StatusCode::NOT_FOUND => continue,
                 Ok(out) => {
-                    last_err = Some(format!(
-                        "RubyGems /info/{gem_name} returned HTTP {}",
-                        out.status.as_u16()
-                    ));
+                    last_err = Some(OmniCacheProxyError::DependencyStatus {
+                        resource: "RubyGems /info",
+                        status: out.status,
+                    });
                 }
                 Err(e) => {
                     last_err = Some(e);
@@ -1100,7 +1095,7 @@ impl Upstream<'_, RubyGemsAdapter> {
         let default_ct = "application/octet-stream";
 
         // Fast path: immutable `.gem` hit in shared RustFS cache.
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
@@ -1126,7 +1121,7 @@ impl Upstream<'_, RubyGemsAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -1195,11 +1190,9 @@ impl Upstream<'_, RubyGemsAdapter> {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
-        let mut spool_writer = match self.ctx.spool.begin(content_len_hint) {
+        let spool_writer = match self.ctx.spool.begin(content_len_hint) {
             Ok(w) => w,
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -1240,41 +1233,9 @@ impl Upstream<'_, RubyGemsAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("RubyGems archive stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "RubyGems archive exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         let actual_sha256 = staged.sha256_hex().to_owned();

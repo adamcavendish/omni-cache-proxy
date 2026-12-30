@@ -7,24 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use http::StatusCode;
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use tokio::sync::RwLock;
 
-use crate::cache::s3_sigv4::{S3Client, S3Error, S3PutResult};
+use crate::cache::s3_sigv4::{S3Client, S3PutResult};
 use crate::cache::spool::StagedObject;
-
-#[derive(Debug, Error)]
-pub enum StoreError {
-    #[error("object not found")]
-    NotFound,
-    #[error("conditional precondition failed (CAS conflict)")]
-    PreconditionFailed,
-    #[error("object store timeout or unknown outcome: {0}")]
-    UnknownOutcome(String),
-    #[error("object store unavailable: {0}")]
-    Unavailable(String),
-}
+use crate::{HttpPhase, OmniCacheProxyError};
 
 #[derive(Debug, Clone)]
 pub struct StoredObject {
@@ -39,7 +27,8 @@ pub enum ConditionalGetResult {
     Found(StoredObject),
 }
 
-pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StoreError>> + Send + 'a>>;
+pub type StoreFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, OmniCacheProxyError>> + Send + 'a>>;
 
 /// Minimal object storage primitive interface shared by `InMemoryObjectStore` and `RustFsObjectStore`.
 pub trait ObjectStore: Send + Sync {
@@ -62,15 +51,13 @@ pub trait ObjectStore: Send + Sync {
             let mut bytes = prefix.to_vec();
             let count = tokio::fs::File::open(staged.path())
                 .await
-                .map_err(|e| StoreError::Unavailable(e.to_string()))?
+                .map_err(|e| OmniCacheProxyError::io("read staged file", e))?
                 .take(staged.size().saturating_add(1))
                 .read_to_end(&mut bytes)
                 .await
-                .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+                .map_err(|e| OmniCacheProxyError::io("read staged file", e))?;
             if count as u64 != staged.size() {
-                return Err(StoreError::Unavailable(
-                    "staged object length changed".into(),
-                ));
+                return Err(OmniCacheProxyError::Integrity("staged file length"));
             }
             self.put_if_none_match_star(key, bytes.into()).await
         })
@@ -99,7 +86,7 @@ pub trait ObjectStore: Send + Sync {
 #[derive(Debug, Default)]
 pub struct InMemoryObjectStore {
     objects: RwLock<HashMap<String, StoredObject>>,
-    /// Fault hook: if set, the next PUT on the matching key commits to memory AND returns UnknownOutcome!
+    /// Fault hook: if set, the next PUT on the matching key commits to memory AND reports an uncertain outcome.
     lost_reply_key: RwLock<Option<String>>,
     /// Counter of conditional GETs issued (useful for verifying in-flight lookup coalescing).
     conditional_get_count: AtomicU64,
@@ -112,6 +99,17 @@ impl InMemoryObjectStore {
 
     pub async fn inject_lost_reply_once(&self, key: impl Into<String>) {
         *self.lost_reply_key.write().await = Some(key.into());
+    }
+
+    async fn check_reply(&self, key: &str) -> Result<(), OmniCacheProxyError> {
+        let mut lost = self.lost_reply_key.write().await;
+        if lost.as_deref() == Some(key) {
+            *lost = None;
+            return Err(OmniCacheProxyError::http(false, HttpPhase::Request, true)
+                .uncertain()
+                .context("store PUT"));
+        }
+        Ok(())
     }
 
     pub fn conditional_get_count(&self) -> u64 {
@@ -166,7 +164,7 @@ impl ObjectStore for InMemoryObjectStore {
             let etag = Self::compute_etag(&body);
             let mut guard = self.objects.write().await;
             if guard.contains_key(key) {
-                return Err(StoreError::PreconditionFailed);
+                return Err(OmniCacheProxyError::PreconditionFailed);
             }
             guard.insert(
                 key.to_owned(),
@@ -177,13 +175,7 @@ impl ObjectStore for InMemoryObjectStore {
             );
             drop(guard);
 
-            let mut lost = self.lost_reply_key.write().await;
-            if lost.as_deref() == Some(key) {
-                *lost = None;
-                return Err(StoreError::UnknownOutcome(
-                    "injected lost reply after physical commit".into(),
-                ));
-            }
+            self.check_reply(key).await?;
             Ok(etag)
         })
     }
@@ -199,7 +191,7 @@ impl ObjectStore for InMemoryObjectStore {
             let mut guard = self.objects.write().await;
             let matches = guard.get(key).is_some_and(|cur| cur.etag == etag);
             if !matches {
-                return Err(StoreError::PreconditionFailed);
+                return Err(OmniCacheProxyError::PreconditionFailed);
             }
             guard.insert(
                 key.to_owned(),
@@ -208,6 +200,8 @@ impl ObjectStore for InMemoryObjectStore {
                     bytes: body,
                 },
             );
+            drop(guard);
+            self.check_reply(key).await?;
             Ok(new_etag)
         })
     }
@@ -219,7 +213,7 @@ impl ObjectStore for InMemoryObjectStore {
                 .await
                 .get(key)
                 .cloned()
-                .ok_or(StoreError::NotFound)
+                .ok_or(OmniCacheProxyError::ObjectNotFound)
         })
     }
 
@@ -231,10 +225,10 @@ impl ObjectStore for InMemoryObjectStore {
     ) -> StoreFuture<'a, Bytes> {
         Box::pin(async move {
             let guard = self.objects.read().await;
-            let obj = guard.get(key).ok_or(StoreError::NotFound)?;
+            let obj = guard.get(key).ok_or(OmniCacheProxyError::ObjectNotFound)?;
             let len = obj.bytes.len() as u64;
             if start >= len || end_inclusive < start {
-                return Err(StoreError::Unavailable("invalid range".into()));
+                return Err(OmniCacheProxyError::InvalidRange);
             }
             let end = end_inclusive.min(len - 1) as usize;
             Ok(obj.bytes.slice(start as usize..=end))
@@ -261,26 +255,34 @@ impl RustFsObjectStore {
     }
 }
 
-fn map_s3_err(err: S3Error) -> StoreError {
-    match err {
-        S3Error::Http(e) => StoreError::UnknownOutcome(e.to_string()),
-        S3Error::Send(e) => StoreError::UnknownOutcome(e.to_string()),
-        other => StoreError::Unavailable(other.to_string()),
-    }
-}
-
-fn create_result(res: S3PutResult) -> Result<String, StoreError> {
+fn write_result(res: S3PutResult, operation: &'static str) -> Result<String, OmniCacheProxyError> {
     match res.status {
         s if s.is_success() => res
             .etag
-            .ok_or_else(|| StoreError::Unavailable("S3 PUT missing ETag".into())),
+            .filter(|tag| !tag.trim().is_empty())
+            .ok_or_else(|| OmniCacheProxyError::MissingEtag("PUT").uncertain()),
         StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => {
-            Err(StoreError::PreconditionFailed)
+            Err(OmniCacheProxyError::PreconditionFailed)
         }
-        status => Err(StoreError::Unavailable(format!(
-            "unexpected S3 conditional create status {status}"
-        ))),
+        status if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT => {
+            Err(OmniCacheProxyError::StorageStatus { operation, status }.uncertain())
+        }
+        status => Err(OmniCacheProxyError::StorageStatus { operation, status }),
     }
+}
+
+async fn read_object(resp: aioduct::Response) -> Result<StoredObject, OmniCacheProxyError> {
+    let etag = resp
+        .headers()
+        .get(http::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .filter(|tag| !tag.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or(OmniCacheProxyError::MissingEtag("GET"))?;
+    let bytes = resp.bytes().await.map_err(|e| {
+        OmniCacheProxyError::http(false, HttpPhase::Body, e.is_timeout()).context("S3 GET")
+    })?;
+    Ok(StoredObject { etag, bytes })
 }
 
 impl ObjectStore for RustFsObjectStore {
@@ -290,42 +292,25 @@ impl ObjectStore for RustFsObjectStore {
         if_none_match: Option<&'a str>,
     ) -> StoreFuture<'a, ConditionalGetResult> {
         Box::pin(async move {
-            let resp = self
-                .client
-                .get_object_raw(key, None, if_none_match)
-                .await
-                .map_err(map_s3_err)?;
+            let resp = self.client.get_object_raw(key, None, if_none_match).await?;
             match resp.status() {
-                StatusCode::NOT_MODIFIED => Ok(ConditionalGetResult::NotModified),
-                StatusCode::NOT_FOUND => Ok(ConditionalGetResult::NotFound),
-                StatusCode::OK => {
-                    let etag = resp
-                        .headers()
-                        .get(http::header::ETAG)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned)
-                        .ok_or_else(|| StoreError::Unavailable("S3 GET missing ETag".into()))?;
-                    let bytes = resp
-                        .bytes()
-                        .await
-                        .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-                    Ok(ConditionalGetResult::Found(StoredObject { etag, bytes }))
+                StatusCode::NOT_MODIFIED if if_none_match.is_some() => {
+                    Ok(ConditionalGetResult::NotModified)
                 }
-                status => Err(StoreError::Unavailable(format!(
-                    "unexpected S3 GET status {status}"
-                ))),
+                StatusCode::NOT_FOUND => Ok(ConditionalGetResult::NotFound),
+                StatusCode::OK => read_object(resp).await.map(ConditionalGetResult::Found),
+                status => Err(OmniCacheProxyError::StorageStatus {
+                    operation: "conditional GET",
+                    status,
+                }),
             }
         })
     }
 
     fn put_if_none_match_star<'a>(&'a self, key: &'a str, body: Bytes) -> StoreFuture<'a, String> {
         Box::pin(async move {
-            let res = self
-                .client
-                .put_object(key, body, Some("*"), None)
-                .await
-                .map_err(map_s3_err)?;
-            create_result(res)
+            let res = self.client.put_object(key, body, Some("*"), None).await?;
+            write_result(res, "conditional create")
         })
     }
 
@@ -336,12 +321,8 @@ impl ObjectStore for RustFsObjectStore {
         staged: &'a StagedObject,
     ) -> StoreFuture<'a, String> {
         Box::pin(async move {
-            let res = self
-                .client
-                .put_staged(key, prefix, staged)
-                .await
-                .map_err(map_s3_err)?;
-            create_result(res)
+            let res = self.client.put_staged(key, prefix, staged).await?;
+            write_result(res, "conditional create")
         })
     }
 
@@ -352,50 +333,21 @@ impl ObjectStore for RustFsObjectStore {
         etag: &'a str,
     ) -> StoreFuture<'a, String> {
         Box::pin(async move {
-            let res = self
-                .client
-                .put_object(key, body, None, Some(etag))
-                .await
-                .map_err(map_s3_err)?;
-            match res.status {
-                s if s.is_success() => res
-                    .etag
-                    .ok_or_else(|| StoreError::Unavailable("S3 PUT missing ETag".into())),
-                StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => {
-                    Err(StoreError::PreconditionFailed)
-                }
-                status => Err(StoreError::Unavailable(format!(
-                    "unexpected S3 CAS status {status}"
-                ))),
-            }
+            let res = self.client.put_object(key, body, None, Some(etag)).await?;
+            write_result(res, "CAS")
         })
     }
 
     fn get_object<'a>(&'a self, key: &'a str) -> StoreFuture<'a, StoredObject> {
         Box::pin(async move {
-            let resp = self
-                .client
-                .get_object_raw(key, None, None)
-                .await
-                .map_err(map_s3_err)?;
+            let resp = self.client.get_object_raw(key, None, None).await?;
             match resp.status() {
-                StatusCode::NOT_FOUND => Err(StoreError::NotFound),
-                StatusCode::OK => {
-                    let etag = resp
-                        .headers()
-                        .get(http::header::ETAG)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned)
-                        .unwrap_or_default();
-                    let bytes = resp
-                        .bytes()
-                        .await
-                        .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-                    Ok(StoredObject { etag, bytes })
-                }
-                status => Err(StoreError::Unavailable(format!(
-                    "unexpected S3 GET status {status}"
-                ))),
+                StatusCode::NOT_FOUND => Err(OmniCacheProxyError::ObjectNotFound),
+                StatusCode::OK => read_object(resp).await,
+                status => Err(OmniCacheProxyError::StorageStatus {
+                    operation: "GET",
+                    status,
+                }),
             }
         })
     }
@@ -411,31 +363,111 @@ impl ObjectStore for RustFsObjectStore {
             let resp = self
                 .client
                 .get_object_raw(key, Some(&range_hdr), None)
-                .await
-                .map_err(map_s3_err)?;
+                .await?;
             match resp.status() {
-                StatusCode::NOT_FOUND => Err(StoreError::NotFound),
-                StatusCode::PARTIAL_CONTENT | StatusCode::OK => resp
-                    .bytes()
-                    .await
-                    .map_err(|e| StoreError::Unavailable(e.to_string())),
-                status => Err(StoreError::Unavailable(format!(
-                    "unexpected S3 range GET status {status}"
-                ))),
+                StatusCode::NOT_FOUND => Err(OmniCacheProxyError::ObjectNotFound),
+                StatusCode::PARTIAL_CONTENT | StatusCode::OK => resp.bytes().await.map_err(|e| {
+                    OmniCacheProxyError::http(false, HttpPhase::Body, e.is_timeout())
+                        .context("S3 GET")
+                }),
+                status => Err(OmniCacheProxyError::StorageStatus {
+                    operation: "range GET",
+                    status,
+                }),
             }
         })
     }
 
     fn delete_object<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
         Box::pin(async move {
-            let status = self.client.delete_object(key).await.map_err(map_s3_err)?;
+            let status = self.client.delete_object(key).await?;
             if status.is_success() || status == StatusCode::NOT_FOUND {
                 Ok(())
             } else {
-                Err(StoreError::Unavailable(format!(
-                    "unexpected S3 DELETE status {status}"
-                )))
+                Err(OmniCacheProxyError::StorageStatus {
+                    operation: "DELETE",
+                    status,
+                })
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::cache::s3_sigv4::S3Config;
+    use crate::config::secrets::{SecretString, StorageCredentials};
+
+    #[test]
+    fn conditional_write_distinguishes_rejection_from_unknown_outcome() {
+        let failure = |status| write_result(S3PutResult { status, etag: None }, "CAS").unwrap_err();
+        for status in [StatusCode::CONFLICT, StatusCode::PRECONDITION_FAILED] {
+            assert_eq!(failure(status), OmniCacheProxyError::PreconditionFailed);
+        }
+        for status in [
+            StatusCode::OK,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            assert!(matches!(
+                failure(status),
+                OmniCacheProxyError::WriteOutcomeUnknown { .. }
+            ));
+        }
+        assert!(matches!(
+            failure(StatusCode::FORBIDDEN),
+            OmniCacheProxyError::StorageStatus {
+                status: StatusCode::FORBIDDEN,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn missing_etag_and_bucket_errors_never_become_misses_or_echo_storage_input() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(|method: http::Method| async move {
+            if method == http::Method::PUT {
+                (StatusCode::FORBIDDEN, "private-body")
+            } else {
+                (StatusCode::OK, "private-body")
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = S3Client::new(S3Config {
+            endpoint,
+            region: "test".into(),
+            bucket: "test".into(),
+            credentials: StorageCredentials {
+                access_key_id: SecretString::new("private-id"),
+                secret_access_key: SecretString::new("private-key"),
+            },
+            connect_timeout: Duration::from_secs(2),
+            read_timeout: Duration::from_secs(2),
+        })
+        .unwrap();
+        let e = client.ensure_bucket().await.unwrap_err();
+        assert!(matches!(
+            e,
+            OmniCacheProxyError::StorageStatus {
+                status: StatusCode::FORBIDDEN,
+                ..
+            }
+        ));
+        assert!(!format!("{e} {e:?}").contains("private-"));
+        let store = RustFsObjectStore::new(client);
+        assert_eq!(
+            store.get_conditional("ledger", None).await.unwrap_err(),
+            OmniCacheProxyError::MissingEtag("GET")
+        );
+        assert_eq!(
+            store.get_object("object").await.unwrap_err(),
+            OmniCacheProxyError::MissingEtag("GET")
+        );
+        server.abort();
     }
 }

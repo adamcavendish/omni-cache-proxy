@@ -9,28 +9,15 @@ pub use routes::*;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use crate::OmniCacheProxyError;
+
 use serde::Deserialize;
-use thiserror::Error;
 use url::Url;
 
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_SINGLE_OBJECT_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 pub const DEFAULT_MAX_CONCURRENT_FILL_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const DEFAULT_ADMIN_AUTH_HEADER: &str = "ocp-authorization";
-
-#[derive(Debug, Error)]
-pub enum ConfigError {
-    #[error("failed to read config file {path}: {source}")]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("failed to parse TOML config: {0}")]
-    Parse(#[from] toml::de::Error),
-    #[error("invalid configuration: {0}")]
-    Validation(String),
-}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,34 +110,36 @@ fn default_max_concurrent_fill_bytes() -> u64 {
 }
 
 impl Config {
-    pub fn from_toml_file(path: &Path) -> Result<Self, ConfigError> {
-        let content = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    pub fn from_toml_file(path: &Path) -> Result<Self, OmniCacheProxyError> {
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| OmniCacheProxyError::io("read configuration", e))?;
         Self::from_toml_str(&content)
     }
 
-    pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
-        let cfg: Self = toml::from_str(raw)?;
+    pub fn from_toml_str(raw: &str) -> Result<Self, OmniCacheProxyError> {
+        let cfg: Self = toml::from_str(raw).map_err(|e| OmniCacheProxyError::ConfigParse {
+            offset: e.span().map(|s| s.start),
+        })?;
         cfg.validate()?;
         Ok(cfg)
     }
 
-    pub fn validate(&self) -> Result<(), ConfigError> {
+    pub fn validate(&self) -> Result<(), OmniCacheProxyError> {
         if self.schema_version != SUPPORTED_SCHEMA_VERSION {
-            return Err(ConfigError::Validation(format!(
-                "unsupported schema_version {} (expected {})",
-                self.schema_version, SUPPORTED_SCHEMA_VERSION
-            )));
+            return Err(OmniCacheProxyError::config(
+                "schema_version",
+                "is unsupported",
+            ));
         }
         if self.storage_epoch == 0 {
-            return Err(ConfigError::Validation("storage_epoch must be >= 1".into()));
+            return Err(OmniCacheProxyError::ZeroLimit {
+                field: "storage_epoch",
+            });
         }
         if self.config_revision == 0 {
-            return Err(ConfigError::Validation(
-                "config_revision must be >= 1".into(),
-            ));
+            return Err(OmniCacheProxyError::ZeroLimit {
+                field: "config_revision",
+            });
         }
 
         validate_http_url(&self.public_base_url, "public_base_url")?;
@@ -162,51 +151,54 @@ impl Config {
             let mut roots = std::collections::HashMap::new();
             for (id, route) in &self.routes.apt {
                 let url = Url::parse(&route.upstream_base_url)
-                    .map_err(|e| ConfigError::Validation(e.to_string()))?;
+                    .map_err(|_| OmniCacheProxyError::InvalidUrl)?;
                 let root = (
                     url.host_str().map(str::to_owned),
                     url.port_or_known_default(),
                     url.path().trim_end_matches('/').to_owned(),
                 );
-                if let Some(other) = roots.insert(root, id) {
-                    return Err(ConfigError::Validation(format!(
-                        "ambiguous APT forward routes {other} and {id}"
-                    )));
+                if roots.insert(root, id).is_some() {
+                    return Err(OmniCacheProxyError::config(
+                        "routes.apt",
+                        "contains ambiguous APT forward routes",
+                    ));
                 }
             }
         }
         Ok(())
     }
 
-    fn validate_listeners(&self) -> Result<(), ConfigError> {
+    fn validate_listeners(&self) -> Result<(), OmniCacheProxyError> {
         let dp = &self.listeners.data_plane;
         if dp.auth_mode == DataPlaneAuthMode::Mtls
             && (dp.tls_cert_path.is_none()
                 || dp.tls_key_path.is_none()
                 || dp.client_ca_path.is_none())
         {
-            return Err(ConfigError::Validation(
-                "listeners.data_plane in mtls mode requires tls_cert_path, tls_key_path, and client_ca_path"
-                    .into(),
+            return Err(OmniCacheProxyError::config(
+                "listeners.data_plane",
+                "in mtls mode requires tls_cert_path, tls_key_path, and client_ca_path",
             ));
         }
 
         if dp.bind == self.listeners.admin.bind {
-            return Err(ConfigError::Validation(
-                "listeners.admin.bind must be distinct from listeners.data_plane.bind".into(),
+            return Err(OmniCacheProxyError::config(
+                "listeners.admin.bind",
+                "must be distinct from listeners.data_plane.bind",
             ));
         }
 
         if self.listeners.apt_forward.enabled {
             let Some(apt_bind) = self.listeners.apt_forward.bind else {
-                return Err(ConfigError::Validation(
-                    "listeners.apt_forward.bind is required when apt_forward.enabled = true".into(),
+                return Err(OmniCacheProxyError::config(
+                    "listeners.apt_forward.bind",
+                    "is required when apt_forward.enabled = true",
                 ));
             };
             if apt_bind == dp.bind || apt_bind == self.listeners.admin.bind {
-                return Err(ConfigError::Validation(
-                    "listeners.apt_forward.bind must be distinct from data_plane and admin listeners"
-                        .into(),
+                return Err(OmniCacheProxyError::config(
+                    "listeners.apt_forward.bind",
+                    "must be distinct from data_plane and admin listeners",
                 ));
             }
         }
@@ -214,56 +206,61 @@ impl Config {
         let auth_hdr = self.listeners.admin.auth_header.trim();
         if auth_hdr.is_empty() || http::header::HeaderName::from_bytes(auth_hdr.as_bytes()).is_err()
         {
-            return Err(ConfigError::Validation(format!(
-                "invalid listeners.admin.auth_header: `{auth_hdr}`"
-            )));
+            return Err(OmniCacheProxyError::config(
+                "listeners.admin.auth_header",
+                "is invalid",
+            ));
         }
         Ok(())
     }
 
-    fn validate_storage(&self) -> Result<(), ConfigError> {
+    fn validate_storage(&self) -> Result<(), OmniCacheProxyError> {
         let s = &self.storage;
         validate_http_url(&s.endpoint, "storage.endpoint")?;
         if s.region.trim().is_empty() {
-            return Err(ConfigError::Validation(
-                "storage.region must not be empty".into(),
+            return Err(OmniCacheProxyError::config(
+                "storage.region",
+                "must not be empty",
             ));
         }
         if s.bucket.trim().is_empty() {
-            return Err(ConfigError::Validation(
-                "storage.bucket must not be empty".into(),
+            return Err(OmniCacheProxyError::config(
+                "storage.bucket",
+                "must not be empty",
             ));
         }
         if s.cache_dir.as_os_str().is_empty() {
-            return Err(ConfigError::Validation(
-                "storage.cache_dir must not be empty".into(),
+            return Err(OmniCacheProxyError::config(
+                "storage.cache_dir",
+                "must not be empty",
             ));
         }
         if s.shard_count == 0 {
-            return Err(ConfigError::Validation(
-                "storage.shard_count must be >= 1".into(),
-            ));
+            return Err(OmniCacheProxyError::ZeroLimit {
+                field: "storage.shard_count",
+            });
         }
         if s.max_entries_per_shard == 0 || s.max_entries_per_shard > 8192 {
-            return Err(ConfigError::Validation(
-                "storage.max_entries_per_shard must be in 1..=8192 to keep shard CAS index bounded"
-                    .into(),
+            return Err(OmniCacheProxyError::config(
+                "storage.max_entries_per_shard",
+                "must be in 1..=8192 to keep shard CAS index bounded",
             ));
         }
         if s.max_single_object_bytes == 0 {
-            return Err(ConfigError::Validation(
-                "storage.max_single_object_bytes must be > 0".into(),
-            ));
+            return Err(OmniCacheProxyError::ZeroLimit {
+                field: "storage.max_single_object_bytes",
+            });
         }
         if s.max_bytes_per_shard < s.max_single_object_bytes {
-            return Err(ConfigError::Validation(
-                "storage.max_bytes_per_shard must be >= storage.max_single_object_bytes".into(),
+            return Err(OmniCacheProxyError::config(
+                "storage.max_bytes_per_shard",
+                "must be >= storage.max_single_object_bytes",
             ));
         }
         if s.max_concurrent_fill_bytes < s.max_single_object_bytes {
-            return Err(ConfigError::Validation(
-                "storage.max_concurrent_fill_bytes must be >= storage.max_single_object_bytes"
-                    .into(),
+            return Err(OmniCacheProxyError::config(
+                "storage.max_concurrent_fill_bytes",
+                "must be >= storage.max_single_object_bytes",
             ));
         }
         Ok(())
@@ -277,7 +274,7 @@ impl Config {
     }
 }
 
-fn validate_route_id(id: &str, ecosystem: &str) -> Result<(), ConfigError> {
+fn validate_route_id(id: &str, ecosystem: &str) -> Result<(), OmniCacheProxyError> {
     let valid = !id.is_empty()
         && id
             .bytes()
@@ -287,36 +284,38 @@ fn validate_route_id(id: &str, ecosystem: &str) -> Result<(), ConfigError> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
     if !valid {
-        return Err(ConfigError::Validation(format!(
-            "invalid {ecosystem} route id `{id}` (allowed: [a-z0-9][a-z0-9_-]*)"
-        )));
+        return Err(OmniCacheProxyError::config(
+            format!("{ecosystem} route ID"),
+            "must match [a-z0-9][a-z0-9_-]*",
+        ));
     }
     Ok(())
 }
 
-fn validate_http_url(raw: &str, field: &str) -> Result<(), ConfigError> {
-    let parsed = Url::parse(raw)
-        .map_err(|e| ConfigError::Validation(format!("{field} is not a valid URL: {e}")))?;
+fn validate_http_url(raw: &str, field: &str) -> Result<(), OmniCacheProxyError> {
+    let parsed =
+        Url::parse(raw).map_err(|_| OmniCacheProxyError::config(field, "is not a valid URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(ConfigError::Validation(format!(
-            "{field} scheme must be http or https"
-        )));
+        return Err(OmniCacheProxyError::config(
+            field,
+            "scheme must be http or https",
+        ));
     }
     if parsed.host_str().is_none_or(|h| h.is_empty()) {
-        return Err(ConfigError::Validation(format!(
-            "{field} must include a host"
-        )));
+        return Err(OmniCacheProxyError::config(field, "must include a host"));
     }
 
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(ConfigError::Validation(format!(
-            "{field} must not embed credentials in the URL"
-        )));
+        return Err(OmniCacheProxyError::config(
+            field,
+            "must not embed credentials in the URL",
+        ));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(ConfigError::Validation(format!(
-            "{field} must not contain query parameters or fragments"
-        )));
+        return Err(OmniCacheProxyError::config(
+            field,
+            "must not contain query parameters or fragments",
+        ));
     }
     Ok(())
 }

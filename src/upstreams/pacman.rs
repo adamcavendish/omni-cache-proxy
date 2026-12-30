@@ -6,17 +6,17 @@ use base64::Engine as _;
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use xz2::read::XzDecoder;
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::PacmanRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
@@ -58,21 +58,21 @@ pub enum PacmanSurface {
 }
 
 /// Parses a path remainder under `/pacman/<route_id>/` into a typed Pacman repository surface.
-pub fn parse_pacman_path(remainder: &str) -> Result<PacmanSurface, String> {
+pub fn parse_pacman_path(remainder: &str) -> Result<PacmanSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty Pacman repository path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Pacman"));
     }
     if trimmed.contains('\\')
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
-        return Err("invalid characters in Pacman repository path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Pacman"));
     }
     for seg in trimmed.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(format!("invalid Pacman path segment `{seg}`"));
+            return Err(OmniCacheProxyError::InvalidPath("Pacman"));
         }
     }
 
@@ -95,7 +95,7 @@ pub fn parse_pacman_path(remainder: &str) -> Result<PacmanSurface, String> {
                 filename: leaf.to_owned(),
             });
         }
-        return Err(format!("unsupported Pacman signature file `{leaf}`"));
+        return Err(OmniCacheProxyError::InvalidPath("Pacman"));
     }
 
     if is_pacman_db_filename(leaf) {
@@ -112,7 +112,7 @@ pub fn parse_pacman_path(remainder: &str) -> Result<PacmanSurface, String> {
         });
     }
 
-    Err(format!("unsupported Pacman file `{leaf}`"))
+    Err(OmniCacheProxyError::InvalidPath("Pacman"))
 }
 
 fn is_pacman_db_filename(name: &str) -> bool {
@@ -176,7 +176,7 @@ pub fn parse_pacman_db(
     raw: &[u8],
     max_decompressed_bytes: u64,
     max_entries: u64,
-) -> Result<HashMap<String, PacmanPackageSpec>, String> {
+) -> Result<HashMap<String, PacmanPackageSpec>, OmniCacheProxyError> {
     let tar_bytes = decompress_db_bounded(raw, max_decompressed_bytes)?;
     let mut packages = HashMap::new();
 
@@ -195,23 +195,26 @@ pub fn parse_pacman_db(
             format!("{prefix}/{name}")
         };
         let Some(size) = parse_tar_octal(&header[124..136]) else {
-            return Err("invalid tar size header in Pacman .db".into());
+            return Err(OmniCacheProxyError::InvalidMetadata("Pacman .db"));
         };
         let typeflag = header[156];
         let data_start = pos + 512;
         let Some(data_end) = data_start.checked_add(size) else {
-            return Err("tar member overflow in Pacman .db".into());
+            return Err(OmniCacheProxyError::InvalidMetadata("Pacman .db"));
         };
         if data_end > tar_bytes.len() {
-            return Err("truncated tar member in Pacman .db".into());
+            return Err(OmniCacheProxyError::Truncated("Pacman .db"));
         }
 
         if (typeflag == b'0' || typeflag == 0) && full_name.ends_with("/desc") {
             let desc_text = std::str::from_utf8(&tar_bytes[data_start..data_end])
-                .map_err(|e| format!("Pacman desc `{full_name}` is not valid UTF-8: {e}"))?;
+                .map_err(|_| OmniCacheProxyError::InvalidUtf8("Pacman .db"))?;
             if let Some((filename, spec)) = parse_pacman_desc(desc_text) {
                 if packages.len() as u64 >= max_entries {
-                    return Err(format!("Pacman .db exceeds max_db_entries ({max_entries})"));
+                    return Err(OmniCacheProxyError::EntryLimit {
+                        resource: "Pacman .db",
+                        limit: max_entries,
+                    });
                 }
                 packages.insert(filename, spec);
             }
@@ -225,7 +228,7 @@ pub fn parse_pacman_db(
     }
 
     if packages.is_empty() {
-        return Err("Pacman .db contained zero valid package desc entries".into());
+        return Err(OmniCacheProxyError::InvalidMetadata("Pacman .db"));
     }
     Ok(packages)
 }
@@ -283,36 +286,38 @@ fn parse_pacman_desc(desc: &str) -> Option<(String, PacmanPackageSpec)> {
     ))
 }
 
-fn decompress_db_bounded(raw: &[u8], max_bytes: u64) -> Result<Vec<u8>, String> {
+fn decompress_db_bounded(raw: &[u8], max_bytes: u64) -> Result<Vec<u8>, OmniCacheProxyError> {
     let limit = max_bytes.saturating_add(1);
     let mut out = Vec::new();
     if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
         let mut dec = GzDecoder::new(Cursor::new(raw)).take(limit);
         dec.read_to_end(&mut out)
-            .map_err(|e| format!("failed decompressing gzip Pacman .db: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::decode("gzip", e))?;
     } else if raw.len() >= 4 && raw[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
         let decoder = zstd::stream::read::Decoder::new(Cursor::new(raw))
-            .map_err(|e| format!("failed initializing zstd decoder for Pacman .db: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::decode("zstd", e))?;
         let mut dec = decoder.take(limit);
         dec.read_to_end(&mut out)
-            .map_err(|e| format!("failed decompressing zstd Pacman .db: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::decode("zstd", e))?;
     } else if raw.len() >= 6 && raw[..6] == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00] {
         let mut dec = XzDecoder::new(Cursor::new(raw)).take(limit);
         dec.read_to_end(&mut out)
-            .map_err(|e| format!("failed decompressing xz Pacman .db: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::decode("xz", e))?;
     } else {
         if raw.len() as u64 > max_bytes {
-            return Err(format!(
-                "Pacman .db exceeds max_db_decompressed_bytes ({max_bytes})"
-            ));
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "Pacman .db",
+                limit: max_bytes,
+            });
         }
         return Ok(raw.to_vec());
     }
 
     if out.len() as u64 > max_bytes {
-        return Err(format!(
-            "Pacman .db decompressed size exceeds max_db_decompressed_bytes ({max_bytes})"
-        ));
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "Pacman .db",
+            limit: max_bytes,
+        });
     }
     Ok(out)
 }
@@ -347,12 +352,14 @@ struct ParsedDbCacheEntry {
 
 pub struct PacmanAdapter {
     routes: BTreeMap<String, PacmanRouteConfig>,
-    in_flight_dbs: Flights<String, Result<DbFetchOutcome, String>>,
+    in_flight_dbs: Flights<String, Result<DbFetchOutcome, OmniCacheProxyError>>,
     parsed_dbs: RwLock<HashMap<String, ParsedDbCacheEntry>>,
 }
 
 impl PacmanAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, PacmanRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, PacmanRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_dbs: Flights::default(),
@@ -547,10 +554,7 @@ impl Upstream<'_, PacmanAdapter> {
     ) -> ProxyHttpResponse {
         let key = db_cache_key(route_id, repo_prefix, filename);
         let now = self.ctx.cache.clock().now_secs();
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         if !force_origin
             && let Some(ref entry) = cached
@@ -560,7 +564,7 @@ impl Upstream<'_, PacmanAdapter> {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
             self.ctx
@@ -651,7 +655,7 @@ impl Upstream<'_, PacmanAdapter> {
         cached: Option<&crate::cache::ledger::PublishedEntry>,
         repo_prefix: &str,
         filename: &str,
-    ) -> Result<DbFetchOutcome, String> {
+    ) -> Result<DbFetchOutcome, OmniCacheProxyError> {
         let upstream_url = join_repo_url(&route.upstream_base_url, repo_prefix, filename);
         let policy = build_pacman_policy(route)?;
 
@@ -694,7 +698,7 @@ impl Upstream<'_, PacmanAdapter> {
                 .revise_revalidated(key, entry, validator)
                 .await;
 
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(key, entry).await {
                 self.ctx
                     .metrics
                     .revalidated_hits
@@ -709,10 +713,7 @@ impl Upstream<'_, PacmanAdapter> {
             }
         }
 
-        let raw_bytes = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading upstream Pacman .db: {e}"))?;
+        let raw_bytes = response_body.bytes().await?;
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
@@ -801,10 +802,7 @@ impl Upstream<'_, PacmanAdapter> {
             representation: "sig".into(),
         };
         let now = self.ctx.cache.clock().now_secs();
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
         if let Some(ref entry) = cached
             && can_reuse_without_revalidation(
                 entry,
@@ -812,7 +810,7 @@ impl Upstream<'_, PacmanAdapter> {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
             self.ctx
@@ -842,7 +840,10 @@ impl Upstream<'_, PacmanAdapter> {
         };
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+        };
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(body.len() as u64);
         if status != StatusCode::OK {
@@ -890,7 +891,7 @@ impl Upstream<'_, PacmanAdapter> {
         route: &PacmanRouteConfig,
         repo_prefix: &str,
         pkg_filename: &str,
-    ) -> Result<PacmanPackageSpec, String> {
+    ) -> Result<PacmanPackageSpec, OmniCacheProxyError> {
         let prefix_tag = format!("{route_id}:{repo_prefix}:");
         let known_dbs: Vec<String> = self
             .adapter
@@ -906,14 +907,14 @@ impl Upstream<'_, PacmanAdapter> {
         for db_file in &candidates {
             let key = db_cache_key(route_id, repo_prefix, db_file);
             let mem_key = format!("{route_id}:{repo_prefix}:{db_file}");
-            if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+            if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
                 if let Some(cached_parsed) = self.adapter.parsed_dbs.read().await.get(&mem_key)
                     && cached_parsed.db_sha256 == entry.sha256_hex
                     && let Some(spec) = cached_parsed.packages.get(pkg_filename)
                 {
                     return Ok(spec.clone());
                 }
-                if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
+                if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await
                     && let Ok(parsed) = parse_pacman_db(
                         &opened.body,
                         route.max_db_decompressed_bytes,
@@ -956,9 +957,7 @@ impl Upstream<'_, PacmanAdapter> {
             }
         }
 
-        Err(format!(
-            "package `{pkg_filename}` not found in trusted Pacman .db for `{repo_prefix}`"
-        ))
+        Err(OmniCacheProxyError::MissingEntry("Pacman package"))
     }
 
     async fn handle_package(
@@ -988,7 +987,7 @@ impl Upstream<'_, PacmanAdapter> {
         };
 
         let now = self.ctx.cache.clock().now_secs();
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
@@ -1016,7 +1015,7 @@ impl Upstream<'_, PacmanAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 self.ctx
                     .metrics
@@ -1042,7 +1041,10 @@ impl Upstream<'_, PacmanAdapter> {
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
         if status != StatusCode::OK {
-            let body = response_body.bytes().await.unwrap_or_default();
+            let body = match response_body.bytes().await {
+                Ok(body) => body,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+            };
             self.ctx.metrics.record_origin_fetch();
             self.ctx.metrics.record_origin_bytes(body.len() as u64);
             return ProxyHttpResponse {
@@ -1057,11 +1059,9 @@ impl Upstream<'_, PacmanAdapter> {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
+        let spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -1086,41 +1086,9 @@ impl Upstream<'_, PacmanAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("upstream Pacman package stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream Pacman package exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         let sha256_hex = staged.sha256_hex().to_owned();
@@ -1185,7 +1153,7 @@ impl Upstream<'_, PacmanAdapter> {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
                 &self.ctx.cache,
                 &key,
@@ -1238,7 +1206,7 @@ impl Upstream<'_, PacmanAdapter> {
         };
 
         let now = self.ctx.cache.clock().now_secs();
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
@@ -1247,7 +1215,7 @@ impl Upstream<'_, PacmanAdapter> {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 self.ctx
                     .metrics
@@ -1277,7 +1245,10 @@ impl Upstream<'_, PacmanAdapter> {
         };
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+        };
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(body.len() as u64);
         if status != StatusCode::OK {
@@ -1377,7 +1348,10 @@ impl Upstream<'_, PacmanAdapter> {
         };
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+        };
         self.ctx
             .metrics
             .pass_through
@@ -1409,7 +1383,7 @@ impl Upstream<'_, PacmanAdapter> {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,
@@ -1449,7 +1423,7 @@ fn db_cache_key(route_id: &str, repo_prefix: &str, filename: &str) -> CacheKey {
     }
 }
 
-fn build_pacman_policy(route: &PacmanRouteConfig) -> Result<TargetPolicy, String> {
+fn build_pacman_policy(route: &PacmanRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
     build_target_policy(&route.upstream_base_url, &[], route.allow_private_upstream)
 }
 

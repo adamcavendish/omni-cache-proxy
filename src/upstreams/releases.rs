@@ -3,16 +3,16 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::{ReleaseManifestMode, ReleasesRouteConfig};
 use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
@@ -35,12 +35,15 @@ const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024; // 4 MiB safety cap
 ///
 /// Accepts both `<sha256>  <filename>` and `<sha256> *<filename>`, as well as
 /// single-token `<sha256>` sidecar files (mapped under `""` when no filename is listed).
-pub fn parse_sha256_manifest(raw: &[u8]) -> Result<HashMap<String, String>, String> {
+pub fn parse_sha256_manifest(raw: &[u8]) -> Result<HashMap<String, String>, OmniCacheProxyError> {
     if raw.len() > MAX_MANIFEST_BYTES {
-        return Err("checksum manifest exceeds 4 MiB safety cap".into());
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "checksum manifest",
+            limit: 4 * 1024 * 1024,
+        });
     }
     let text = std::str::from_utf8(raw)
-        .map_err(|e| format!("checksum manifest is not valid UTF-8: {e}"))?;
+        .map_err(|_| OmniCacheProxyError::InvalidUtf8("checksum manifest"))?;
 
     let mut map = HashMap::new();
     for line in text.lines() {
@@ -75,26 +78,26 @@ pub fn parse_sha256_manifest(raw: &[u8]) -> Result<HashMap<String, String>, Stri
     }
 
     if map.is_empty() {
-        return Err("checksum manifest contained zero valid SHA-256 entries".into());
+        return Err(OmniCacheProxyError::InvalidMetadata("checksum manifest"));
     }
     Ok(map)
 }
 
-fn validate_release_rel_path(remainder: &str) -> Result<String, String> {
+fn validate_release_rel_path(remainder: &str) -> Result<String, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty release artifact path".into());
+        return Err(OmniCacheProxyError::InvalidPath("release"));
     }
     if trimmed.contains('\\')
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
-        return Err("invalid characters in release path".into());
+        return Err(OmniCacheProxyError::InvalidPath("release"));
     }
     for seg in trimmed.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(format!("invalid release path segment `{seg}`"));
+            return Err(OmniCacheProxyError::InvalidPath("release"));
         }
     }
     Ok(trimmed.to_owned())
@@ -151,20 +154,20 @@ struct ParsedManifestCacheEntry {
 pub struct ReleasesAdapter {
     routes: BTreeMap<String, ReleasesRouteConfig>,
     keyrings: HashMap<String, AptKeyring>,
-    in_flight_manifests: Flights<String, Result<ManifestFetchOutcome, String>>,
+    in_flight_manifests: Flights<String, Result<ManifestFetchOutcome, OmniCacheProxyError>>,
     parsed_manifests: RwLock<HashMap<String, ParsedManifestCacheEntry>>,
 }
 
 impl ReleasesAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, ReleasesRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, ReleasesRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         let mut keyrings = HashMap::new();
         for (route_id, cfg) in &routes {
             if let Some(ref kp) = cfg.keyring_path
                 && kp.exists()
             {
-                let kr = AptKeyring::from_file(kp).map_err(|e| {
-                    format!("failed loading Releases keyring for `{route_id}`: {e}")
-                })?;
+                let kr = AptKeyring::from_file(kp)?;
                 keyrings.insert(route_id.clone(), kr);
             }
         }
@@ -275,7 +278,7 @@ impl Upstream<'_, ReleasesAdapter> {
                 return ResourceRefreshResult {
                     resource: raw_resource.to_owned(),
                     outcome: ResourceRefreshOutcome::Failed,
-                    detail: Some(msg),
+                    detail: Some(msg.to_string()),
                 };
             }
         };
@@ -342,10 +345,7 @@ impl Upstream<'_, ReleasesAdapter> {
     ) -> ProxyHttpResponse {
         let key = manifest_cache_key(route_id, manifest_rel_path);
         let now = self.ctx.cache.clock().now_secs();
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         if !force_origin
             && let Some(ref entry) = cached
@@ -355,7 +355,7 @@ impl Upstream<'_, ReleasesAdapter> {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
             self.ctx
@@ -438,7 +438,7 @@ impl Upstream<'_, ReleasesAdapter> {
         key: &CacheKey,
         cached: Option<&crate::cache::ledger::PublishedEntry>,
         manifest_rel_path: &str,
-    ) -> Result<ManifestFetchOutcome, String> {
+    ) -> Result<ManifestFetchOutcome, OmniCacheProxyError> {
         let upstream_url = format!(
             "{}/{manifest_rel_path}",
             route.upstream_base_url.trim_end_matches('/')
@@ -484,7 +484,7 @@ impl Upstream<'_, ReleasesAdapter> {
                 .revise_revalidated(key, entry, validator)
                 .await;
 
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(key, entry).await {
                 self.ctx
                     .metrics
                     .revalidated_hits
@@ -499,10 +499,7 @@ impl Upstream<'_, ReleasesAdapter> {
             }
         }
 
-        let raw_bytes = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading upstream release manifest: {e}"))?;
+        let raw_bytes = response_body.bytes().await?;
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
@@ -520,9 +517,7 @@ impl Upstream<'_, ReleasesAdapter> {
         if route.keyring_path.is_some() {
             let Some(keyring) = self.adapter.keyrings.get(route_id) else {
                 self.ctx.metrics.record_integrity_failure();
-                return Err(format!(
-                    "Releases keyring not loaded for route `{route_id}`"
-                ));
+                return Err(OmniCacheProxyError::InvalidKeyring);
             };
             let mut verified = false;
             for ext in [".asc", ".sig"] {
@@ -540,9 +535,7 @@ impl Upstream<'_, ReleasesAdapter> {
             }
             if !verified {
                 self.ctx.metrics.record_integrity_failure();
-                return Err(format!(
-                    "manifest `{manifest_rel_path}` failed OpenPGP detached signature verification"
-                ));
+                return Err(OmniCacheProxyError::UntrustedSignature);
             }
         }
 
@@ -618,7 +611,7 @@ impl Upstream<'_, ReleasesAdapter> {
         for mpath in &candidate_manifests {
             let key = manifest_cache_key(route_id, mpath);
             let mem_key = format!("{route_id}:{mpath}");
-            if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+            if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
                 if let Some(cached_parsed) =
                     self.adapter.parsed_manifests.read().await.get(&mem_key)
                     && cached_parsed.manifest_sha256 == entry.sha256_hex
@@ -626,7 +619,7 @@ impl Upstream<'_, ReleasesAdapter> {
                 {
                     return Some(sha);
                 }
-                if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
+                if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await
                     && let Ok(parsed) = parse_sha256_manifest(&opened.body)
                 {
                     let sha_opt = lookup_sha_in_manifest(&parsed, leaf);
@@ -697,7 +690,7 @@ impl Upstream<'_, ReleasesAdapter> {
         };
 
         let now = self.ctx.cache.clock().now_secs();
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
@@ -725,7 +718,7 @@ impl Upstream<'_, ReleasesAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 self.ctx
                     .metrics
@@ -754,7 +747,10 @@ impl Upstream<'_, ReleasesAdapter> {
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
         if status != StatusCode::OK {
-            let body = response_body.bytes().await.unwrap_or_default();
+            let body = match response_body.bytes().await {
+                Ok(body) => body,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+            };
             self.ctx.metrics.record_origin_fetch();
             self.ctx.metrics.record_origin_bytes(body.len() as u64);
             return ProxyHttpResponse {
@@ -769,11 +765,9 @@ impl Upstream<'_, ReleasesAdapter> {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
+        let spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -798,41 +792,9 @@ impl Upstream<'_, ReleasesAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("upstream release stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream release artifact exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         let sha256_hex = staged.sha256_hex().to_owned();
@@ -886,7 +848,7 @@ impl Upstream<'_, ReleasesAdapter> {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
                 &self.ctx.cache,
                 &key,
@@ -944,7 +906,10 @@ impl Upstream<'_, ReleasesAdapter> {
         };
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+        };
         self.ctx
             .metrics
             .pass_through
@@ -984,7 +949,7 @@ impl Upstream<'_, ReleasesAdapter> {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,
@@ -1014,7 +979,7 @@ fn manifest_cache_key(route_id: &str, manifest_rel_path: &str) -> CacheKey {
     }
 }
 
-fn build_releases_policy(route: &ReleasesRouteConfig) -> Result<TargetPolicy, String> {
+fn build_releases_policy(route: &ReleasesRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
     build_target_policy(
         &route.upstream_base_url,
         &route.allowed_redirect_hosts,

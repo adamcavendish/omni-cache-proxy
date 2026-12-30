@@ -5,21 +5,29 @@ use std::io::Read;
 use bytes::Bytes;
 use http::{HeaderMap, header};
 
+use crate::OmniCacheProxyError;
+
 pub const RESULT: &str = "application/x-git-upload-pack-result";
 const MAX_REQUEST: usize = 16 * 1024 * 1024;
 
-pub fn decode<'a>(headers: &HeaderMap, raw: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+pub fn decode<'a>(
+    headers: &HeaderMap,
+    raw: &'a [u8],
+) -> Result<Option<Cow<'a, [u8]>>, OmniCacheProxyError> {
     match headers.get(header::CONTENT_ENCODING) {
-        None => Some(Cow::Borrowed(raw)),
+        None => Ok(Some(Cow::Borrowed(raw))),
         Some(enc) if enc == "gzip" => {
             let mut decoded = Vec::new();
             flate2::read::GzDecoder::new(raw)
                 .take(MAX_REQUEST as u64 + 1)
                 .read_to_end(&mut decoded)
-                .ok()?;
-            (decoded.len() <= MAX_REQUEST).then(|| decoded.into())
+                .map_err(|e| OmniCacheProxyError::decode("Git request", e))?;
+            if decoded.len() > MAX_REQUEST {
+                return Err(OmniCacheProxyError::RequestTooLarge);
+            }
+            Ok(Some(decoded.into()))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 

@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use url::{Host, Url};
 
-use super::{ConfigError, validate_route_id};
+use super::validate_route_id;
+use crate::OmniCacheProxyError;
 
 pub type Proxies = BTreeMap<String, ProxyConfig>;
 
@@ -32,21 +33,23 @@ pub(super) fn validate_choice(
     proxies: &Proxies,
     name: &str,
     field: &str,
-) -> Result<(), ConfigError> {
+) -> Result<(), OmniCacheProxyError> {
     if name == "direct" || proxies.contains_key(name) {
         return Ok(());
     }
-    Err(ConfigError::Validation(format!(
-        "{field} references an unknown proxy"
-    )))
+    Err(OmniCacheProxyError::config(
+        field,
+        "references an unknown proxy",
+    ))
 }
 
 impl ProxyConfig {
-    pub(crate) fn endpoint(&self, name: &str) -> Result<Url, ConfigError> {
+    pub(crate) fn endpoint(&self, name: &str) -> Result<Url, OmniCacheProxyError> {
         let invalid = || {
-            ConfigError::Validation(format!(
-                "proxies.{name}.url must be an HTTP(S) authority without userinfo, path, query or fragment"
-            ))
+            OmniCacheProxyError::config(
+                format!("proxies.{name}.url"),
+                "must be an HTTP(S) authority without userinfo, path, query or fragment",
+            )
         };
         let (_, authority) = self.url.split_once("://").ok_or_else(invalid)?;
         let authority = authority.strip_suffix('/').unwrap_or(authority);
@@ -79,12 +82,13 @@ pub(crate) struct ProxyRules {
 }
 
 impl TransportConfig {
-    pub(crate) fn rules(&self, proxies: &Proxies) -> Result<ProxyRules, ConfigError> {
+    pub(crate) fn rules(&self, proxies: &Proxies) -> Result<ProxyRules, OmniCacheProxyError> {
         for (name, proxy) in proxies {
             validate_route_id(name, "proxy")?;
             if name == "direct" {
-                return Err(ConfigError::Validation(
-                    "proxy name direct is reserved".into(),
+                return Err(OmniCacheProxyError::config(
+                    "proxy name",
+                    "direct is reserved",
                 ));
             }
             proxy.endpoint(name)?;
@@ -97,9 +101,10 @@ impl TransportConfig {
                             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
                 })
             {
-                return Err(ConfigError::Validation(format!(
-                    "proxies.{name}.basic_auth_env must name an OCP_PROXY_ variable without the _FILE suffix"
-                )));
+                return Err(OmniCacheProxyError::config(
+                    format!("proxies.{name}.basic_auth_env"),
+                    "must name an OCP_PROXY_ variable without the _FILE suffix",
+                ));
             }
         }
         let default = self.default_proxy.as_deref().unwrap_or("direct");
@@ -114,9 +119,8 @@ impl TransportConfig {
                 Some(suffix) => (suffix, &mut rules.suffixes),
                 None => (pattern.as_str(), &mut rules.exact),
             };
-            let invalid = || {
-                ConfigError::Validation(format!("invalid transport.domains pattern {pattern:?}"))
-            };
+            let invalid =
+                || OmniCacheProxyError::config("transport.domains", "contains an invalid pattern");
             let Ok(Host::Domain(host)) = Host::parse(raw) else {
                 return Err(invalid());
             };
@@ -136,9 +140,10 @@ impl TransportConfig {
                 return Err(invalid());
             }
             if table.insert(host.to_owned(), choice.clone()).is_some() {
-                return Err(ConfigError::Validation(format!(
-                    "duplicate transport.domains pattern {pattern:?}"
-                )));
+                return Err(OmniCacheProxyError::config(
+                    "transport.domains",
+                    "contains a duplicate pattern",
+                ));
             }
         }
         Ok(rules)

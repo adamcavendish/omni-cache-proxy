@@ -7,9 +7,9 @@ use sha2::{Digest, Sha256};
 
 use super::Upstream;
 use super::git_mirror::{Mirror, shareable};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
 use crate::config::GitRouteConfig;
 use crate::singleflight::{Flight, Flights};
@@ -34,27 +34,27 @@ pub enum GitSurface {
 }
 
 /// Parses a path remainder under `/git/<route_id>/` into a typed Smart HTTP Git surface.
-pub fn parse_git_path(remainder: &str) -> Result<GitSurface, String> {
+pub fn parse_git_path(remainder: &str) -> Result<GitSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty Git repository path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Git"));
     }
     if trimmed.contains('\\')
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
-        return Err("invalid characters in Git repository path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Git"));
     }
     for seg in trimmed.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(format!("invalid Git path segment `{seg}`"));
+            return Err(OmniCacheProxyError::InvalidPath("Git"));
         }
     }
 
     if let Some(repo) = trimmed.strip_suffix("/info/refs") {
         if repo.is_empty() {
-            return Err("missing repository path before /info/refs".into());
+            return Err(OmniCacheProxyError::InvalidPath("Git"));
         }
         return Ok(GitSurface::InfoRefs {
             repo_path: repo.to_owned(),
@@ -62,7 +62,7 @@ pub fn parse_git_path(remainder: &str) -> Result<GitSurface, String> {
     }
     if let Some(repo) = trimmed.strip_suffix("/git-upload-pack") {
         if repo.is_empty() {
-            return Err("missing repository path before /git-upload-pack".into());
+            return Err(OmniCacheProxyError::InvalidPath("Git"));
         }
         return Ok(GitSurface::UploadPack {
             repo_path: repo.to_owned(),
@@ -70,16 +70,14 @@ pub fn parse_git_path(remainder: &str) -> Result<GitSurface, String> {
     }
     if let Some(repo) = trimmed.strip_suffix("/git-receive-pack") {
         if repo.is_empty() {
-            return Err("missing repository path before /git-receive-pack".into());
+            return Err(OmniCacheProxyError::InvalidPath("Git"));
         }
         return Ok(GitSurface::ReceivePack {
             repo_path: repo.to_owned(),
         });
     }
 
-    Err(format!(
-        "unsupported Git Smart HTTP path `{trimmed}` (expected /info/refs or /git-upload-pack)"
-    ))
+    Err(OmniCacheProxyError::InvalidPath("Git"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,11 +131,13 @@ struct RefsFetchOutcome {
 
 pub struct GitAdapter {
     routes: BTreeMap<String, GitRouteConfig>,
-    in_flight_refs: Flights<String, Result<RefsFetchOutcome, String>>,
+    in_flight_refs: Flights<String, Result<RefsFetchOutcome, OmniCacheProxyError>>,
 }
 
 impl GitAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, GitRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, GitRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_refs: Flights::default(),
@@ -372,10 +372,7 @@ impl Upstream<'_, GitAdapter> {
         };
 
         let now = self.ctx.cache.clock().now_secs();
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         if !force_origin
             && let Some(ref entry) = cached
@@ -385,7 +382,7 @@ impl Upstream<'_, GitAdapter> {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
             self.ctx
@@ -477,7 +474,7 @@ impl Upstream<'_, GitAdapter> {
         cached: Option<&crate::cache::ledger::PublishedEntry>,
         repo_path: &str,
         proto: GitProtocolVersion,
-    ) -> Result<RefsFetchOutcome, String> {
+    ) -> Result<RefsFetchOutcome, OmniCacheProxyError> {
         let upstream_url = format!(
             "{}/{repo_path}/info/refs?service=git-upload-pack",
             route.upstream_base_url.trim_end_matches('/')
@@ -537,7 +534,7 @@ impl Upstream<'_, GitAdapter> {
                 .revise_revalidated(key, entry, validator)
                 .await;
 
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(key, entry).await {
                 self.ctx
                     .metrics
                     .revalidated_hits
@@ -556,10 +553,7 @@ impl Upstream<'_, GitAdapter> {
             }
         }
 
-        let raw_bytes = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading Git info/refs: {e}"))?;
+        let raw_bytes = response_body.bytes().await?;
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
@@ -583,7 +577,7 @@ impl Upstream<'_, GitAdapter> {
 
         if !is_valid_upload_pack_refs(&body) {
             self.ctx.metrics.record_integrity_failure();
-            return Err("upstream Git info/refs payload is not a valid Smart HTTP pkt-line".into());
+            return Err(OmniCacheProxyError::InvalidMetadata("Git info/refs"));
         }
 
         let validator = extract_validator_summary(&resp_headers);
@@ -698,7 +692,10 @@ impl Upstream<'_, GitAdapter> {
         );
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+        };
         self.ctx
             .metrics
             .pass_through
@@ -767,7 +764,10 @@ impl Upstream<'_, GitAdapter> {
         };
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+        };
         self.ctx
             .metrics
             .pass_through
@@ -799,7 +799,7 @@ impl Upstream<'_, GitAdapter> {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,
@@ -813,7 +813,7 @@ impl Upstream<'_, GitAdapter> {
     }
 }
 
-fn build_git_policy(route: &GitRouteConfig) -> Result<TargetPolicy, String> {
+fn build_git_policy(route: &GitRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
     build_target_policy(
         &route.upstream_base_url,
         &route.allowed_redirect_hosts,

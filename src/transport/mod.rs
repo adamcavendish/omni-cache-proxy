@@ -7,41 +7,12 @@ pub use outbound::{RouteClient, UpstreamResponse};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use crate::OmniCacheProxyError;
+
 use aioduct::{RedirectPolicy, TokioClient};
-use thiserror::Error;
 use url::Url;
 
 use self::ssrf::{SsrfGuardedResolver, is_disallowed_public_ip};
-
-#[derive(Debug, Error)]
-pub enum TransportError {
-    #[error("unknown outbound proxy")]
-    MissingProxy,
-    #[error("proxied upstream request timed out")]
-    ProxyTimeout,
-    #[error("proxied upstream request failed")]
-    ProxyRequest,
-    #[error("invalid upstream URL: {0}")]
-    InvalidUrl(String),
-    #[error("target host `{0}` is not in route allowlist")]
-    HostNotAllowed(String),
-    #[error("target address `{0}` blocked by SSRF policy")]
-    SsrfBlocked(String),
-    #[error("DNS resolution failed: {0}")]
-    Dns(#[from] std::io::Error),
-    #[error("aioduct builder error: {0}")]
-    Builder(String),
-    #[error("aioduct request failed: {0}")]
-    Http(#[from] aioduct::Error),
-    #[error("aioduct send failed: {0}")]
-    Send(Box<aioduct::SendError>),
-}
-
-impl From<aioduct::SendError> for TransportError {
-    fn from(err: aioduct::SendError) -> Self {
-        Self::Send(Box::new(err))
-    }
-}
 
 /// Destination policy checked before every single hop (initial request or redirect).
 #[derive(Debug, Clone)]
@@ -71,18 +42,18 @@ pub struct ApprovedTarget {
 impl ApprovedTarget {
     /// Parses, validates scheme/host/port against `policy`, resolves DNS via `SsrfGuardedResolver`,
     /// and pins the first approved peer `SocketAddr` for TOCTOU-free dialing (`force_addr`).
-    pub async fn approve(raw_url: &str, policy: &TargetPolicy) -> Result<Self, TransportError> {
-        let url = Url::parse(raw_url).map_err(|e| TransportError::InvalidUrl(e.to_string()))?;
+    pub async fn approve(
+        raw_url: &str,
+        policy: &TargetPolicy,
+    ) -> Result<Self, OmniCacheProxyError> {
+        let url = Url::parse(raw_url).map_err(|_| OmniCacheProxyError::InvalidUrl)?;
         if !matches!(url.scheme(), "http" | "https") {
-            return Err(TransportError::InvalidUrl(format!(
-                "unsupported scheme `{}`",
-                url.scheme()
-            )));
+            return Err(OmniCacheProxyError::InvalidUrl);
         }
         let host = url
             .host_str()
             .filter(|h| !h.is_empty())
-            .ok_or_else(|| TransportError::InvalidUrl("missing host".into()))?;
+            .ok_or(OmniCacheProxyError::InvalidUrl)?;
 
         let host_lower = host.to_ascii_lowercase();
         if !policy
@@ -90,23 +61,21 @@ impl ApprovedTarget {
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(&host_lower))
         {
-            return Err(TransportError::HostNotAllowed(host_lower));
+            return Err(OmniCacheProxyError::TargetNotAllowed);
         }
 
         let port = url
             .port_or_known_default()
-            .ok_or_else(|| TransportError::InvalidUrl("missing port".into()))?;
+            .ok_or(OmniCacheProxyError::InvalidUrl)?;
         if !policy.allowed_ports.is_empty() && !policy.allowed_ports.contains(&port) {
-            return Err(TransportError::InvalidUrl(format!(
-                "port `{port}` is not permitted by route policy"
-            )));
+            return Err(OmniCacheProxyError::TargetNotAllowed);
         }
 
         if let Ok(ip) = host.parse::<IpAddr>()
             && !policy.allow_private_upstream
             && is_disallowed_public_ip(ip)
         {
-            return Err(TransportError::SsrfBlocked(ip.to_string()));
+            return Err(OmniCacheProxyError::SsrfBlocked);
         }
 
         let resolver = if policy.allow_private_upstream {
@@ -115,16 +84,7 @@ impl ApprovedTarget {
             SsrfGuardedResolver::public_only()
         };
 
-        let addrs = resolver
-            .resolve_and_validate(host, port)
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    TransportError::SsrfBlocked(e.to_string())
-                } else {
-                    TransportError::Dns(e)
-                }
-            })?;
+        let addrs = resolver.resolve_and_validate(host, port).await?;
         let peer_addr = addrs[0];
         Ok(Self { url, peer_addr })
     }
@@ -139,7 +99,7 @@ pub fn build_upstream_client(
     allow_private_upstream: bool,
     connect_timeout: Duration,
     read_timeout: Duration,
-) -> Result<TokioClient, TransportError> {
+) -> Result<TokioClient, OmniCacheProxyError> {
     build_client(allow_private_upstream, connect_timeout, read_timeout, None)
 }
 
@@ -148,7 +108,7 @@ fn build_client(
     connect_timeout: Duration,
     read_timeout: Duration,
     proxy: Option<&outbound::Proxy>,
-) -> Result<TokioClient, TransportError> {
+) -> Result<TokioClient, OmniCacheProxyError> {
     let resolver = if allow_private_upstream {
         SsrfGuardedResolver::allow_private()
     } else {
@@ -168,5 +128,5 @@ fn build_client(
         None => builder.resolver(resolver),
     }
     .build()
-    .map_err(|e| TransportError::Builder(e.to_string()))
+    .map_err(|_| OmniCacheProxyError::HttpClient)
 }

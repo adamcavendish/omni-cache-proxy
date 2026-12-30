@@ -1,17 +1,6 @@
+use crate::OmniCacheProxyError;
 pub mod mtls;
 pub mod tunnel;
-
-use thiserror::Error;
-
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum RouteError {
-    #[error("route not found")]
-    NotFound,
-    #[error("invalid route path: {0}")]
-    InvalidPath(String),
-    #[error("shortcut host `{0}` is not allowed")]
-    HostNotAllowed(String),
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitHubSurface {
@@ -113,18 +102,22 @@ pub enum ReverseRoute {
 ///
 /// Explicitly rejects path-segment access tokens (none supported) and forbids `//` schemes
 /// inside `/github/<route>/url/<host>/<path>`.
-pub fn classify_reverse_path(path: &str) -> Result<ReverseRoute, RouteError> {
-    let trimmed = path.strip_prefix('/').ok_or(RouteError::NotFound)?;
+pub fn classify_reverse_path(path: &str) -> Result<ReverseRoute, OmniCacheProxyError> {
+    let trimmed = path
+        .strip_prefix('/')
+        .ok_or(OmniCacheProxyError::RouteNotFound)?;
     if trimmed == "v2" || trimmed == "v2/" {
         return Ok(ReverseRoute::OciPing);
     }
-    let (eco, rest) = trimmed.split_once('/').ok_or(RouteError::NotFound)?;
+    let (eco, rest) = trimmed
+        .split_once('/')
+        .ok_or(OmniCacheProxyError::RouteNotFound)?;
     let (route_id, remainder) = match rest.split_once('/') {
         Some((id, rem)) => (id, rem),
         None => (rest, ""),
     };
     if route_id.is_empty() {
-        return Err(RouteError::NotFound);
+        return Err(OmniCacheProxyError::RouteNotFound);
     }
 
     match eco {
@@ -193,7 +186,7 @@ pub fn classify_reverse_path(path: &str) -> Result<ReverseRoute, RouteError> {
             } else if let Some(after_v2) = remainder.strip_prefix("v2/") {
                 after_v2
             } else {
-                return Err(RouteError::NotFound);
+                return Err(OmniCacheProxyError::RouteNotFound);
             };
             Ok(ReverseRoute::Oci {
                 route_id: route_id.to_owned(),
@@ -224,12 +217,14 @@ pub fn classify_reverse_path(path: &str) -> Result<ReverseRoute, RouteError> {
             route_id: route_id.to_owned(),
             remainder: remainder.to_owned(),
         }),
-        _ => Err(RouteError::NotFound),
+        _ => Err(OmniCacheProxyError::RouteNotFound),
     }
 }
 
-fn classify_github_surface(remainder: &str) -> Result<GitHubSurface, RouteError> {
-    let (prefix, rest) = remainder.split_once('/').ok_or(RouteError::NotFound)?;
+fn classify_github_surface(remainder: &str) -> Result<GitHubSurface, OmniCacheProxyError> {
+    let (prefix, rest) = remainder
+        .split_once('/')
+        .ok_or(OmniCacheProxyError::RouteNotFound)?;
     match prefix {
         "git" => Ok(GitHubSurface::Git {
             remainder: rest.to_owned(),
@@ -245,9 +240,7 @@ fn classify_github_surface(remainder: &str) -> Result<GitHubSurface, RouteError>
         }),
         "lfs-obj" => {
             if rest.is_empty() || rest.contains('/') {
-                return Err(RouteError::InvalidPath(
-                    "invalid Git LFS sealed object callback path".into(),
-                ));
+                return Err(OmniCacheProxyError::InvalidPath("GitHub"));
             }
             Ok(GitHubSurface::LfsObject {
                 token: rest.to_owned(),
@@ -258,17 +251,17 @@ fn classify_github_surface(remainder: &str) -> Result<GitHubSurface, RouteError>
             // HTTPS separator can contain a double slash, never the archive path.
             let path = rest
                 .strip_prefix("https://github.com/")
-                .ok_or(RouteError::NotFound)?;
+                .ok_or(OmniCacheProxyError::RouteNotFound)?;
             let mut parts = path.splitn(4, '/');
             let (Some(owner), Some(repo), Some("archive"), Some(file)) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
             else {
-                return Err(RouteError::NotFound);
+                return Err(OmniCacheProxyError::RouteNotFound);
             };
             let reference = file
                 .strip_suffix(".tar.gz")
                 .or_else(|| file.strip_suffix(".zip"))
-                .ok_or(RouteError::NotFound)?;
+                .ok_or(OmniCacheProxyError::RouteNotFound)?;
             let valid = |part: &str| {
                 !matches!(part, "" | "." | "..")
                     && part.bytes().all(|b| {
@@ -276,7 +269,7 @@ fn classify_github_surface(remainder: &str) -> Result<GitHubSurface, RouteError>
                     })
             };
             if !valid(owner) || !valid(repo) || !reference.split('/').all(valid) {
-                return Err(RouteError::NotFound);
+                return Err(OmniCacheProxyError::RouteNotFound);
             }
             Ok(GitHubSurface::ArchivePrefix {
                 path: path.to_owned(),
@@ -284,22 +277,20 @@ fn classify_github_surface(remainder: &str) -> Result<GitHubSurface, RouteError>
         }
         "url" => {
             if rest.starts_with("http:") || rest.starts_with("https:") || rest.contains("://") {
-                return Err(RouteError::InvalidPath(
-                    "github /url/ shortcut must use `<host>/<path>` without scheme or `//`".into(),
-                ));
+                return Err(OmniCacheProxyError::InvalidPath("GitHub"));
             }
             let (host, path) = rest
                 .split_once('/')
-                .ok_or_else(|| RouteError::InvalidPath("missing path after host".into()))?;
+                .ok_or(OmniCacheProxyError::InvalidPath("GitHub"))?;
             if host.is_empty() || host.contains('@') {
-                return Err(RouteError::InvalidPath("invalid host in shortcut".into()));
+                return Err(OmniCacheProxyError::InvalidPath("GitHub"));
             }
             Ok(GitHubSurface::UrlShortcut {
                 host: host.to_ascii_lowercase(),
                 path: path.to_owned(),
             })
         }
-        _ => Err(RouteError::NotFound),
+        _ => Err(OmniCacheProxyError::RouteNotFound),
     }
 }
 
@@ -367,7 +358,7 @@ mod tests {
     fn rejects_scheme_inside_github_url_shortcut() {
         let err = classify_reverse_path("/github/default/url/https://github.com/org/repo")
             .expect_err("scheme inside /url/ must be rejected");
-        assert!(matches!(err, RouteError::InvalidPath(_)));
+        assert!(matches!(err, OmniCacheProxyError::InvalidPath(_)));
     }
 
     #[test]
@@ -523,12 +514,15 @@ mod tests {
         );
         assert_eq!(
             classify_reverse_path("/oci/ghcr/not-v2/foo"),
-            Err(RouteError::NotFound)
+            Err(OmniCacheProxyError::RouteNotFound)
         );
         assert_eq!(
             classify_reverse_path("/unknown/route/x"),
-            Err(RouteError::NotFound)
+            Err(OmniCacheProxyError::RouteNotFound)
         );
-        assert_eq!(classify_reverse_path("/cargo/"), Err(RouteError::NotFound));
+        assert_eq!(
+            classify_reverse_path("/cargo/"),
+            Err(OmniCacheProxyError::RouteNotFound)
+        );
     }
 }

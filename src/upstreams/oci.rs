@@ -23,17 +23,17 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use url::Url;
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::OciRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::{ApprovedTarget, TargetPolicy};
@@ -72,25 +72,25 @@ pub fn is_valid_sha256_digest(s: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn validate_repo_name(name: &str) -> Result<(), String> {
+fn validate_repo_name(name: &str) -> Result<(), OmniCacheProxyError> {
     if name.is_empty() || name.len() > 256 {
-        return Err("invalid OCI repository name length".into());
+        return Err(OmniCacheProxyError::InvalidPath("OCI"));
     }
     for seg in name.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(format!("invalid OCI repository name segment `{seg}`"));
+            return Err(OmniCacheProxyError::InvalidPath("OCI"));
         }
         if !seg.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_' || b == b'-'
         }) {
-            return Err(format!("invalid characters in OCI repository `{name}`"));
+            return Err(OmniCacheProxyError::InvalidPath("OCI"));
         }
     }
     Ok(())
 }
 
 /// Classifies and validates the remainder after `/v2/<route>/` or `/oci/<route>/v2/`.
-pub fn parse_oci_path(remainder: &str) -> Result<OciSurface, String> {
+pub fn parse_oci_path(remainder: &str) -> Result<OciSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
         return Ok(OciSurface::Ping);
@@ -100,7 +100,7 @@ pub fn parse_oci_path(remainder: &str) -> Result<OciSurface, String> {
         || trimmed.contains('#')
         || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
-        return Err("invalid characters in OCI path".into());
+        return Err(OmniCacheProxyError::InvalidPath("OCI"));
     }
 
     if let Some(name) = trimmed.strip_suffix("/tags/list") {
@@ -114,7 +114,7 @@ pub fn parse_oci_path(remainder: &str) -> Result<OciSurface, String> {
         validate_repo_name(name)?;
         if reference.is_empty() || reference.contains('/') || reference == "." || reference == ".."
         {
-            return Err(format!("invalid OCI manifest reference `{reference}`"));
+            return Err(OmniCacheProxyError::InvalidPath("OCI"));
         }
         if reference.contains(':') {
             if is_valid_sha256_digest(reference) {
@@ -123,7 +123,7 @@ pub fn parse_oci_path(remainder: &str) -> Result<OciSurface, String> {
                     digest: reference.to_owned(),
                 });
             }
-            return Err(format!("unsupported OCI manifest digest `{reference}`"));
+            return Err(OmniCacheProxyError::InvalidPath("OCI"));
         }
         return Ok(OciSurface::ManifestByTag {
             name: name.to_owned(),
@@ -134,7 +134,7 @@ pub fn parse_oci_path(remainder: &str) -> Result<OciSurface, String> {
     if let Some((name, digest)) = trimmed.rsplit_once("/blobs/") {
         validate_repo_name(name)?;
         if !is_valid_sha256_digest(digest) {
-            return Err(format!("unsupported OCI blob digest `{digest}`"));
+            return Err(OmniCacheProxyError::InvalidPath("OCI"));
         }
         return Ok(OciSurface::Blob {
             name: name.to_owned(),
@@ -142,7 +142,7 @@ pub fn parse_oci_path(remainder: &str) -> Result<OciSurface, String> {
         });
     }
 
-    Err(format!("unsupported OCI distribution path `{trimmed}`"))
+    Err(OmniCacheProxyError::InvalidPath("OCI"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,12 +292,14 @@ struct OciMetaOutcome {
 
 pub struct OciAdapter {
     routes: BTreeMap<String, OciRouteConfig>,
-    in_flight_meta: Flights<String, Result<OciMetaOutcome, String>>,
+    in_flight_meta: Flights<String, Result<OciMetaOutcome, OmniCacheProxyError>>,
     anon_tokens: Mutex<HashMap<String, CachedBearerToken>>,
 }
 
 impl OciAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, OciRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, OciRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_meta: Flights::default(),
@@ -480,7 +482,7 @@ impl Upstream<'_, OciAdapter> {
             Err(err) => ResourceRefreshResult {
                 resource: format!("{name}:{tag}"),
                 outcome: ResourceRefreshOutcome::Failed,
-                detail: Some(err),
+                detail: Some(err.to_string()),
             },
         }
     }
@@ -505,7 +507,7 @@ impl Upstream<'_, OciAdapter> {
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -518,7 +520,7 @@ impl Upstream<'_, OciAdapter> {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, None, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 self.ctx
                     .metrics
@@ -639,7 +641,7 @@ impl Upstream<'_, OciAdapter> {
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -652,7 +654,7 @@ impl Upstream<'_, OciAdapter> {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, None, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or("application/vnd.oci.image.manifest.v1+json")
                     .to_owned();
@@ -721,12 +723,12 @@ impl Upstream<'_, OciAdapter> {
         rep: &str,
         upstream_accept: &str,
         force_revalidate: bool,
-    ) -> Result<OciMetaOutcome, String> {
+    ) -> Result<OciMetaOutcome, OmniCacheProxyError> {
         let flight_key = format!("{route_id}:{name}:{tag}:{rep}");
         let leader = match self.adapter.in_flight_meta.join(flight_key).await {
             Flight::Leader(leader) => leader,
             Flight::Follower(Some(result)) => return result,
-            Flight::Follower(None) => return Err("OCI manifest singleflight leader dropped".into()),
+            Flight::Follower(None) => return Err(OmniCacheProxyError::ReadCancelled),
         };
         let result = self
             .fetch_tag_manifest_leader(
@@ -752,12 +754,12 @@ impl Upstream<'_, OciAdapter> {
         rep: &str,
         upstream_accept: &str,
         force_revalidate: bool,
-    ) -> Result<OciMetaOutcome, String> {
+    ) -> Result<OciMetaOutcome, OmniCacheProxyError> {
         let resource_id = format!("{name}:{tag}");
         let key = oci_cache_key(route_id, "manifest-tag", &resource_id, rep);
         let now = self.ctx.cache.clock().now_secs();
         let existing = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => {
+            Ok(Some(entry)) => {
                 if !force_revalidate
                     && can_reuse_without_revalidation(
                         &entry,
@@ -765,7 +767,7 @@ impl Upstream<'_, OciAdapter> {
                         &HeaderMap::new(),
                         now,
                     )
-                    && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
+                    && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await
                 {
                     let ct = find_header(&opened.meta.headers, "content-type")
                         .unwrap_or("application/vnd.oci.image.manifest.v1+json")
@@ -788,7 +790,11 @@ impl Upstream<'_, OciAdapter> {
                 }
                 Some(entry)
             }
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
+            Ok(None) => None,
+            Err(error) => {
+                tracing::debug!(%error, "cache unavailable, forward to origin");
+                None
+            }
         };
 
         let mut req_headers = HeaderMap::new();
@@ -811,7 +817,7 @@ impl Upstream<'_, OciAdapter> {
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(entry) = existing
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await
         {
             let refreshed = merge_revalidated_validator(&entry.validator, &resp_headers);
             let _ = self
@@ -842,10 +848,7 @@ impl Upstream<'_, OciAdapter> {
             });
         }
 
-        let raw = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading OCI tag manifest: {e}"))?;
+        let raw = response_body.bytes().await?;
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(raw.len() as u64);
 
@@ -863,15 +866,15 @@ impl Upstream<'_, OciAdapter> {
 
         if (raw.len() as u64) > route.max_manifest_bytes {
             self.ctx.metrics.record_integrity_failure();
-            return Err(format!(
-                "OCI manifest exceeded max_manifest_bytes ({})",
-                route.max_manifest_bytes
-            ));
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "OCI",
+                limit: route.max_manifest_bytes,
+            });
         }
 
         if serde_json::from_slice::<serde_json::Value>(&raw).is_err() {
             self.ctx.metrics.record_integrity_failure();
-            return Err("OCI manifest is not valid JSON".into());
+            return Err(OmniCacheProxyError::InvalidMetadata("OCI"));
         }
 
         let actual_sha256 = sha256_hex(&raw);
@@ -886,9 +889,7 @@ impl Upstream<'_, OciAdapter> {
             && !declared.eq_ignore_ascii_case(&actual_digest)
         {
             self.ctx.metrics.record_integrity_failure();
-            return Err(format!(
-                "OCI tag manifest digest mismatch: header={declared}, actual={actual_digest}"
-            ));
+            return Err(OmniCacheProxyError::Integrity("OCI manifest"));
         }
 
         let ct = resp_headers
@@ -952,13 +953,13 @@ impl Upstream<'_, OciAdapter> {
         let resource_id = format!("{name}@{digest}");
         let key = oci_cache_key(route_id, "manifest-digest", &resource_id, "raw");
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, Some(digest), "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or("application/vnd.oci.image.manifest.v1+json")
                     .to_owned();
@@ -1100,7 +1101,7 @@ impl Upstream<'_, OciAdapter> {
         let expected_hex = digest.strip_prefix("sha256:").unwrap_or("");
 
         // Fast path: already verified & published in shared RustFS cache.
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
@@ -1127,7 +1128,7 @@ impl Upstream<'_, OciAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or("application/octet-stream")
                     .to_owned();
@@ -1175,11 +1176,9 @@ impl Upstream<'_, OciAdapter> {
             .unwrap_or("application/octet-stream")
             .to_owned();
 
-        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
+        let spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -1222,44 +1221,9 @@ impl Upstream<'_, OciAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return oci_error(
-                        StatusCode::BAD_GATEWAY,
-                        "UNAVAILABLE",
-                        &format!("upstream OCI blob stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return oci_error(
-                        StatusCode::BAD_GATEWAY,
-                        "UNAVAILABLE",
-                        "upstream OCI blob exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return oci_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "UNAVAILABLE",
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return oci_error(staging_status(&e), "UNAVAILABLE", &e),
         };
         let actual_len = staged.size();
         let actual_sha256 = staged.sha256_hex().to_owned();
@@ -1311,7 +1275,7 @@ impl Upstream<'_, OciAdapter> {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && let Some((mut range_resp, _)) = try_serve_cached_range(
                 &self.ctx.cache,
                 &key,
@@ -1344,7 +1308,7 @@ impl Upstream<'_, OciAdapter> {
         route: &'a OciRouteConfig,
         upstream_path: &str,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         let initial_url = format!(
             "{}/{}",
             route.upstream_base_url.trim_end_matches('/'),
@@ -1380,7 +1344,7 @@ impl Upstream<'_, OciAdapter> {
             .await?;
         let mut retry_headers = extra_headers.clone();
         let auth_val = HeaderValue::from_str(&format!("Bearer {bearer_token}"))
-            .map_err(|e| format!("invalid bearer token header: {e}"))?;
+            .map_err(|_| OmniCacheProxyError::InvalidMetadata("OCI token"))?;
         retry_headers.insert(http::header::AUTHORIZATION, auth_val);
 
         self.send_registry_get(route, &initial_url, &policy, &retry_headers)
@@ -1392,7 +1356,7 @@ impl Upstream<'_, OciAdapter> {
         route_id: &str,
         route: &OciRouteConfig,
         challenge: &BearerChallenge,
-    ) -> Result<String, String> {
+    ) -> Result<String, OmniCacheProxyError> {
         let cache_key = format!(
             "{route_id}:{}:{}:{}",
             challenge.realm,
@@ -1409,8 +1373,8 @@ impl Upstream<'_, OciAdapter> {
             }
         }
 
-        let mut token_url = Url::parse(&challenge.realm)
-            .map_err(|e| format!("invalid OCI Bearer realm URL: {e}"))?;
+        let mut token_url =
+            Url::parse(&challenge.realm).map_err(|_| OmniCacheProxyError::InvalidUrl)?;
         {
             let mut pairs = token_url.query_pairs_mut();
             if let Some(ref svc) = challenge.service {
@@ -1422,9 +1386,7 @@ impl Upstream<'_, OciAdapter> {
         }
 
         let auth_policy = build_oci_auth_policy(route)?;
-        let target = ApprovedTarget::approve(token_url.as_str(), &auth_policy)
-            .await
-            .map_err(|e| format!("OCI auth realm rejected: {e}"))?;
+        let target = ApprovedTarget::approve(token_url.as_str(), &auth_policy).await?;
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1434,8 +1396,7 @@ impl Upstream<'_, OciAdapter> {
         let resp = self
             .client_for(route)
             .send(&target, Method::GET, headers, None)
-            .await
-            .map_err(|e| format!("OCI anonymous token exchange failed: {e}"))?;
+            .await?;
         tracing::debug!(
             surface = "oci_token",
             status = resp.status().as_u16(),
@@ -1443,23 +1404,20 @@ impl Upstream<'_, OciAdapter> {
         );
 
         if !resp.status().is_success() {
-            return Err(format!(
-                "OCI token endpoint returned HTTP {}",
-                resp.status().as_u16()
-            ));
+            return Err(OmniCacheProxyError::DependencyStatus {
+                resource: "OCI token endpoint",
+                status: resp.status(),
+            });
         }
 
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading OCI token response: {e}"))?;
+        let body = resp.bytes().await?;
         let parsed: TokenEndpointResponse = serde_json::from_slice(&body)
-            .map_err(|e| format!("invalid OCI token JSON response: {e}"))?;
+            .map_err(|_| OmniCacheProxyError::InvalidMetadata("OCI token"))?;
         let token = parsed
             .token
             .or(parsed.access_token)
             .filter(|t| !t.is_empty())
-            .ok_or_else(|| "OCI token response missing token/access_token".to_owned())?;
+            .ok_or(OmniCacheProxyError::InvalidMetadata("OCI"))?;
 
         let ttl = parsed
             .expires_in
@@ -1523,7 +1481,10 @@ impl Upstream<'_, OciAdapter> {
         };
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return oci_error(StatusCode::BAD_GATEWAY, "UNAVAILABLE", &e),
+        };
         self.ctx
             .metrics
             .pass_through
@@ -1565,7 +1526,7 @@ impl Upstream<'_, OciAdapter> {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         send_read_following_redirects(
             self.client_for(route),
             &Method::GET,
@@ -1597,7 +1558,7 @@ fn oci_cache_key(
     }
 }
 
-fn build_oci_policy(route: &OciRouteConfig) -> Result<TargetPolicy, String> {
+fn build_oci_policy(route: &OciRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
     build_target_policy(
         &route.upstream_base_url,
         &route.allowed_redirect_hosts,
@@ -1605,7 +1566,7 @@ fn build_oci_policy(route: &OciRouteConfig) -> Result<TargetPolicy, String> {
     )
 }
 
-fn build_oci_auth_policy(route: &OciRouteConfig) -> Result<TargetPolicy, String> {
+fn build_oci_auth_policy(route: &OciRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
     build_target_policy(
         &route.upstream_base_url,
         &route.allowed_auth_hosts,
@@ -1625,7 +1586,11 @@ fn attach_oci_headers(headers: &mut HeaderMap, digest: Option<&str>) {
     }
 }
 
-fn oci_error(status: StatusCode, code: &str, message: &str) -> ProxyHttpResponse {
+fn oci_error(
+    status: StatusCode,
+    code: &str,
+    message: &(impl std::fmt::Display + ?Sized),
+) -> ProxyHttpResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
@@ -1638,7 +1603,7 @@ fn oci_error(status: StatusCode, code: &str, message: &str) -> ProxyHttpResponse
     let body = serde_json::json!({
         "errors": [{
             "code": code,
-            "message": message,
+            "message": message.to_string(),
         }]
     })
     .to_string();

@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{OpenResult, SharedCache};
+use super::SharedCache;
+use crate::OmniCacheProxyError;
 use crate::cache::label::Label;
 
 impl Label {
@@ -71,7 +72,7 @@ const PAGE_SIZE: usize = 50;
 const INDEX_LIMIT: u64 = 2 * 1024 * 1024;
 
 impl SharedCache {
-    pub async fn inventory(&self, mut query: Search) -> Result<Page, &'static str> {
+    pub async fn inventory(&self, mut query: Search) -> Result<Page, OmniCacheProxyError> {
         let cursor = if let Some(cursor) = &query.cursor {
             let mut parts = cursor.split('.');
             let (Some(Ok(at)), Some(Ok(shard)), Some(Ok(generation)), None) = (
@@ -80,14 +81,14 @@ impl SharedCache {
                 parts.next().map(str::parse::<u64>),
                 parts.next(),
             ) else {
-                return Err("invalid cursor");
+                return Err(OmniCacheProxyError::InvalidCursor);
             };
             Some((at, shard, generation))
         } else {
             None
         };
         if query.q.len() > 256 {
-            return Err("query exceeds 256 bytes");
+            return Err(OmniCacheProxyError::QueryTooLong);
         }
         query.q = query.q.trim().to_ascii_lowercase();
         let mut unreadable_shards = 0;
@@ -159,15 +160,11 @@ impl SharedCache {
         &self,
         shard: u32,
         generation: u64,
-    ) -> Result<Option<Vec<String>>, &'static str> {
+    ) -> Result<Option<Vec<String>>, OmniCacheProxyError> {
         if shard >= self.cfg.shard_count {
             return Ok(None);
         }
-        let Some(snapshot) = self
-            .fetch_shard_coalesced(shard)
-            .await
-            .map_err(|_| "shard unavailable")?
-        else {
+        let Some(snapshot) = self.fetch_shard_coalesced(shard).await? else {
             return Ok(None);
         };
         let Some(entry) = snapshot.ledger.published.values().find(|e| {
@@ -183,11 +180,11 @@ impl SharedCache {
         else {
             return Ok(None);
         };
-        match self.read_verified(entry).await {
-            OpenResult::Hit(object) => Ok(Some(versions(&label.ecosystem, &object.body))),
-            OpenResult::Miss => Ok(None),
-            OpenResult::Unavailable(_) => Err("index unavailable"),
-        }
+        let object = self
+            .read_verified(entry)
+            .await
+            .map_err(|e| e.context("read inventory index"))?;
+        Ok(object.map(|object| versions(&label.ecosystem, &object.body)))
     }
 }
 

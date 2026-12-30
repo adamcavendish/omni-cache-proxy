@@ -1,31 +1,12 @@
 use std::collections::BTreeMap;
 
+use crate::OmniCacheProxyError;
+
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 pub const LEDGER_SCHEMA_VERSION: u32 = 1;
 const ENVELOPE_MAGIC: &[u8; 4] = b"OCP1";
-
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum LedgerError {
-    #[error("unsupported ledger schema version {0}")]
-    UnsupportedSchema(u32),
-    #[error("storage epoch mismatch: ledger={ledger}, local={local}")]
-    StorageEpochMismatch { ledger: u64, local: u64 },
-    #[error("shard capacity exhausted: requested {requested}B, available {available}B")]
-    QuotaExceeded { requested: u64, available: u64 },
-    #[error("shard entry limit reached ({limit})")]
-    EntryLimitReached { limit: u32 },
-    #[error("active unexpired publication ticket already exists for key")]
-    ActiveTicketExists,
-    #[error("publication ticket `{0}` is missing, expired, or superseded")]
-    InvalidTicket(String),
-    #[error("entry generation/revision mismatch (superseded)")]
-    Superseded,
-    #[error("corrupt object envelope: {0}")]
-    CorruptEnvelope(String),
-}
 
 /// Allowed representation & revalidation metadata stored inside the immutable object envelope,
 /// keeping shard CAS ledger records compact (~150-200 bytes per entry).
@@ -62,23 +43,21 @@ pub(crate) fn object_header(meta: &ObjectEnvelopeMeta) -> Bytes {
     out.freeze()
 }
 
-pub fn decode_object_envelope(raw: &[u8]) -> Result<(ObjectEnvelopeMeta, &[u8]), LedgerError> {
+pub fn decode_object_envelope(
+    raw: &[u8],
+) -> Result<(ObjectEnvelopeMeta, &[u8]), OmniCacheProxyError> {
     if raw.len() < 8 || &raw[..4] != ENVELOPE_MAGIC {
-        return Err(LedgerError::CorruptEnvelope(
-            "missing magic header".to_owned(),
-        ));
+        return Err(OmniCacheProxyError::CorruptEnvelope);
     }
     let meta_len = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
     let body_start = 8usize
         .checked_add(meta_len)
-        .ok_or_else(|| LedgerError::CorruptEnvelope("metadata length overflow".to_owned()))?;
+        .ok_or(OmniCacheProxyError::CorruptEnvelope)?;
     if raw.len() < body_start {
-        return Err(LedgerError::CorruptEnvelope(
-            "truncated metadata envelope".to_owned(),
-        ));
+        return Err(OmniCacheProxyError::CorruptEnvelope);
     }
     let meta: ObjectEnvelopeMeta = serde_json::from_slice(&raw[8..body_start])
-        .map_err(|e| LedgerError::CorruptEnvelope(e.to_string()))?;
+        .map_err(|_| OmniCacheProxyError::CorruptEnvelope)?;
     Ok((meta, &raw[body_start..]))
 }
 
@@ -219,12 +198,12 @@ impl ShardLedger {
         }
     }
 
-    pub fn check_compatible(&self, expected_epoch: u64) -> Result<(), LedgerError> {
+    pub fn check_compatible(&self, expected_epoch: u64) -> Result<(), OmniCacheProxyError> {
         if self.schema_version != LEDGER_SCHEMA_VERSION {
-            return Err(LedgerError::UnsupportedSchema(self.schema_version));
+            return Err(OmniCacheProxyError::UnsupportedSchema(self.schema_version));
         }
         if self.storage_epoch != expected_epoch {
-            return Err(LedgerError::StorageEpochMismatch {
+            return Err(OmniCacheProxyError::StorageEpochMismatch {
                 ledger: self.storage_epoch,
                 local: expected_epoch,
             });
@@ -323,10 +302,10 @@ impl ShardLedger {
         now_secs: i64,
         lease_ttl_secs: i64,
         expected_epoch: u64,
-    ) -> Result<PublicationTicket, LedgerError> {
+    ) -> Result<PublicationTicket, OmniCacheProxyError> {
         self.check_compatible(expected_epoch)?;
         if reserved_bytes == 0 {
-            return Err(LedgerError::QuotaExceeded {
+            return Err(OmniCacheProxyError::QuotaExceeded {
                 requested: 0,
                 available: 0,
             });
@@ -339,7 +318,7 @@ impl ShardLedger {
                 && now_secs < t.lease_expires_at
         });
         if has_live_ticket {
-            return Err(LedgerError::ActiveTicketExists);
+            return Err(OmniCacheProxyError::ActiveTicketExists);
         }
 
         // First retire any TTL-expired entries to free entry slots and queue GC.
@@ -350,7 +329,7 @@ impl ShardLedger {
         if needs_new_slot && self.published.len() as u32 >= self.max_entries {
             self.evict_oldest_published(1, now_secs);
             if self.published.len() as u32 >= self.max_entries {
-                return Err(LedgerError::EntryLimitReached {
+                return Err(OmniCacheProxyError::EntryLimitReached {
                     limit: self.max_entries,
                 });
             }
@@ -366,7 +345,7 @@ impl ShardLedger {
             // Trigger eviction of oldest published entries to make progress for the GC loop.
             let deficit = reserved_bytes.saturating_sub(available);
             self.evict_published_for_bytes(deficit, now_secs);
-            return Err(LedgerError::QuotaExceeded {
+            return Err(OmniCacheProxyError::QuotaExceeded {
                 requested: reserved_bytes,
                 available,
             });
@@ -417,16 +396,16 @@ impl ShardLedger {
         now_secs: i64,
         retention_ttl_secs: i64,
         expected_epoch: u64,
-    ) -> Result<PublishedEntry, LedgerError> {
+    ) -> Result<PublishedEntry, OmniCacheProxyError> {
         self.check_compatible(expected_epoch)?;
         let Some(ticket) = self.tickets.get(ticket_id).cloned() else {
-            return Err(LedgerError::InvalidTicket(ticket_id.to_owned()));
+            return Err(OmniCacheProxyError::InvalidTicket);
         };
         if ticket.state != TicketState::Active || now_secs >= ticket.lease_expires_at {
-            return Err(LedgerError::InvalidTicket(ticket_id.to_owned()));
+            return Err(OmniCacheProxyError::InvalidTicket);
         }
         if stored_bytes > ticket.reserved_bytes {
-            return Err(LedgerError::QuotaExceeded {
+            return Err(OmniCacheProxyError::QuotaExceeded {
                 requested: stored_bytes,
                 available: ticket.reserved_bytes,
             });
@@ -476,7 +455,7 @@ impl ShardLedger {
         move_to_retiring: bool,
         now_secs: i64,
         expected_epoch: u64,
-    ) -> Result<(), LedgerError> {
+    ) -> Result<(), OmniCacheProxyError> {
         self.check_compatible(expected_epoch)?;
         let Some(ticket) = self.tickets.remove(ticket_id) else {
             return Ok(());
@@ -500,7 +479,7 @@ impl ShardLedger {
         &mut self,
         ticket_id: &str,
         expected_epoch: u64,
-    ) -> Result<(), LedgerError> {
+    ) -> Result<(), OmniCacheProxyError> {
         self.check_compatible(expected_epoch)?;
         if let Some(ticket) = self.tickets.get_mut(ticket_id) {
             ticket.state = TicketState::UnknownOutcome;
@@ -535,16 +514,16 @@ impl ShardLedger {
         new_validator: ValidatorSummary,
         now_secs: i64,
         expected_epoch: u64,
-    ) -> Result<PublishedEntry, LedgerError> {
+    ) -> Result<PublishedEntry, OmniCacheProxyError> {
         self.check_compatible(expected_epoch)?;
         let Some(entry) = self.published.get_mut(key_hash) else {
-            return Err(LedgerError::Superseded);
+            return Err(OmniCacheProxyError::Superseded);
         };
         if entry.generation != expected_generation || entry.meta_rev != expected_meta_rev {
-            return Err(LedgerError::Superseded);
+            return Err(OmniCacheProxyError::Superseded);
         }
         if now_secs >= entry.expires_at {
-            return Err(LedgerError::Superseded);
+            return Err(OmniCacheProxyError::Superseded);
         }
         entry.revalidated_at = now_secs;
         entry.validator = new_validator;
@@ -562,14 +541,14 @@ impl ShardLedger {
         expected_generation: u64,
         now_secs: i64,
         expected_epoch: u64,
-    ) -> Result<(), LedgerError> {
+    ) -> Result<(), OmniCacheProxyError> {
         self.check_compatible(expected_epoch)?;
         let matches = self
             .published
             .get(key_hash)
             .is_some_and(|e| e.generation == expected_generation);
         if !matches {
-            return Err(LedgerError::Superseded);
+            return Err(OmniCacheProxyError::Superseded);
         }
         if let Some(entry) = self.published.remove(key_hash) {
             self.push_retiring(
@@ -591,7 +570,7 @@ impl ShardLedger {
         &mut self,
         physical_key: &str,
         expected_epoch: u64,
-    ) -> Result<bool, LedgerError> {
+    ) -> Result<bool, OmniCacheProxyError> {
         self.check_compatible(expected_epoch)?;
         if self.retiring.remove(physical_key).is_some() {
             self.ledger_rev += 1;
@@ -607,7 +586,7 @@ impl ShardLedger {
         &mut self,
         ticket_id: &str,
         expected_epoch: u64,
-    ) -> Result<bool, LedgerError> {
+    ) -> Result<bool, OmniCacheProxyError> {
         self.check_compatible(expected_epoch)?;
         if self
             .tickets

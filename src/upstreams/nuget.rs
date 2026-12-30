@@ -25,15 +25,15 @@ use base64::Engine as _;
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 use sha2::{Digest, Sha512};
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::NuGetRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
@@ -87,13 +87,13 @@ fn is_safe_nuget_segment(seg: &str) -> bool {
 }
 
 /// Classifies and validates a `/nuget/<route>/<remainder>` relative path.
-pub fn parse_nuget_path(remainder: &str) -> Result<NuGetSurface, String> {
+pub fn parse_nuget_path(remainder: &str) -> Result<NuGetSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty NuGet path".into());
+        return Err(OmniCacheProxyError::InvalidPath("NuGet"));
     }
     if trimmed.contains('\\') || trimmed.contains('?') || trimmed.contains('#') {
-        return Err("invalid characters in NuGet path".into());
+        return Err(OmniCacheProxyError::InvalidPath("NuGet"));
     }
 
     if trimmed == "v3/index.json" || trimmed == "index.json" {
@@ -102,7 +102,7 @@ pub fn parse_nuget_path(remainder: &str) -> Result<NuGetSurface, String> {
 
     let segments: Vec<&str> = trimmed.split('/').collect();
     if segments.iter().any(|s| !is_safe_nuget_segment(s)) {
-        return Err(format!("invalid NuGet path segment in `{trimmed}`"));
+        return Err(OmniCacheProxyError::InvalidPath("NuGet"));
     }
 
     match segments.as_slice() {
@@ -137,7 +137,7 @@ pub fn parse_nuget_path(remainder: &str) -> Result<NuGetSurface, String> {
                 .join("/");
             Ok(NuGetSurface::Registration { rel_path: rel })
         }
-        _ => Err(format!("unsupported NuGet v3 surface `{trimmed}`")),
+        _ => Err(OmniCacheProxyError::InvalidPath("NuGet")),
     }
 }
 
@@ -152,19 +152,19 @@ pub struct NuGetUpstreamEndpoints {
 pub fn parse_nuget_service_index(
     raw: &[u8],
     max_bytes: usize,
-) -> Result<NuGetUpstreamEndpoints, String> {
+) -> Result<NuGetUpstreamEndpoints, OmniCacheProxyError> {
     if raw.len() > max_bytes {
-        return Err(format!(
-            "NuGet Service Index exceeded {} byte cap",
-            max_bytes
-        ));
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "NuGet",
+            limit: max_bytes as u64,
+        });
     }
-    let val: serde_json::Value = serde_json::from_slice(raw)
-        .map_err(|e| format!("invalid NuGet service index JSON: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|_| OmniCacheProxyError::InvalidMetadata("NuGet"))?;
     let resources = val
         .get("resources")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| "NuGet service index missing `resources` array".to_owned())?;
+        .ok_or(OmniCacheProxyError::InvalidMetadata("NuGet"))?;
 
     let mut package_base = None;
     let mut reg_best: Option<(u8, String)> = None;
@@ -194,8 +194,8 @@ pub fn parse_nuget_service_index(
         }
     }
 
-    let package_base_address = package_base
-        .ok_or_else(|| "NuGet service index missing PackageBaseAddress/3.0.0".to_owned())?;
+    let package_base_address =
+        package_base.ok_or(OmniCacheProxyError::MissingEntry("PackageBaseAddress"))?;
     Ok(NuGetUpstreamEndpoints {
         package_base_address,
         registration_base_url: reg_best.map(|(_, url)| url),
@@ -209,15 +209,15 @@ pub fn rewrite_nuget_service_index(
     public_base_url: &str,
     route_id: &str,
     max_bytes: usize,
-) -> Result<Bytes, String> {
+) -> Result<Bytes, OmniCacheProxyError> {
     if raw.len() > max_bytes {
-        return Err(format!(
-            "NuGet Service Index exceeded {} byte cap",
-            max_bytes
-        ));
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "NuGet",
+            limit: max_bytes as u64,
+        });
     }
-    let mut val: serde_json::Value = serde_json::from_slice(raw)
-        .map_err(|e| format!("invalid NuGet service index JSON: {e}"))?;
+    let mut val: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|_| OmniCacheProxyError::InvalidMetadata("NuGet"))?;
     let base = public_base_url.trim_end_matches('/');
     let flat_url = format!("{base}/nuget/{route_id}/flatcontainer/");
     let reg_url = format!("{base}/nuget/{route_id}/registration/");
@@ -241,8 +241,7 @@ pub fn rewrite_nuget_service_index(
         }
     }
 
-    let bytes = serde_json::to_vec(&val)
-        .map_err(|e| format!("failed serializing rewritten NuGet service index: {e}"))?;
+    let bytes = serde_json::to_vec(&val).map_err(|_| OmniCacheProxyError::Encode("NuGet"))?;
     Ok(Bytes::from(bytes))
 }
 
@@ -254,9 +253,9 @@ pub fn rewrite_nuget_registration_json(
     upstream_reg_base: &str,
     public_base_url: &str,
     route_id: &str,
-) -> Result<Bytes, String> {
+) -> Result<Bytes, OmniCacheProxyError> {
     let mut val: serde_json::Value =
-        serde_json::from_slice(raw).map_err(|e| format!("invalid NuGet registration JSON: {e}"))?;
+        serde_json::from_slice(raw).map_err(|_| OmniCacheProxyError::InvalidMetadata("NuGet"))?;
     let base = public_base_url.trim_end_matches('/');
     let proxy_flat = format!("{base}/nuget/{route_id}/flatcontainer/");
     let proxy_reg = format!("{base}/nuget/{route_id}/registration/");
@@ -290,8 +289,7 @@ pub fn rewrite_nuget_registration_json(
         }
     }
     rewrite_value(&mut val, &prefixes);
-    let bytes = serde_json::to_vec(&val)
-        .map_err(|e| format!("failed serializing rewritten NuGet registration JSON: {e}"))?;
+    let bytes = serde_json::to_vec(&val).map_err(|_| OmniCacheProxyError::Encode("NuGet"))?;
     Ok(Bytes::from(bytes))
 }
 
@@ -300,9 +298,9 @@ pub fn verify_nuget_package_bytes(
     body: &[u8],
     headers: &HeaderMap,
     require_zip_magic: bool,
-) -> Result<(), String> {
+) -> Result<(), OmniCacheProxyError> {
     if require_zip_magic && !body.starts_with(ZIP_MAGIC) {
-        return Err("NuGet .nupkg missing ZIP magic header (PK\\x03\\x04)".into());
+        return Err(OmniCacheProxyError::InvalidEncoding("NuGet package"));
     }
     if let Some(expected_sha512_b64) = headers
         .get("x-ms-meta-sha512")
@@ -313,9 +311,7 @@ pub fn verify_nuget_package_bytes(
         let actual_sha512 = Sha512::digest(body);
         let actual_b64 = base64::engine::general_purpose::STANDARD.encode(actual_sha512);
         if actual_b64 != expected_sha512_b64 {
-            return Err(format!(
-                "NuGet x-ms-meta-SHA512 mismatch (expected {expected_sha512_b64}, got {actual_b64})"
-            ));
+            return Err(OmniCacheProxyError::Integrity("NuGet SHA-512"));
         }
     }
     if let Some(expected_md5_b64) = headers
@@ -327,9 +323,7 @@ pub fn verify_nuget_package_bytes(
         let actual_md5 = md5_digest(body);
         let actual_b64 = base64::engine::general_purpose::STANDARD.encode(actual_md5);
         if actual_b64 != expected_md5_b64 {
-            return Err(format!(
-                "NuGet Content-MD5 mismatch (expected {expected_md5_b64}, got {actual_b64})"
-            ));
+            return Err(OmniCacheProxyError::Integrity("NuGet Content-MD5"));
         }
     }
     Ok(())
@@ -347,11 +341,13 @@ struct MetaFetchOutcome {
 
 pub struct NuGetAdapter {
     routes: BTreeMap<String, NuGetRouteConfig>,
-    in_flight_meta: Flights<String, Result<MetaFetchOutcome, String>>,
+    in_flight_meta: Flights<String, Result<MetaFetchOutcome, OmniCacheProxyError>>,
 }
 
 impl NuGetAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, NuGetRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, NuGetRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_meta: Flights::default(),
@@ -366,7 +362,7 @@ impl Upstream<'_, NuGetAdapter> {
         format!("{}/nuget/{route_id}/v3/index.json", self.public_base_url())
     }
 
-    fn policy_for(&self, route: &NuGetRouteConfig) -> Result<TargetPolicy, String> {
+    fn policy_for(&self, route: &NuGetRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
         build_target_policy(
             &route.service_index_url,
             &route.allowed_resource_hosts,
@@ -534,7 +530,7 @@ impl Upstream<'_, NuGetAdapter> {
                 Err(e) => ResourceRefreshResult {
                     resource: "v3/index.json".into(),
                     outcome: ResourceRefreshOutcome::Failed,
-                    detail: Some(e),
+                    detail: Some(e.to_string()),
                 },
             };
         }
@@ -553,7 +549,7 @@ impl Upstream<'_, NuGetAdapter> {
                 return ResourceRefreshResult {
                     resource: trimmed,
                     outcome: ResourceRefreshOutcome::Failed,
-                    detail: Some(e),
+                    detail: Some(e.to_string()),
                 };
             }
         };
@@ -584,7 +580,7 @@ impl Upstream<'_, NuGetAdapter> {
             Err(e) => ResourceRefreshResult {
                 resource: trimmed,
                 outcome: ResourceRefreshOutcome::Failed,
-                detail: Some(e),
+                detail: Some(e.to_string()),
             },
         }
     }
@@ -692,7 +688,7 @@ impl Upstream<'_, NuGetAdapter> {
         &self,
         route_id: &str,
         route: &NuGetRouteConfig,
-    ) -> Result<NuGetUpstreamEndpoints, String> {
+    ) -> Result<NuGetUpstreamEndpoints, OmniCacheProxyError> {
         let out = self
             .fetch_or_revalidate_json(
                 route_id,
@@ -704,10 +700,10 @@ impl Upstream<'_, NuGetAdapter> {
             )
             .await?;
         if !out.status.is_success() {
-            return Err(format!(
-                "NuGet service index returned HTTP {}",
-                out.status.as_u16()
-            ));
+            return Err(OmniCacheProxyError::DependencyStatus {
+                resource: "NuGet",
+                status: out.status,
+            });
         }
         parse_nuget_service_index(&out.body, route.max_metadata_bytes as usize)
     }
@@ -726,7 +722,7 @@ impl Upstream<'_, NuGetAdapter> {
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -740,7 +736,7 @@ impl Upstream<'_, NuGetAdapter> {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 match rewrite_nuget_service_index(
                     &opened.body,
                     self.public_base_url(),
@@ -821,7 +817,7 @@ impl Upstream<'_, NuGetAdapter> {
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -835,7 +831,7 @@ impl Upstream<'_, NuGetAdapter> {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or("application/json")
                     .to_owned();
@@ -914,7 +910,7 @@ impl Upstream<'_, NuGetAdapter> {
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -928,7 +924,7 @@ impl Upstream<'_, NuGetAdapter> {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 match rewrite_nuget_registration_json(
                     &opened.body,
                     &endpoints.package_base_address,
@@ -1004,13 +1000,13 @@ impl Upstream<'_, NuGetAdapter> {
         resource_id: &str,
         upstream_url: &str,
         force_revalidate: bool,
-    ) -> Result<MetaFetchOutcome, String> {
+    ) -> Result<MetaFetchOutcome, OmniCacheProxyError> {
         let flight_key = format!("{route_id}:{surface_name}:{resource_id}:{force_revalidate}");
         let leader = match self.adapter.in_flight_meta.join(flight_key).await {
             Flight::Leader(leader) => leader,
             Flight::Follower(Some(result)) => return result,
             Flight::Follower(None) => {
-                return Err("NuGet metadata singleflight leader aborted".into());
+                return Err(OmniCacheProxyError::ReadCancelled);
             }
         };
         let result = self
@@ -1034,12 +1030,9 @@ impl Upstream<'_, NuGetAdapter> {
         resource_id: &str,
         upstream_url: &str,
         force_revalidate: bool,
-    ) -> Result<MetaFetchOutcome, String> {
+    ) -> Result<MetaFetchOutcome, OmniCacheProxyError> {
         let key = nuget_cache_key(route_id, surface_name, resource_id);
-        let prev_entry = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(e) => Some(e),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let prev_entry = self.lookup_for_forwarding(&key).await;
 
         if !force_revalidate
             && let Some(ref e) = prev_entry
@@ -1049,7 +1042,7 @@ impl Upstream<'_, NuGetAdapter> {
                 &HeaderMap::new(),
                 self.ctx.cache.clock().now_secs(),
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, e).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, e).await
         {
             let ct = find_header(&opened.meta.headers, "content-type")
                 .unwrap_or("application/json")
@@ -1102,7 +1095,7 @@ impl Upstream<'_, NuGetAdapter> {
                 .cache
                 .revise_revalidated(&key, &prev, merged_validator.clone())
                 .await;
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &prev).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &prev).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or("application/json")
                     .to_owned();
@@ -1136,22 +1129,18 @@ impl Upstream<'_, NuGetAdapter> {
             });
         }
 
-        let raw_wire = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading NuGet metadata body: {e}"))?;
+        let raw_wire = response_body.bytes().await?;
         let raw = maybe_gunzip(&resp_headers, &raw_wire)?;
         if raw.len() > route.max_metadata_bytes as usize {
             self.ctx.metrics.record_integrity_failure();
-            return Err(format!(
-                "NuGet metadata `{resource_id}` exceeded cap ({} > {})",
-                raw.len(),
-                route.max_metadata_bytes
-            ));
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "NuGet",
+                limit: route.max_metadata_bytes,
+            });
         }
         if serde_json::from_slice::<serde_json::Value>(&raw).is_err() {
             self.ctx.metrics.record_integrity_failure();
-            return Err(format!("NuGet `{resource_id}` returned invalid JSON"));
+            return Err(OmniCacheProxyError::InvalidMetadata("NuGet"));
         }
 
         self.ctx.metrics.record_origin_fetch();
@@ -1220,7 +1209,7 @@ impl Upstream<'_, NuGetAdapter> {
             "text/xml; charset=utf-8"
         };
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
@@ -1246,7 +1235,7 @@ impl Upstream<'_, NuGetAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -1301,11 +1290,9 @@ impl Upstream<'_, NuGetAdapter> {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
-        let mut spool_writer = match self.ctx.spool.begin(content_len_hint) {
+        let spool_writer = match self.ctx.spool.begin(content_len_hint) {
             Ok(w) => w,
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -1341,41 +1328,9 @@ impl Upstream<'_, NuGetAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("NuGet artifact stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "NuGet artifact exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         let actual_sha256 = staged.sha256_hex().to_owned();

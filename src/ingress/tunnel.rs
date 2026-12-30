@@ -1,25 +1,11 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
+use crate::OmniCacheProxyError;
 use crate::transport::ssrf::{SsrfGuardedResolver, is_disallowed_public_ip};
-
-#[derive(Debug, Error)]
-pub enum TunnelError {
-    #[error("invalid CONNECT authority `{0}`")]
-    InvalidAuthority(String),
-    #[error("CONNECT target `{host}:{port}` is not allowed by APT tunnel policy")]
-    TargetNotAllowed { host: String, port: u16 },
-    #[error("CONNECT target blocked by SSRF policy: {0}")]
-    SsrfBlocked(String),
-    #[error("upstream TCP connect timed out")]
-    ConnectTimeout,
-    #[error("upstream TCP I/O error: {0}")]
-    Io(#[from] std::io::Error),
-}
 
 #[derive(Debug, Clone)]
 pub struct TunnelPolicy {
@@ -51,12 +37,12 @@ pub struct TunnelTarget {
 pub async fn approve_connect_target(
     authority: &str,
     policy: &TunnelPolicy,
-) -> Result<TunnelTarget, TunnelError> {
-    let (host, port_str) = split_authority(authority)
-        .ok_or_else(|| TunnelError::InvalidAuthority(authority.to_owned()))?;
+) -> Result<TunnelTarget, OmniCacheProxyError> {
+    let (host, port_str) =
+        split_authority(authority).ok_or(OmniCacheProxyError::InvalidAuthority)?;
     let port: u16 = port_str
         .parse()
-        .map_err(|_| TunnelError::InvalidAuthority(authority.to_owned()))?;
+        .map_err(|_| OmniCacheProxyError::InvalidAuthority)?;
 
     let host_lower = host.to_ascii_lowercase();
     if !policy
@@ -65,17 +51,14 @@ pub async fn approve_connect_target(
         .any(|h| h.eq_ignore_ascii_case(&host_lower))
         || !policy.allowed_ports.contains(&port)
     {
-        return Err(TunnelError::TargetNotAllowed {
-            host: host_lower,
-            port,
-        });
+        return Err(OmniCacheProxyError::TargetNotAllowed);
     }
 
     if let Ok(ip) = host.parse::<std::net::IpAddr>()
         && !policy.allow_private_upstream
         && is_disallowed_public_ip(ip)
     {
-        return Err(TunnelError::SsrfBlocked(ip.to_string()));
+        return Err(OmniCacheProxyError::SsrfBlocked);
     }
 
     let resolver = if policy.allow_private_upstream {
@@ -84,16 +67,7 @@ pub async fn approve_connect_target(
         SsrfGuardedResolver::public_only()
     };
 
-    let addrs = resolver
-        .resolve_and_validate(host, port)
-        .await
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                TunnelError::SsrfBlocked(e.to_string())
-            } else {
-                TunnelError::Io(e)
-            }
-        })?;
+    let addrs = resolver.resolve_and_validate(host, port).await?;
 
     Ok(TunnelTarget {
         host: host_lower,
@@ -106,11 +80,14 @@ pub async fn approve_connect_target(
 pub async fn dial_approved_tunnel(
     target: &TunnelTarget,
     timeout: Duration,
-) -> Result<TcpStream, TunnelError> {
+) -> Result<TcpStream, OmniCacheProxyError> {
     let stream = tokio::time::timeout(timeout, TcpStream::connect(target.peer_addr))
         .await
-        .map_err(|_| TunnelError::ConnectTimeout)??;
-    stream.set_nodelay(true)?;
+        .map_err(|_| OmniCacheProxyError::ConnectTimeout)?
+        .map_err(|e| OmniCacheProxyError::io("connect tunnel", e))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|e| OmniCacheProxyError::io("configure tunnel", e))?;
     Ok(stream)
 }
 
@@ -118,11 +95,13 @@ pub async fn dial_approved_tunnel(
 pub async fn relay_tunnel<C>(
     mut client_io: C,
     mut upstream_io: TcpStream,
-) -> std::io::Result<(u64, u64)>
+) -> Result<(u64, u64), OmniCacheProxyError>
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
-    tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await
+    tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io)
+        .await
+        .map_err(|e| OmniCacheProxyError::io("relay tunnel", e))
 }
 
 fn split_authority(authority: &str) -> Option<(&str, &str)> {

@@ -16,6 +16,7 @@ use gix_pack::{Bundle, bundle, data, index};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+use crate::OmniCacheProxyError;
 use crate::cache::spool::{GitWorkspace, SpoolManager};
 
 const MAX_PACKS: usize = 64;
@@ -31,8 +32,8 @@ pub struct Repository {
 // Keep CPU work and filesystem I/O off the async runtime. The worker owns
 // its workspace and reservation until gitoxide observes cancellation.
 async fn blocking<T: Send + 'static>(
-    work: impl FnOnce(&AtomicBool) -> Option<T> + Send + 'static,
-) -> Option<T> {
+    work: impl FnOnce(&AtomicBool) -> Result<T, OmniCacheProxyError> + Send + 'static,
+) -> Result<T, OmniCacheProxyError> {
     struct Cancel(Arc<AtomicBool>);
     impl Drop for Cancel {
         fn drop(&mut self) {
@@ -43,16 +44,30 @@ async fn blocking<T: Send + 'static>(
     let cancel = Cancel(Arc::default());
     let interrupt = cancel.0.clone();
     let task = tokio::task::spawn_blocking(move || work(&interrupt));
-    tokio::time::timeout(TIMEOUT, task).await.ok()?.ok()?
+    tokio::time::timeout(TIMEOUT, task)
+        .await
+        .map_err(|_| OmniCacheProxyError::TaskTimeout("Git indexing"))?
+        .map_err(|_| OmniCacheProxyError::WorkerStopped("Git indexing"))?
 }
 
 impl Repository {
-    pub async fn restore(spool: &SpoolManager, limit: u64, snapshot: Bytes) -> Option<Self> {
+    pub async fn restore(
+        spool: &SpoolManager,
+        limit: u64,
+        snapshot: Bytes,
+    ) -> Result<Self, OmniCacheProxyError> {
         // One limit for packs, another for indexes and bare repository files.
         let mut repo = Self {
-            remaining: limit.checked_sub(16 * 1024)?,
-            alloc_limit: usize::try_from(limit).ok()?,
-            workspace: spool.git_workspace(limit.checked_mul(2)?).ok()?,
+            remaining: limit
+                .checked_sub(16 * 1024)
+                .ok_or(OmniCacheProxyError::GitWorkspaceLimit)?,
+            alloc_limit: usize::try_from(limit)
+                .map_err(|_| OmniCacheProxyError::GitWorkspaceLimit)?,
+            workspace: spool.git_workspace(
+                limit
+                    .checked_mul(2)
+                    .ok_or(OmniCacheProxyError::GitWorkspaceLimit)?,
+            )?,
             packs: 0,
         };
         blocking(move |interrupt| {
@@ -66,37 +81,58 @@ impl Repository {
                     ..Default::default()
                 },
             )
-            .ok()?;
+            .map_err(|_| OmniCacheProxyError::GitRepositoryInit)?;
             let mut rest = snapshot.as_ref();
             while !rest.is_empty() {
-                let (len, tail) = rest.split_at_checked(8)?;
-                let size = u64::from_be_bytes(len.try_into().ok()?);
-                let (pack, next) = tail.split_at_checked(usize::try_from(size).ok()?)?;
+                let (len, tail) = rest
+                    .split_first_chunk::<8>()
+                    .ok_or(OmniCacheProxyError::Truncated("Git snapshot"))?;
+                let size = usize::try_from(u64::from_be_bytes(*len))
+                    .map_err(|_| OmniCacheProxyError::GitWorkspaceLimit)?;
+                let (pack, next) = tail
+                    .split_at_checked(size)
+                    .ok_or(OmniCacheProxyError::Truncated("Git snapshot"))?;
                 repo.index(pack, interrupt)?;
                 rest = next;
             }
-            Some(repo)
+            Ok(repo)
         })
         .await
     }
 
     /// Only publish bytes that can also be restored in an empty repository.
-    pub async fn verify(mut self, pack: Vec<u8>) -> Option<Vec<u8>> {
+    pub async fn verify(mut self, pack: Vec<u8>) -> Result<Vec<u8>, OmniCacheProxyError> {
         blocking(move |interrupt| {
             self.index(&pack, interrupt)?;
-            Some(pack)
+            Ok(pack)
         })
         .await
     }
 
-    fn index(&mut self, pack: &[u8], interrupt: &AtomicBool) -> Option<()> {
-        if self.packs >= MAX_PACKS || pack.len() < 32 || !pack.starts_with(b"PACK") {
-            return None;
+    fn index(&mut self, pack: &[u8], interrupt: &AtomicBool) -> Result<(), OmniCacheProxyError> {
+        if self.packs >= MAX_PACKS {
+            return Err(OmniCacheProxyError::EntryLimit {
+                resource: "Git packs",
+                limit: MAX_PACKS as u64,
+            });
         }
-        let objects = u32::from_be_bytes(pack[8..12].try_into().ok()?);
+        if pack.len() < 32 {
+            return Err(OmniCacheProxyError::Truncated("Git pack"));
+        }
+        if !pack.starts_with(b"PACK") {
+            return Err(OmniCacheProxyError::Integrity("Git pack"));
+        }
+        let objects = u32::from_be_bytes(
+            pack[8..12]
+                .try_into()
+                .map_err(|_| OmniCacheProxyError::Truncated("Git pack"))?,
+        );
         // Bound the index before gitoxide allocates from the declared count.
         let cost = (pack.len() as u64).max(40 * u64::from(objects) + 4096);
-        self.remaining = self.remaining.checked_sub(cost)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(cost)
+            .ok_or(OmniCacheProxyError::GitWorkspaceLimit)?;
         let directory = self.workspace.dir.path().join("objects/pack");
         let outcome = Bundle::write_to_directory(
             &mut &pack[..],
@@ -112,23 +148,28 @@ impl Repository {
                 ..Default::default()
             },
         )
-        .ok()?;
+        .map_err(|_| OmniCacheProxyError::Integrity("Git pack"))?;
         // The streaming reader stops at the trailer. Require an exact frame,
         // including for empty packs, which gitoxide does not persist.
         if outcome.index.num_objects != objects
             || outcome.index.data_hash.as_slice() != &pack[pack.len() - 20..]
         {
-            return None;
+            return Err(OmniCacheProxyError::Integrity("Git pack"));
         }
         self.packs += 1;
         if objects == 0 {
-            return (pack.len() == 32).then_some(());
+            return (pack.len() == 32)
+                .then_some(())
+                .ok_or(OmniCacheProxyError::Integrity("Git pack"));
         }
-        let mut bundle = outcome.to_bundle()?.ok()?;
+        let mut bundle = outcome
+            .to_bundle()
+            .ok_or(OmniCacheProxyError::MissingEntry("Git index"))?
+            .map_err(|_| OmniCacheProxyError::InvalidMetadata("Git index"))?;
         if bundle.pack.data_len() != pack.len()
             || !bundle.index.iter().is_sorted_by(|a, b| a.oid < b.oid)
         {
-            return None;
+            return Err(OmniCacheProxyError::Integrity("Git pack"));
         }
         // Check the index, CRCs, object IDs and object syntax. Partial clones
         // can legitimately omit linked blobs, trees and parents.
@@ -143,15 +184,19 @@ impl Repository {
                     ..Default::default()
                 },
             )
-            .ok()?;
-        Some(())
+            .map_err(|_| OmniCacheProxyError::Integrity("Git pack"))?;
+        Ok(())
     }
 
-    pub async fn negotiate(&self, request: &[u8], limit: u64) -> Option<Vec<u8>> {
+    pub async fn negotiate(
+        &self,
+        request: &[u8],
+        limit: u64,
+    ) -> Result<Option<Vec<u8>>, OmniCacheProxyError> {
         if self.packs == 0 {
-            return None;
+            return Ok(None);
         }
-        let result = tokio::time::timeout(TIMEOUT, async {
+        tokio::time::timeout(TIMEOUT, async {
             let mut child = Command::new("git")
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -173,34 +218,46 @@ impl Repository {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .spawn()?;
-            let mut stdin = child.stdin.take().unwrap();
-            let mut stdout = child.stdout.take().unwrap().take(limit.saturating_add(1));
+                .spawn()
+                .map_err(|e| OmniCacheProxyError::io("start Git upload-pack", e))?;
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or(OmniCacheProxyError::WorkerStopped("Git upload-pack"))?;
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or(OmniCacheProxyError::WorkerStopped("Git upload-pack"))?
+                .take(limit.saturating_add(1));
             let mut output = Vec::new();
             let write = async move {
                 stdin.write_all(request).await?;
                 stdin.shutdown().await
             };
-            tokio::try_join!(write, stdout.read_to_end(&mut output))?;
-            if output.len() as u64 > limit || !child.wait().await?.success() {
+            match tokio::try_join!(write, stdout.read_to_end(&mut output)) {
+                Ok(_) => {}
+                // upload-pack may exit at the first missing want.
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(None),
+                Err(e) => return Err(OmniCacheProxyError::io("Git upload-pack", e)),
+            }
+            if output.len() as u64 > limit {
+                return Err(OmniCacheProxyError::ByteLimit {
+                    resource: "Git upload-pack",
+                    limit,
+                });
+            }
+            if !child
+                .wait()
+                .await
+                .map_err(|e| OmniCacheProxyError::io("wait for Git upload-pack", e))?
+                .success()
+            {
                 return Ok(None);
             }
-            Ok::<_, io::Error>(Some(output))
+            Ok(Some(output))
         })
-        .await;
-        match result {
-            Ok(Ok(value)) => value,
-            // upload-pack may exit at the first missing want.
-            Ok(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe => None,
-            Ok(Err(err)) => {
-                tracing::warn!(%err, "Git mirror process unavailable");
-                None
-            }
-            Err(_) => {
-                tracing::warn!("Git mirror process timed out");
-                None
-            }
-        }
+        .await
+        .map_err(|_| OmniCacheProxyError::TaskTimeout("Git upload-pack"))?
     }
 }
 
@@ -282,7 +339,7 @@ mod tests {
             snapshot(&oversized),
             snapshot(&[b"PACK\0\0\0\x02\0\0\0\0".as_slice(), &[0; 20]].concat()),
         ] {
-            assert!(Repository::restore(&spool, LIMIT, bytes).await.is_none());
+            assert!(Repository::restore(&spool, LIMIT, bytes).await.is_err());
             assert_eq!(spool.in_flight_bytes(), 0);
         }
     }
@@ -304,7 +361,7 @@ mod tests {
             let repo = Repository::restore(&spool, LIMIT, Bytes::new())
                 .await
                 .unwrap();
-            assert!(repo.verify(invalid).await.is_none());
+            assert!(repo.verify(invalid).await.is_err());
             assert_eq!(spool.in_flight_bytes(), 0);
         }
     }

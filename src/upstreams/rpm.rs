@@ -5,17 +5,17 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 use sha2::{Digest, Sha256, Sha512};
 use tokio::sync::RwLock;
 use xz2::read::XzDecoder;
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::RpmRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
@@ -50,21 +50,21 @@ pub enum RpmSurface {
 }
 
 /// Parses a path remainder under `/rpm/<route_id>/` into a typed RPM/repomd surface.
-pub fn parse_rpm_path(remainder: &str) -> Result<RpmSurface, String> {
+pub fn parse_rpm_path(remainder: &str) -> Result<RpmSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty RPM repository path".into());
+        return Err(OmniCacheProxyError::InvalidPath("RPM"));
     }
     if trimmed.contains('\\')
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
-        return Err("invalid characters in RPM repository path".into());
+        return Err(OmniCacheProxyError::InvalidPath("RPM"));
     }
     for seg in trimmed.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(format!("invalid RPM path segment `{seg}`"));
+            return Err(OmniCacheProxyError::InvalidPath("RPM"));
         }
     }
 
@@ -92,7 +92,7 @@ pub fn parse_rpm_path(remainder: &str) -> Result<RpmSurface, String> {
 
     if let Some((prefix, file)) = trimmed.rsplit_once("/repodata/") {
         if file.is_empty() || file.contains('/') {
-            return Err("invalid repodata filename".into());
+            return Err(OmniCacheProxyError::InvalidPath("RPM"));
         }
         return Ok(RpmSurface::RepodataFile {
             repo_prefix: prefix.to_owned(),
@@ -101,7 +101,7 @@ pub fn parse_rpm_path(remainder: &str) -> Result<RpmSurface, String> {
     }
     if let Some(file) = trimmed.strip_prefix("repodata/") {
         if file.is_empty() || file.contains('/') {
-            return Err("invalid repodata filename".into());
+            return Err(OmniCacheProxyError::InvalidPath("RPM"));
         }
         return Ok(RpmSurface::RepodataFile {
             repo_prefix: String::new(),
@@ -115,7 +115,7 @@ pub fn parse_rpm_path(remainder: &str) -> Result<RpmSurface, String> {
         });
     }
 
-    Err(format!("unsupported RPM repository path `{trimmed}`"))
+    Err(OmniCacheProxyError::InvalidPath("RPM"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,14 +178,17 @@ pub struct RpmPackageSpec {
 }
 
 /// Parses a `repomd.xml` document into content-addressed `repodata/*` file expectations.
-pub fn parse_repomd_xml(raw: &[u8]) -> Result<ParsedRepomd, String> {
+pub fn parse_repomd_xml(raw: &[u8]) -> Result<ParsedRepomd, OmniCacheProxyError> {
     if raw.len() > MAX_REPOMD_XML_BYTES {
-        return Err("repomd.xml exceeds 4 MiB safety limit".into());
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "repomd.xml",
+            limit: 4 * 1024 * 1024,
+        });
     }
     let xml =
-        std::str::from_utf8(raw).map_err(|e| format!("repomd.xml is not valid UTF-8: {e}"))?;
+        std::str::from_utf8(raw).map_err(|_| OmniCacheProxyError::InvalidUtf8("repomd.xml"))?;
     if !xml.contains("<repomd") {
-        return Err("repomd.xml missing <repomd> root element".into());
+        return Err(OmniCacheProxyError::InvalidMetadata("repomd.xml"));
     }
 
     let mut files = HashMap::new();
@@ -235,7 +238,7 @@ pub fn parse_repomd_xml(raw: &[u8]) -> Result<ParsedRepomd, String> {
     }
 
     if files.is_empty() {
-        return Err("repomd.xml contained zero valid <data> entries".into());
+        return Err(OmniCacheProxyError::InvalidMetadata("repomd.xml"));
     }
 
     Ok(ParsedRepomd {
@@ -251,10 +254,10 @@ pub fn parse_primary_xml(
     href: &str,
     max_decompressed_bytes: u64,
     max_entries: u64,
-) -> Result<HashMap<String, RpmPackageSpec>, String> {
+) -> Result<HashMap<String, RpmPackageSpec>, OmniCacheProxyError> {
     let decompressed = decompress_bounded(raw, href, max_decompressed_bytes)?;
     let xml = std::str::from_utf8(&decompressed)
-        .map_err(|e| format!("primary.xml is not valid UTF-8: {e}"))?;
+        .map_err(|_| OmniCacheProxyError::InvalidUtf8("primary.xml"))?;
 
     let mut packages = HashMap::new();
     let mut cursor = xml;
@@ -289,9 +292,10 @@ pub fn parse_primary_xml(
         };
 
         if packages.len() as u64 >= max_entries {
-            return Err(format!(
-                "primary.xml exceeds max_primary_entries ({max_entries})"
-            ));
+            return Err(OmniCacheProxyError::EntryLimit {
+                resource: "primary.xml",
+                limit: max_entries,
+            });
         }
 
         let digest_tag = checksum.tag();
@@ -306,43 +310,49 @@ pub fn parse_primary_xml(
     }
 
     if packages.is_empty() {
-        return Err("primary.xml contained zero valid RPM package entries".into());
+        return Err(OmniCacheProxyError::InvalidMetadata("primary.xml"));
     }
     Ok(packages)
 }
 
-fn decompress_bounded(raw: &[u8], href: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+fn decompress_bounded(
+    raw: &[u8],
+    href: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, OmniCacheProxyError> {
     let limit = max_bytes.saturating_add(1);
     let mut out = Vec::new();
     if href.ends_with(".gz") || (raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b) {
         let mut dec = GzDecoder::new(Cursor::new(raw)).take(limit);
         dec.read_to_end(&mut out)
-            .map_err(|e| format!("failed decompressing gzip primary.xml: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::decode("gzip", e))?;
     } else if href.ends_with(".xz")
         || (raw.len() >= 6 && raw[..6] == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])
     {
         let mut dec = XzDecoder::new(Cursor::new(raw)).take(limit);
         dec.read_to_end(&mut out)
-            .map_err(|e| format!("failed decompressing xz primary.xml: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::decode("xz", e))?;
     } else if href.ends_with(".zst") || (raw.len() >= 4 && raw[..4] == [0x28, 0xb5, 0x2f, 0xfd]) {
         let decoder = zstd::stream::read::Decoder::new(Cursor::new(raw))
-            .map_err(|e| format!("failed initializing zstd decoder for primary.xml: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::decode("zstd", e))?;
         let mut dec = decoder.take(limit);
         dec.read_to_end(&mut out)
-            .map_err(|e| format!("failed decompressing zstd primary.xml: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::decode("zstd", e))?;
     } else {
         if raw.len() as u64 > max_bytes {
-            return Err(format!(
-                "primary.xml exceeds max_primary_decompressed_bytes ({max_bytes})"
-            ));
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "primary.xml",
+                limit: max_bytes,
+            });
         }
         return Ok(raw.to_vec());
     }
 
     if out.len() as u64 > max_bytes {
-        return Err(format!(
-            "primary.xml decompressed size exceeds max_primary_decompressed_bytes ({max_bytes})"
-        ));
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "primary.xml",
+            limit: max_bytes,
+        });
     }
     Ok(out)
 }
@@ -502,20 +512,21 @@ impl RepodataFile<'_> {
 pub struct RpmAdapter {
     routes: BTreeMap<String, RpmRouteConfig>,
     keyrings: HashMap<String, AptKeyring>,
-    in_flight_repomd: Flights<String, Result<RepomdFetchOutcome, String>>,
+    in_flight_repomd: Flights<String, Result<RepomdFetchOutcome, OmniCacheProxyError>>,
     parsed_repomds: RwLock<HashMap<String, ParsedRepomdCacheEntry>>,
     parsed_primaries: RwLock<HashMap<String, ParsedPrimaryCacheEntry>>,
 }
 
 impl RpmAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, RpmRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, RpmRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         let mut keyrings = HashMap::new();
         for (route_id, cfg) in &routes {
             if let Some(ref kp) = cfg.keyring_path
                 && kp.exists()
             {
-                let kr = AptKeyring::from_file(kp)
-                    .map_err(|e| format!("failed loading RPM keyring for `{route_id}`: {e}"))?;
+                let kr = AptKeyring::from_file(kp)?;
                 keyrings.insert(route_id.clone(), kr);
             }
         }
@@ -691,10 +702,7 @@ impl Upstream<'_, RpmAdapter> {
     ) -> ProxyHttpResponse {
         let key = repomd_cache_key(route_id, repo_prefix);
         let now = self.ctx.cache.clock().now_secs();
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         if !force_origin
             && let Some(ref entry) = cached
@@ -704,7 +712,7 @@ impl Upstream<'_, RpmAdapter> {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
             self.ctx
@@ -793,10 +801,7 @@ impl Upstream<'_, RpmAdapter> {
     ) -> ProxyHttpResponse {
         let key = repomd_asc_cache_key(route_id, repo_prefix);
         let now = self.ctx.cache.clock().now_secs();
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         if !force_origin
             && let Some(ref entry) = cached
@@ -806,7 +811,7 @@ impl Upstream<'_, RpmAdapter> {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
             self.ctx
@@ -873,7 +878,7 @@ impl Upstream<'_, RpmAdapter> {
                 .cache
                 .revise_revalidated(&key, entry, validator)
                 .await;
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await {
                 self.ctx
                     .metrics
                     .revalidated_hits
@@ -889,7 +894,10 @@ impl Upstream<'_, RpmAdapter> {
             }
         }
 
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+        };
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(body.len() as u64);
         if status != StatusCode::OK {
@@ -939,7 +947,7 @@ impl Upstream<'_, RpmAdapter> {
         key: &CacheKey,
         cached: Option<&crate::cache::ledger::PublishedEntry>,
         repo_prefix: &str,
-    ) -> Result<RepomdFetchOutcome, String> {
+    ) -> Result<RepomdFetchOutcome, OmniCacheProxyError> {
         let upstream_url =
             join_repo_url(&route.upstream_base_url, repo_prefix, "repodata/repomd.xml");
         let policy = build_rpm_policy(route)?;
@@ -983,7 +991,7 @@ impl Upstream<'_, RpmAdapter> {
                 .revise_revalidated(key, entry, validator)
                 .await;
 
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(key, entry).await {
                 self.ctx
                     .metrics
                     .revalidated_hits
@@ -998,10 +1006,7 @@ impl Upstream<'_, RpmAdapter> {
             }
         }
 
-        let raw_bytes = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading upstream repomd.xml: {e}"))?;
+        let raw_bytes = response_body.bytes().await?;
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
@@ -1019,7 +1024,7 @@ impl Upstream<'_, RpmAdapter> {
         if route.keyring_path.is_some() {
             let Some(keyring) = self.adapter.keyrings.get(route_id) else {
                 self.ctx.metrics.record_integrity_failure();
-                return Err(format!("RPM keyring not loaded for route `{route_id}`"));
+                return Err(OmniCacheProxyError::InvalidKeyring);
             };
             let asc_url = join_repo_url(
                 &route.upstream_base_url,
@@ -1031,21 +1036,15 @@ impl Upstream<'_, RpmAdapter> {
                 .await?;
             if asc_resp.status() != StatusCode::OK {
                 self.ctx.metrics.record_integrity_failure();
-                return Err(format!(
-                    "repomd.xml.asc required by keyring_path returned HTTP {}",
-                    asc_resp.status()
-                ));
+                return Err(OmniCacheProxyError::DependencyStatus {
+                    resource: "repomd.xml.asc",
+                    status: asc_resp.status(),
+                });
             }
-            let asc_bytes = asc_resp
-                .bytes()
-                .await
-                .map_err(|e| format!("failed reading repomd.xml.asc: {e}"))?;
+            let asc_bytes = asc_resp.bytes().await?;
             if !keyring.verify_detached(&raw_bytes, &asc_bytes) {
                 self.ctx.metrics.record_integrity_failure();
-                return Err(
-                    "repomd.xml OpenPGP detached signature verification failed against route keyring"
-                        .into(),
-                );
+                return Err(OmniCacheProxyError::UntrustedSignature);
             }
         }
 
@@ -1108,17 +1107,17 @@ impl Upstream<'_, RpmAdapter> {
         repo_prefix: &str,
         source: RepomdSource,
         file: RepodataFile<'_>,
-    ) -> Result<Option<RepodataFileSpec>, String> {
+    ) -> Result<Option<RepodataFileSpec>, OmniCacheProxyError> {
         let key = repomd_cache_key(route_id, repo_prefix);
         let mem_key = format!("{route_id}:{repo_prefix}");
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             if let Some(cached_parsed) = self.adapter.parsed_repomds.read().await.get(&mem_key)
                 && cached_parsed.repomd_sha256 == entry.sha256_hex
             {
                 return Ok(file.select(&cached_parsed.parsed));
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let parsed = parse_repomd_xml(&opened.body)?;
                 let selected = file.select(&parsed);
                 self.adapter.parsed_repomds.write().await.insert(
@@ -1133,17 +1132,17 @@ impl Upstream<'_, RpmAdapter> {
         }
 
         if matches!(source, RepomdSource::CacheOnly) {
-            return Err("repomd.xml not present in shared cache".into());
+            return Err(OmniCacheProxyError::MissingEntry("repomd.xml"));
         }
 
         let outcome = self
             .fetch_repomd_from_origin(route_id, route, &key, None, repo_prefix)
             .await?;
         if outcome.status != StatusCode::OK {
-            return Err(format!(
-                "upstream repomd.xml for `{repo_prefix}` returned HTTP {}",
-                outcome.status
-            ));
+            return Err(OmniCacheProxyError::DependencyStatus {
+                resource: "repomd.xml",
+                status: outcome.status,
+            });
         }
         self.adapter
             .parsed_repomds
@@ -1151,7 +1150,7 @@ impl Upstream<'_, RpmAdapter> {
             .await
             .get(&mem_key)
             .map(|e| file.select(&e.parsed))
-            .ok_or_else(|| "repomd.xml parsed cache missing after origin fetch".to_owned())
+            .ok_or(OmniCacheProxyError::MissingEntry("repomd.xml"))
     }
 
     async fn handle_repodata_file(
@@ -1184,7 +1183,7 @@ impl Upstream<'_, RpmAdapter> {
 
         let key = repodata_file_cache_key(route_id, repo_prefix, rel_href, &spec.checksum.tag());
         let now = self.ctx.cache.clock().now_secs();
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
@@ -1193,7 +1192,7 @@ impl Upstream<'_, RpmAdapter> {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 self.ctx
                     .metrics
@@ -1222,7 +1221,13 @@ impl Upstream<'_, RpmAdapter> {
                 false,
                 cache_status,
             ),
-            Err((status, msg)) => text_error(status, &msg),
+            Err(e) => {
+                let status = match e.root() {
+                    OmniCacheProxyError::Io { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => e.dependency_status(),
+                };
+                text_error(status, &e)
+            }
         }
     }
 
@@ -1232,21 +1237,20 @@ impl Upstream<'_, RpmAdapter> {
         key: &CacheKey,
         repo_prefix: &str,
         spec: &RepodataFileSpec,
-    ) -> Result<(Bytes, Option<String>, Option<String>, &'static str), (StatusCode, String)> {
+    ) -> Result<(Bytes, Option<String>, Option<String>, &'static str), OmniCacheProxyError> {
         let upstream_url = join_repo_url(&route.upstream_base_url, repo_prefix, &spec.href);
-        let policy = build_rpm_policy(route).map_err(|m| (StatusCode::BAD_GATEWAY, m))?;
+        let policy = build_rpm_policy(route)?;
         let resp = self
             .send_following_redirects(route, &upstream_url, &policy, &HeaderMap::new())
-            .await
-            .map_err(|m| (StatusCode::BAD_GATEWAY, m))?;
+            .await?;
 
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
         if status != StatusCode::OK {
-            return Err((
+            return Err(OmniCacheProxyError::DependencyStatus {
+                resource: "repodata",
                 status,
-                format!("upstream repodata `{}` returned HTTP {status}", spec.href),
-            ));
+            });
         }
 
         let declared_len = resp_headers
@@ -1254,17 +1258,10 @@ impl Upstream<'_, RpmAdapter> {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
+        let spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => {
-                let body = response_body.bytes().await.map_err(|e| {
-                    (
-                        StatusCode::BAD_GATEWAY,
-                        format!("oversize read failed: {e}"),
-                    )
-                })?;
+            Err(e) if e.is_spool_limit() => {
+                let body = response_body.bytes().await?;
                 self.ctx
                     .metrics
                     .pass_through
@@ -1273,43 +1270,11 @@ impl Upstream<'_, RpmAdapter> {
                 return Ok((body, None, None, "oversize-pass-through"));
             }
             Err(e) => {
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("spool init failed: {e}"),
-                ));
+                return Err(e);
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = frame_res.map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    format!("upstream repodata stream failed: {e}"),
-                )
-            })?;
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return Err((
-                        StatusCode::BAD_GATEWAY,
-                        "upstream repodata file exceeded single-object limit mid-stream".into(),
-                    ));
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = spool_writer.finish().map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("spool finalize failed: {e}"),
-            )
-        })?;
+        let (raw_bytes, staged) = stage_body(response_body, spool_writer).await?;
         let actual_len = staged.size();
         let sha256_hex = staged.sha256_hex().to_owned();
         drop(staged);
@@ -1321,24 +1286,16 @@ impl Upstream<'_, RpmAdapter> {
             && actual_len != expected_size
         {
             self.ctx.metrics.record_integrity_failure();
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "repodata `{}` size mismatch: got {actual_len}, expected {expected_size}",
-                    spec.href
-                ),
-            ));
+            return Err(OmniCacheProxyError::LengthMismatch {
+                resource: "repodata",
+                actual: actual_len,
+                expected: expected_size,
+            });
         }
 
         if !spec.checksum.verify(&raw_bytes) {
             self.ctx.metrics.record_integrity_failure();
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "repodata `{}` failed repomd checksum verification",
-                    spec.href
-                ),
-            ));
+            return Err(OmniCacheProxyError::Integrity("repodata"));
         }
 
         let body = Bytes::from(raw_bytes);
@@ -1388,7 +1345,7 @@ impl Upstream<'_, RpmAdapter> {
         repo_prefix: &str,
         primary: &RepodataFileSpec,
         package_href: &str,
-    ) -> Result<Option<RpmPackageSpec>, String> {
+    ) -> Result<Option<RpmPackageSpec>, OmniCacheProxyError> {
         let primary_key = repodata_file_cache_key(
             route_id,
             repo_prefix,
@@ -1399,13 +1356,13 @@ impl Upstream<'_, RpmAdapter> {
 
         // Select a single package while the matching generation is borrowed.
         let mut cached = None;
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&primary_key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&primary_key).await {
             if let Some(index) = self.adapter.parsed_primaries.read().await.get(&mem_key)
                 && index.primary_sha256 == entry.sha256_hex
             {
                 return Ok(index.packages.get(package_href).cloned());
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&primary_key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&primary_key, &entry).await {
                 cached = Some((opened.body, entry.sha256_hex));
             }
         }
@@ -1415,8 +1372,7 @@ impl Upstream<'_, RpmAdapter> {
             None => {
                 let (body, _, _, _) = self
                     .fetch_and_publish_repodata_file(route, &primary_key, repo_prefix, primary)
-                    .await
-                    .map_err(|(_, msg)| msg)?;
+                    .await?;
                 let digest = hex::encode(Sha256::digest(&body));
                 (body, digest)
             }
@@ -1443,7 +1399,7 @@ impl Upstream<'_, RpmAdapter> {
         route_id: &str,
         route: &RpmRouteConfig,
         full_rel_path: &str,
-    ) -> Result<(String, String, RpmPackageSpec), String> {
+    ) -> Result<(String, String, RpmPackageSpec), OmniCacheProxyError> {
         let route_prefix_tag = format!("{route_id}:");
         let known_prefixes: Vec<String> = self
             .adapter
@@ -1476,9 +1432,7 @@ impl Upstream<'_, RpmAdapter> {
             }
         }
 
-        Err(format!(
-            "RPM package `{full_rel_path}` not found in trusted repository primary metadata"
-        ))
+        Err(OmniCacheProxyError::MissingEntry("RPM package"))
     }
 
     async fn handle_rpm_package(
@@ -1507,7 +1461,7 @@ impl Upstream<'_, RpmAdapter> {
         };
 
         let now = self.ctx.cache.clock().now_secs();
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
@@ -1535,7 +1489,7 @@ impl Upstream<'_, RpmAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 self.ctx
                     .metrics
@@ -1568,7 +1522,10 @@ impl Upstream<'_, RpmAdapter> {
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
         if status != StatusCode::OK {
-            let body = response_body.bytes().await.unwrap_or_default();
+            let body = match response_body.bytes().await {
+                Ok(body) => body,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+            };
             self.ctx.metrics.record_origin_fetch();
             self.ctx.metrics.record_origin_bytes(body.len() as u64);
             return ProxyHttpResponse {
@@ -1583,11 +1540,9 @@ impl Upstream<'_, RpmAdapter> {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
+        let spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -1619,41 +1574,9 @@ impl Upstream<'_, RpmAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("upstream RPM stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream RPM package exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         let sha256_hex = staged.sha256_hex().to_owned();
@@ -1718,7 +1641,7 @@ impl Upstream<'_, RpmAdapter> {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
                 &self.ctx.cache,
                 &key,
@@ -1776,7 +1699,10 @@ impl Upstream<'_, RpmAdapter> {
         };
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+        };
         self.ctx
             .metrics
             .pass_through
@@ -1808,7 +1734,7 @@ impl Upstream<'_, RpmAdapter> {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,
@@ -1888,7 +1814,7 @@ fn repodata_file_cache_key(
     }
 }
 
-fn build_rpm_policy(route: &RpmRouteConfig) -> Result<TargetPolicy, String> {
+fn build_rpm_policy(route: &RpmRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
     build_target_policy(&route.upstream_base_url, &[], route.allow_private_upstream)
 }
 
