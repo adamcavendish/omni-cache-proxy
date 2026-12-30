@@ -19,11 +19,8 @@
 //!   `private-pass-through` for `Authorization`/`Cookie`/`X-NuGet-ApiKey`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use base64::Engine as _;
 use bytes::Bytes;
 use http::header::HeaderName;
@@ -32,15 +29,14 @@ use http_body_util::BodyExt;
 use sha2::{Digest, Sha512};
 use tokio::sync::{Mutex, watch};
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::NuGetRouteConfig;
-use crate::transport::{TargetPolicy, build_upstream_client};
+use crate::transport::TargetPolicy;
 use crate::upstreams::Ecosystem;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, build_not_modified, build_target_policy, find_header, maybe_gunzip,
@@ -352,80 +348,27 @@ struct MetaFetchOutcome {
 }
 
 pub struct NuGetAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, NuGetRouteConfig>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_meta: Mutex<HashMap<String, MetaFlightRx>>,
 }
 
 impl NuGetAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, NuGetRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| format!("failed to build public NuGet client: {e}"))?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| format!("failed to build private NuGet client: {e}"))?;
-
-        Ok(Arc::new(Self {
-            public_base_url,
-            config_revision,
+    pub(crate) fn new(routes: HashMap<String, NuGetRouteConfig>) -> Result<Self, String> {
+        Ok(Self {
             routes,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_meta: Mutex::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn public_base_url(&self) -> &str {
-        &self.public_base_url
-    }
+upstream_routes!(NuGetAdapter, NuGetRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&NuGetRouteConfig> {
-        self.routes.get(route_id)
-    }
-
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
-
+impl Upstream<'_, NuGetAdapter> {
     pub fn service_index_proxy_url(&self, route_id: &str) -> String {
         format!(
             "{}/nuget/{route_id}/v3/index.json",
-            self.public_base_url.trim_end_matches('/')
+            self.ctx.public_base_url
         )
-    }
-
-    fn client_for(&self, route: &NuGetRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
     }
 
     fn policy_for(&self, route: &NuGetRouteConfig) -> Result<TargetPolicy, String> {
@@ -443,7 +386,7 @@ impl NuGetAdapter {
         remainder: &str,
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(
                 StatusCode::NOT_FOUND,
                 &format!("unknown NuGet route `{route_id}`"),
@@ -467,7 +410,8 @@ impl NuGetAdapter {
             || client_headers.contains_key(http::header::COOKIE)
             || client_headers.contains_key("x-nuget-apikey")
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .nuget_private_pass_through
                 .fetch_add(1, Ordering::Relaxed);
             let mut resp = self
@@ -486,14 +430,16 @@ impl NuGetAdapter {
 
         let mut resp = match surface {
             NuGetSurface::ServiceIndex => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .nuget_metadata_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_service_index(route_id, route, client_headers)
                     .await
             }
             NuGetSurface::FlatVersions { id } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .nuget_metadata_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_flat_versions(route_id, route, &id, client_headers)
@@ -504,7 +450,8 @@ impl NuGetAdapter {
                 version,
                 filename,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .nuget_package_requests
                     .fetch_add(1, Ordering::Relaxed);
                 let rel = format!("{id}/{version}/{filename}");
@@ -516,7 +463,8 @@ impl NuGetAdapter {
                 version,
                 filename,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .nuget_package_requests
                     .fetch_add(1, Ordering::Relaxed);
                 let rel = format!("{id}/{version}/{filename}");
@@ -524,7 +472,8 @@ impl NuGetAdapter {
                     .await
             }
             NuGetSurface::Registration { rel_path } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .nuget_metadata_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_registration(route_id, route, &rel_path, client_headers)
@@ -544,7 +493,7 @@ impl NuGetAdapter {
         route_id: &str,
         resource_raw: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: resource_raw.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -719,8 +668,12 @@ impl NuGetAdapter {
                 );
             }
         };
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -774,14 +727,14 @@ impl NuGetAdapter {
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
         let key = nuget_cache_key(route_id, "service_index", "v3/index.json");
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         let force_revalidate = client_headers
             .get(http::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -792,19 +745,20 @@ impl NuGetAdapter {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 match rewrite_nuget_service_index(
                     &opened.body,
-                    &self.public_base_url,
+                    &self.ctx.public_base_url,
                     route_id,
                     route.max_metadata_bytes as usize,
                 ) {
                     Ok(rewritten) => {
-                        self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                        self.metrics
+                        self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                        self.ctx
+                            .metrics
                             .cache_served_bytes
                             .fetch_add(rewritten.len() as u64, Ordering::Relaxed);
                         return build_simple_response(
@@ -837,7 +791,7 @@ impl NuGetAdapter {
                 }
                 match rewrite_nuget_service_index(
                     &out.body,
-                    &self.public_base_url,
+                    &self.ctx.public_base_url,
                     route_id,
                     route.max_metadata_bytes as usize,
                 ) {
@@ -868,14 +822,14 @@ impl NuGetAdapter {
     ) -> ProxyHttpResponse {
         let rel = format!("{id}/index.json");
         let key = nuget_cache_key(route_id, "flat_versions", &rel);
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         let force_revalidate = client_headers
             .get(http::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -886,15 +840,16 @@ impl NuGetAdapter {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or("application/json")
                     .to_owned();
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_simple_response(&ct, opened.body, etag, last_mod, "direct-hit");
@@ -960,14 +915,14 @@ impl NuGetAdapter {
         };
 
         let key = nuget_cache_key(route_id, "registration", rel_path);
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         let force_revalidate = client_headers
             .get(http::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -978,20 +933,21 @@ impl NuGetAdapter {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 match rewrite_nuget_registration_json(
                     &opened.body,
                     &endpoints.package_base_address,
                     reg_base,
-                    &self.public_base_url,
+                    &self.ctx.public_base_url,
                     route_id,
                 ) {
                     Ok(rewritten) => {
-                        self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                        self.metrics
+                        self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                        self.ctx
+                            .metrics
                             .cache_served_bytes
                             .fetch_add(rewritten.len() as u64, Ordering::Relaxed);
                         return build_simple_response(
@@ -1027,7 +983,7 @@ impl NuGetAdapter {
                     &out.body,
                     &endpoints.package_base_address,
                     reg_base,
-                    &self.public_base_url,
+                    &self.ctx.public_base_url,
                     route_id,
                 ) {
                     Ok(rewritten) => build_simple_response(
@@ -1059,7 +1015,7 @@ impl NuGetAdapter {
     ) -> Result<MetaFetchOutcome, String> {
         let flight_key = format!("{route_id}:{surface_name}:{resource_id}:{force_revalidate}");
         let (tx, is_leader) = {
-            let mut guard = self.in_flight_meta.lock().await;
+            let mut guard = self.adapter.in_flight_meta.lock().await;
             if let Some(existing) = guard.get(&flight_key) {
                 let mut rx = existing.clone();
                 drop(guard);
@@ -1090,7 +1046,7 @@ impl NuGetAdapter {
             .await;
 
         if is_leader {
-            let mut guard = self.in_flight_meta.lock().await;
+            let mut guard = self.adapter.in_flight_meta.lock().await;
             guard.remove(&flight_key);
             let _ = tx.send(Some(result.clone()));
         }
@@ -1107,7 +1063,7 @@ impl NuGetAdapter {
         force_revalidate: bool,
     ) -> Result<MetaFetchOutcome, String> {
         let key = nuget_cache_key(route_id, surface_name, resource_id);
-        let prev_entry = match self.cache.lookup(&key).await {
+        let prev_entry = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(e) => Some(e),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -1118,9 +1074,9 @@ impl NuGetAdapter {
                 e,
                 route.revalidate_after_secs,
                 &HeaderMap::new(),
-                self.clock.now_secs(),
+                self.ctx.clock.now_secs(),
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, e).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, e).await
         {
             let ct = find_header(&opened.meta.headers, "content-type")
                 .unwrap_or("application/json")
@@ -1169,17 +1125,20 @@ impl NuGetAdapter {
         {
             let merged_validator = merge_revalidated_validator(&prev.validator, &resp_headers);
             let _ = self
+                .ctx
                 .cache
                 .revise_revalidated(&key, &prev, merged_validator.clone())
                 .await;
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &prev).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &prev).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or("application/json")
                     .to_owned();
-                self.metrics
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return Ok(MetaFetchOutcome {
@@ -1210,7 +1169,8 @@ impl NuGetAdapter {
             .map_err(|e| format!("failed reading NuGet metadata body: {e}"))?;
         let raw = maybe_gunzip(&resp_headers, &raw_wire)?;
         if raw.len() > route.max_metadata_bytes as usize {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err(format!(
@@ -1220,16 +1180,19 @@ impl NuGetAdapter {
             ));
         }
         if serde_json::from_slice::<serde_json::Value>(&raw).is_err() {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err(format!("NuGet `{resource_id}` returned invalid JSON"));
         }
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw.len() as u64, Ordering::Relaxed);
 
@@ -1248,9 +1211,10 @@ impl NuGetAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 content_length: raw.len() as u64,
                 sha256_hex: sha256_hex(&raw),
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -1295,15 +1259,15 @@ impl NuGetAdapter {
             "text/xml; charset=utf-8"
         };
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
             if let Some((range_resp, served)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1314,18 +1278,20 @@ impl NuGetAdapter {
             )
             .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_simple_response(&ct, opened.body, etag, last_mod, "direct-hit");
@@ -1374,7 +1340,7 @@ impl NuGetAdapter {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
-        let mut spool_writer = match self.spool.begin(content_len_hint) {
+        let mut spool_writer = match self.ctx.spool.begin(content_len_hint) {
             Ok(w) => w,
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -1388,19 +1354,25 @@ impl NuGetAdapter {
                         );
                     }
                 };
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_full_fetches
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 if let Err(msg) = verify_nuget_package_bytes(&body, &resp_headers, is_nupkg) {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return text_error(StatusCode::BAD_GATEWAY, &msg);
                 }
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
+                    .pass_through
+                    .fetch_add(1, Ordering::Relaxed);
                 return build_simple_response(
                     default_ct,
                     body,
@@ -1457,22 +1429,26 @@ impl NuGetAdapter {
         let actual_sha256 = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
         let body = Bytes::from(raw_bytes);
         if !is_nupkg && body.len() > MAX_NUSPEC_BYTES {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(StatusCode::BAD_GATEWAY, "NuGet .nuspec exceeded 4 MiB cap");
         }
         if let Err(msg) = verify_nuget_package_bytes(&body, &resp_headers, is_nupkg) {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(StatusCode::BAD_GATEWAY, &msg);
@@ -1491,9 +1467,10 @@ impl NuGetAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 content_length: body.len() as u64,
                 sha256_hex: actual_sha256,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,

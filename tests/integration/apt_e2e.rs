@@ -243,6 +243,7 @@ async fn spawn_apt_replica(
             max_packages_decompressed_bytes: 16 * 1024 * 1024,
             max_packages_entries: 10_000,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
@@ -252,6 +253,8 @@ async fn spawn_apt_replica(
 
     let cfg = Config {
         schema_version: 1,
+        proxies: Default::default(),
+        transport: Default::default(),
         storage_epoch: 1,
         config_revision: 1,
         public_base_url: "http://127.0.0.1:8080".into(),
@@ -346,7 +349,7 @@ async fn apt_identifies_the_proxy_on_index_package_and_redirect_requests() {
         build_upstream_client(true, Duration::from_secs(5), Duration::from_secs(10)).unwrap();
     let nested = format!("http://{addr}/debian/nested/dists/trixie/InRelease");
     assert_eq!(
-        replica.adapters.apt.match_forward_absolute_uri(&nested),
+        replica.state.apt().match_forward_absolute_uri(&nested),
         Some(("nested".into(), "dists/trixie/InRelease".into()))
     );
     let snapshot = "dists/trixie/InRelease?snapshot=1%2B2&suite=stable";
@@ -385,7 +388,7 @@ async fn apt_identifies_the_proxy_on_index_package_and_redirect_requests() {
     let response = String::from_utf8(buf).unwrap();
     assert!(response.contains("x-ocp-cache: pass-through"));
     assert!(response.ends_with("snapshot"));
-    assert_eq!(replica.metrics.snapshot().apt_inrelease_requests, 1);
+    assert_eq!(replica.state.metrics().snapshot().apt_inrelease_requests, 1);
     replica.abort();
 }
 
@@ -572,7 +575,8 @@ async fn run_apt_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
     );
     assert_eq!(
         replica_b
-            .metrics
+            .state
+            .metrics()
             .apt_connect_tunnels
             .load(Ordering::Relaxed),
         1

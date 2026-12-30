@@ -235,11 +235,14 @@ fn make_replica_config(
             metadata_retention_ttl_secs: 3600,
             artifact_retention_ttl_secs: 86_400,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
     Config {
         schema_version: 1,
+        proxies: Default::default(),
+        transport: Default::default(),
         storage_epoch: 1,
         config_revision: 1,
         public_base_url,
@@ -444,14 +447,19 @@ async fn run_dual_replica_cargo_scenario(store: Arc<dyn ObjectStore>) {
     );
     assert_eq!(
         replica_b
-            .metrics
+            .state
+            .metrics()
             .cargo_crate_requests
             .load(Ordering::Relaxed),
         1,
         "Replica B's rewritten config.json must direct Cargo to Replica B (never leak Replica A's URL)"
     );
     assert_eq!(
-        replica_b.metrics.direct_hits.load(Ordering::Relaxed),
+        replica_b
+            .state
+            .metrics()
+            .direct_hits
+            .load(Ordering::Relaxed),
         3,
         "Replica B must serve config.json, sparse index, and `.crate` directly from shared cache"
     );
@@ -577,7 +585,14 @@ async fn run_dual_replica_cargo_scenario(store: Arc<dyn ObjectStore>) {
         "corrupted `.crate` must return 502 and never complete as 200"
     );
     assert_eq!(std::fs::read_dir(spool_a.path()).unwrap().count(), 0);
-    assert!(replica_a.metrics.integrity_failures.load(Ordering::Relaxed) >= 1);
+    assert!(
+        replica_a
+            .state
+            .metrics()
+            .integrity_failures
+            .load(Ordering::Relaxed)
+            >= 1
+    );
 
     // Turn corruption off: Replica B must NOT hit any cached corrupted 0.2.0 and fetches valid 0.2.0!
     origin.corrupt_v020.store(false, Ordering::SeqCst);
@@ -746,7 +761,7 @@ async fn crate_download_requires_each_redirect_host_and_reuses_verified_bytes() 
             }
             "corrupt" => {
                 assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-                assert_eq!(replica.metrics.snapshot().integrity_failures, 1);
+                assert_eq!(replica.state.metrics().snapshot().integrity_failures, 1);
             }
             label => {
                 assert_eq!(resp.status(), StatusCode::OK);

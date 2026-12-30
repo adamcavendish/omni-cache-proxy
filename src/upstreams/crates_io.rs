@@ -1,10 +1,7 @@
 use std::collections::HashMap;
 use std::io::Read;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
@@ -14,15 +11,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 use url::Url;
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::CratesIoRouteConfig;
-use crate::transport::build_upstream_client;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, RedirectMode, build_target_policy, cached_archive_head,
     forwarded_archive_head, send_index_get, send_read_following_redirects,
@@ -81,73 +76,28 @@ struct IndexFetchOutcome {
 }
 
 pub struct CratesIoAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, CratesIoRouteConfig>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     /// In-process singleflight coalescing for concurrent sparse index refreshes.
     in_flight_indexes: Mutex<HashMap<String, IndexFlightRx>>,
 }
 
 impl CratesIoAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, CratesIoRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(30))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(30))
-                .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
+    pub(crate) fn new(routes: HashMap<String, CratesIoRouteConfig>) -> Result<Self, String> {
+        Ok(Self {
             routes,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_indexes: Mutex::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(CratesIoAdapter, CratesIoRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&CratesIoRouteConfig> {
-        self.routes.get(route_id)
-    }
-
+impl Upstream<'_, CratesIoAdapter> {
     pub fn sparse_registry_url(&self, route_id: &str) -> String {
-        format!("sparse+{}/cargo/{route_id}/index/", self.public_base_url)
-    }
-
-    fn client_for(&self, route: &CratesIoRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
+        format!(
+            "sparse+{}/cargo/{route_id}/index/",
+            self.ctx.public_base_url
+        )
     }
 
     /// Main HTTP handler for `/cargo/<route_id>/<remainder>`.
@@ -165,26 +115,29 @@ impl CratesIoAdapter {
             );
         }
 
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ProxyHttpResponse::text_error(StatusCode::NOT_FOUND, "unknown crates.io route");
         };
 
         let is_head = *method == Method::HEAD;
 
         let mut resp = if remainder == "index/config.json" {
-            self.metrics
+            self.ctx
+                .metrics
                 .cargo_index_requests
                 .fetch_add(1, Ordering::Relaxed);
             self.handle_config_json(route_id, route, client_headers)
                 .await
         } else if let Some(sparse_path) = remainder.strip_prefix("index/") {
-            self.metrics
+            self.ctx
+                .metrics
                 .cargo_index_requests
                 .fetch_add(1, Ordering::Relaxed);
             self.handle_sparse_index(route_id, route, sparse_path, client_headers)
                 .await
         } else if let Some(crate_rest) = remainder.strip_prefix("crates/") {
-            self.metrics
+            self.ctx
+                .metrics
                 .cargo_crate_requests
                 .fetch_add(1, Ordering::Relaxed);
             self.handle_crate_download(route_id, route, crate_rest, method, client_headers)
@@ -218,8 +171,8 @@ impl CratesIoAdapter {
             representation: "utf8-json".into(),
         };
 
-        let now = self.clock.now_secs();
-        let cached = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -231,12 +184,13 @@ impl CratesIoAdapter {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
             && let Ok((rewritten, downstream_etag)) =
                 self.rewrite_config_json(route_id, &opened.body)
         {
-            self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(rewritten.len() as u64, Ordering::Relaxed);
             return build_json_response(rewritten, downstream_etag, client_headers, "direct-hit");
@@ -280,16 +234,22 @@ impl CratesIoAdapter {
             }
             validator.upstream_max_age_secs = updated_val.upstream_max_age_secs;
             validator.upstream_age_secs = updated_val.upstream_age_secs;
-            let _ = self.cache.revise_revalidated(&key, entry, validator).await;
+            let _ = self
+                .ctx
+                .cache
+                .revise_revalidated(&key, entry, validator)
+                .await;
 
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
                 && let Ok((rewritten, downstream_etag)) =
                     self.rewrite_config_json(route_id, &opened.body)
             {
-                self.metrics
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(rewritten.len() as u64, Ordering::Relaxed);
                 return build_json_response(
@@ -314,10 +274,12 @@ impl CratesIoAdapter {
                 );
             }
         };
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
 
@@ -344,10 +306,11 @@ impl CratesIoAdapter {
                 headers: vec![("content-type".into(), "application/json".into())],
                 sha256_hex: raw_sha,
                 content_length: decoded.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let validator = extract_validator_summary(&resp_headers);
             let _ = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -374,14 +337,14 @@ impl CratesIoAdapter {
         };
         let dl_template = format!(
             "{}/cargo/{route_id}/crates/{{crate}}/{{version}}/download",
-            self.public_base_url
+            self.ctx.public_base_url
         );
         obj.insert("dl".into(), serde_json::Value::String(dl_template));
         obj.remove("api");
 
         let rewritten = Bytes::from(serde_json::to_vec(&json_val).expect("JSON serialize"));
         let sha_hex = hex::encode(Sha256::digest(&rewritten));
-        let downstream_etag = downstream_config_etag(self.config_revision, &sha_hex);
+        let downstream_etag = downstream_config_etag(self.ctx.config_revision, &sha_hex);
         Ok((rewritten, downstream_etag))
     }
 
@@ -400,8 +363,8 @@ impl CratesIoAdapter {
         };
 
         let key = sparse_index_cache_key(route_id, &sparse_path);
-        let now = self.clock.now_secs();
-        let cached = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -414,10 +377,11 @@ impl CratesIoAdapter {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
-            self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             return build_index_response(
@@ -458,7 +422,7 @@ impl CratesIoAdapter {
     ) -> Result<IndexFetchOutcome, String> {
         let flight_key = format!("{route_id}/{sparse_path}");
         let existing_rx = if !force_bypass_window {
-            let mut guard = self.in_flight_indexes.lock().await;
+            let mut guard = self.adapter.in_flight_indexes.lock().await;
             if let Some(rx) = guard.get(&flight_key) {
                 Some(rx.clone())
             } else {
@@ -470,7 +434,11 @@ impl CratesIoAdapter {
                     .revalidate_sparse_index_from_origin(route_id, route, sparse_path)
                     .await;
                 let _ = tx.send(Some(res.clone()));
-                self.in_flight_indexes.lock().await.remove(&flight_key);
+                self.adapter
+                    .in_flight_indexes
+                    .lock()
+                    .await
+                    .remove(&flight_key);
                 return res;
             }
         } else {
@@ -499,7 +467,7 @@ impl CratesIoAdapter {
         sparse_path: &str,
     ) -> Result<IndexFetchOutcome, String> {
         let key = sparse_index_cache_key(route_id, sparse_path);
-        let cached = match self.cache.lookup(&key).await {
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -548,15 +516,18 @@ impl CratesIoAdapter {
             validator.upstream_max_age_secs = fresh.upstream_max_age_secs;
             validator.upstream_age_secs = fresh.upstream_age_secs;
             let _ = self
+                .ctx
                 .cache
                 .revise_revalidated(&key, entry, validator.clone())
                 .await;
 
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await {
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await {
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return Ok(IndexFetchOutcome {
@@ -574,7 +545,11 @@ impl CratesIoAdapter {
             StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
         ) {
             if let Some(ref entry) = cached {
-                let _ = self.cache.retire_generation(&key, entry.generation).await;
+                let _ = self
+                    .ctx
+                    .cache
+                    .retire_generation(&key, entry.generation)
+                    .await;
             }
             let body = resp.bytes().await.unwrap_or_default();
             return Ok(IndexFetchOutcome {
@@ -593,10 +568,12 @@ impl CratesIoAdapter {
             .bytes()
             .await
             .map_err(|e| format!("failed reading sparse index body: {e}"))?;
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
 
@@ -624,9 +601,10 @@ impl CratesIoAdapter {
                 headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
                 sha256_hex: sha_hex,
                 content_length: body_bytes.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let _ = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -654,7 +632,7 @@ impl CratesIoAdapter {
         route_id: &str,
         crate_name: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: crate_name.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -670,7 +648,7 @@ impl CratesIoAdapter {
         };
 
         let key = sparse_index_cache_key(route_id, &sparse_path);
-        let prev_generation = match self.cache.lookup(&key).await {
+        let prev_generation = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(e) => Some(e.generation),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -688,7 +666,7 @@ impl CratesIoAdapter {
                     }
                 } else {
                     // Confirm new authoritative generation is actually visible in shared ledger!
-                    match self.cache.lookup(&key).await {
+                    match self.ctx.cache.lookup(&key).await {
                         LookupResult::Hit(now_entry)
                             if prev_generation != Some(now_entry.generation) =>
                         {
@@ -776,14 +754,14 @@ impl CratesIoAdapter {
         });
 
         if let Some(ref key) = archive_key
-            && let LookupResult::Hit(entry) = self.cache.lookup(key).await
+            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(key).await
         {
             if *method == Method::HEAD {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return cached_archive_head(&entry, "application/gzip");
             }
             if let Some((resp, served)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 key,
                 &entry,
                 client_headers,
@@ -794,15 +772,17 @@ impl CratesIoAdapter {
             )
             .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return resp;
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(key, &entry).await {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, &entry).await {
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 let mut headers = HeaderMap::new();
@@ -840,7 +820,10 @@ impl CratesIoAdapter {
         };
 
         if *method == Method::HEAD {
-            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
+                .pass_through
+                .fetch_add(1, Ordering::Relaxed);
             return forwarded_archive_head(&upstream_resp);
         }
         if upstream_resp.status() != StatusCode::OK {
@@ -858,7 +841,7 @@ impl CratesIoAdapter {
 
         // Stream response through configurable `cache-dir` spool for SHA-256 verification before
         // publishing or releasing completion to the client.
-        let mut spool_writer = match self.spool.begin(content_len) {
+        let mut spool_writer = match self.ctx.spool.begin(content_len) {
             Ok(w) => Some(w),
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -893,14 +876,16 @@ impl CratesIoAdapter {
             }
         }
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(total_bytes, Ordering::Relaxed);
 
         if let Some(expected_len) = content_len
             && total_bytes != expected_len
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return ProxyHttpResponse::text_error(
@@ -914,7 +899,8 @@ impl CratesIoAdapter {
         // Enforce trusted SHA-256 verification before delivering 200 or publishing to RustFS!
         if let Some(ref expected) = expected_cksum {
             if !actual_sha.eq_ignore_ascii_case(expected) {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return ProxyHttpResponse::text_error(
@@ -924,7 +910,10 @@ impl CratesIoAdapter {
             }
         } else {
             // Without trusted checksum, pass through without writing to shared cache.
-            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
+                .pass_through
+                .fetch_add(1, Ordering::Relaxed);
             let mut headers = HeaderMap::new();
             headers.insert(
                 http::header::CONTENT_TYPE,
@@ -941,7 +930,8 @@ impl CratesIoAdapter {
             };
         }
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
 
@@ -961,11 +951,12 @@ impl CratesIoAdapter {
                 headers: vec![("content-type".into(), "application/gzip".into())],
                 sha256_hex: actual_sha,
                 content_length: staged.size(),
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let validator = extract_validator_summary(&resp_headers);
             if matches!(
-                self.cache
+                self.ctx
+                    .cache
                     .fill_bytes(
                         &key,
                         &meta,
@@ -1002,7 +993,7 @@ impl CratesIoAdapter {
         initial_url: &str,
         route: &CratesIoRouteConfig,
         method: &Method,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         let mut policy = build_target_policy(
             &route.upstream_download_url,
             &route.allowed_redirect_hosts,
@@ -1037,8 +1028,8 @@ impl CratesIoAdapter {
     ) -> Result<Option<String>, String> {
         let key = sparse_index_cache_key(route_id, sparse_path);
         // Prefer cached index if readable; otherwise fetch from upstream sparse index.
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
             && let Some(cksum) = parse_cksum_from_index(&opened.body, version)
         {
             return Ok(Some(cksum));

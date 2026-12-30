@@ -15,11 +15,8 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http::header::HeaderName;
@@ -27,15 +24,14 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use tokio::sync::{Mutex, watch};
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::CranRouteConfig;
-use crate::transport::{TargetPolicy, build_upstream_client};
+use crate::transport::TargetPolicy;
 use crate::upstreams::Ecosystem;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, build_not_modified, build_target_policy, find_header,
@@ -304,80 +300,24 @@ struct IndexFetchOutcome {
 }
 
 pub struct CranAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, CranRouteConfig>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_index: Mutex<HashMap<String, IndexFlightRx>>,
 }
 
 impl CranAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, CranRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| format!("failed to build public CRAN client: {e}"))?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| format!("failed to build private CRAN client: {e}"))?;
-
-        Ok(Arc::new(Self {
-            public_base_url,
-            config_revision,
+    pub(crate) fn new(routes: HashMap<String, CranRouteConfig>) -> Result<Self, String> {
+        Ok(Self {
             routes,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_index: Mutex::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn public_base_url(&self) -> &str {
-        &self.public_base_url
-    }
+upstream_routes!(CranAdapter, CranRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&CranRouteConfig> {
-        self.routes.get(route_id)
-    }
-
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
-
+impl Upstream<'_, CranAdapter> {
     pub fn repo_base_url(&self, route_id: &str) -> String {
-        format!(
-            "{}/cran/{route_id}",
-            self.public_base_url.trim_end_matches('/')
-        )
-    }
-
-    fn client_for(&self, route: &CranRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
+        format!("{}/cran/{route_id}", self.ctx.public_base_url)
     }
 
     fn policy_for(&self, route: &CranRouteConfig) -> Result<TargetPolicy, String> {
@@ -395,7 +335,7 @@ impl CranAdapter {
         remainder: &str,
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(
                 StatusCode::NOT_FOUND,
                 &format!("unknown CRAN route `{route_id}`"),
@@ -418,7 +358,8 @@ impl CranAdapter {
         if client_headers.contains_key(http::header::AUTHORIZATION)
             || client_headers.contains_key(http::header::COOKIE)
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .cran_private_pass_through
                 .fetch_add(1, Ordering::Relaxed);
             let mut resp = self
@@ -440,7 +381,8 @@ impl CranAdapter {
                 contrib_dir,
                 filename,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .cran_index_requests
                     .fetch_add(1, Ordering::Relaxed);
                 let rel = format!("{contrib_dir}/{filename}");
@@ -453,7 +395,8 @@ impl CranAdapter {
                     .await
             }
             CranSurface::MetaRds { rel_path } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .cran_index_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_index_surface(
@@ -472,7 +415,8 @@ impl CranAdapter {
                 package,
                 version,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .cran_package_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_package_artifact(
@@ -487,7 +431,8 @@ impl CranAdapter {
                 .await
             }
             CranSurface::ArchivePackage { rel_path } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .cran_package_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_archive_package(route_id, route, &rel_path, client_headers)
@@ -508,7 +453,7 @@ impl CranAdapter {
         route_id: &str,
         resource_raw: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: resource_raw.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -642,8 +587,12 @@ impl CranAdapter {
                 );
             }
         };
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -676,14 +625,14 @@ impl CranAdapter {
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
         let key = cran_cache_key(route_id, "index", rel_path);
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         let force_revalidate = client_headers
             .get(http::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -694,15 +643,16 @@ impl CranAdapter {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_simple_response(&ct, opened.body, etag, last_mod, "direct-hit");
@@ -751,7 +701,7 @@ impl CranAdapter {
     ) -> Result<IndexFetchOutcome, String> {
         let flight_key = format!("{route_id}:{rel_path}:{force_revalidate}");
         let (tx, is_leader) = {
-            let mut guard = self.in_flight_index.lock().await;
+            let mut guard = self.adapter.in_flight_index.lock().await;
             if let Some(existing) = guard.get(&flight_key) {
                 let mut rx = existing.clone();
                 drop(guard);
@@ -782,7 +732,7 @@ impl CranAdapter {
             .await;
 
         if is_leader {
-            let mut guard = self.in_flight_index.lock().await;
+            let mut guard = self.adapter.in_flight_index.lock().await;
             guard.remove(&flight_key);
             let _ = tx.send(Some(result.clone()));
         }
@@ -799,7 +749,7 @@ impl CranAdapter {
         force_revalidate: bool,
     ) -> Result<IndexFetchOutcome, String> {
         let key = cran_cache_key(route_id, "index", rel_path);
-        let prev_entry = match self.cache.lookup(&key).await {
+        let prev_entry = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(e) => Some(e),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -810,9 +760,9 @@ impl CranAdapter {
                 e,
                 route.revalidate_after_secs,
                 &HeaderMap::new(),
-                self.clock.now_secs(),
+                self.ctx.clock.now_secs(),
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, e).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, e).await
         {
             let ct = find_header(&opened.meta.headers, "content-type")
                 .unwrap_or(default_ct)
@@ -867,17 +817,20 @@ impl CranAdapter {
         {
             let merged_validator = merge_revalidated_validator(&prev.validator, &resp_headers);
             let _ = self
+                .ctx
                 .cache
                 .revise_revalidated(&key, &prev, merged_validator.clone())
                 .await;
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &prev).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &prev).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
-                self.metrics
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return Ok(IndexFetchOutcome {
@@ -915,21 +868,25 @@ impl CranAdapter {
                 route.max_packages_entries,
             )
             .inspect_err(|_| {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
             })?;
         } else if raw.len() > MAX_RDS_BYTES {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err("CRAN .rds index exceeded 64 MiB cap".into());
         }
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw.len() as u64, Ordering::Relaxed);
 
@@ -948,9 +905,10 @@ impl CranAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 content_length: raw.len() as u64,
                 sha256_hex: sha256_hex(&raw),
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -1066,7 +1024,8 @@ impl CranAdapter {
         {
             Ok(Some(m)) => Some(m),
             Ok(None) if route.require_md5 => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return text_error(
@@ -1076,7 +1035,8 @@ impl CranAdapter {
             }
             Ok(None) => None,
             Err(msg) if route.require_md5 => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return text_error(StatusCode::BAD_GATEWAY, &msg);
@@ -1114,15 +1074,15 @@ impl CranAdapter {
             "application/x-gzip"
         };
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
             if let Some((range_resp, served)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1133,18 +1093,20 @@ impl CranAdapter {
             )
             .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_simple_response(&ct, opened.body, etag, last_mod, "direct-hit");
@@ -1189,7 +1151,7 @@ impl CranAdapter {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
-        let mut spool_writer = match self.spool.begin(content_len_hint) {
+        let mut spool_writer = match self.ctx.spool.begin(content_len_hint) {
             Ok(w) => w,
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -1203,16 +1165,19 @@ impl CranAdapter {
                         );
                     }
                 };
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_full_fetches
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 if let Some(ref expected) = expected_md5
                     && md5_hex(&body) != *expected
                 {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return text_error(
@@ -1220,7 +1185,10 @@ impl CranAdapter {
                         "oversize CRAN package failed MD5sum verification",
                     );
                 }
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
+                    .pass_through
+                    .fetch_add(1, Ordering::Relaxed);
                 return build_simple_response(
                     default_ct,
                     body,
@@ -1277,10 +1245,12 @@ impl CranAdapter {
         let actual_sha256 = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
@@ -1288,7 +1258,8 @@ impl CranAdapter {
         if let Some(ref expected) = expected_md5 {
             let actual_md5 = md5_hex(&body);
             if actual_md5 != *expected {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return text_error(
@@ -1313,9 +1284,10 @@ impl CranAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 content_length: body.len() as u64,
                 sha256_hex: actual_sha256,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,

@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -22,7 +22,6 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tower::ServiceExt;
 
-use crate::admin::metrics::ProxyMetrics;
 use crate::admin::refresh::RefreshManager;
 use crate::admin::{AdminState, build_admin_router};
 use crate::cache::backend::ObjectStore;
@@ -36,19 +35,16 @@ use crate::ingress::tunnel::{
     TunnelPolicy, approve_connect_target, dial_approved_tunnel, relay_tunnel,
 };
 use crate::ingress::{ReverseRoute, classify_reverse_path};
-use crate::upstreams::{apt::AptAdapter, crates_io::ProxyHttpResponse, oci::oci_v2_ping_response};
+use crate::upstreams::{crates_io::ProxyHttpResponse, oci::oci_v2_ping_response};
 
 mod adapters;
-pub use adapters::Adapters;
+pub use adapters::ReplicaState;
 
 pub struct RunningReplica {
     pub data_plane_addr: SocketAddr,
     pub apt_forward_addr: Option<SocketAddr>,
     pub admin_addr: SocketAddr,
-    pub cache: Arc<SharedCache>,
-    pub metrics: Arc<ProxyMetrics>,
-    pub adapters: Arc<Adapters>,
-    draining: Arc<AtomicBool>,
+    pub state: Arc<ReplicaState>,
     shutdown_tx: watch::Sender<bool>,
     data_task: tokio::task::JoinHandle<()>,
     apt_forward_task: Option<tokio::task::JoinHandle<()>>,
@@ -59,13 +55,13 @@ impl RunningReplica {
     /// Marks this replica as draining so `/readyz` immediately returns `503 Service Unavailable`
     /// while existing connections continue to be served.
     pub fn begin_drain(&self) {
-        self.draining.store(true, Ordering::Release);
+        self.state.draining.store(true, Ordering::Release);
     }
 
     /// Gracefully stops accepting new connections and waits up to `drain_timeout` for in-flight
     /// requests to finish before aborting any remaining tasks.
     pub async fn shutdown(self, drain_timeout: Duration) {
-        self.draining.store(true, Ordering::Release);
+        self.state.draining.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
 
         let mut data_task = self.data_task;
@@ -90,7 +86,7 @@ impl RunningReplica {
     }
 
     pub fn abort(self) {
-        self.draining.store(true, Ordering::Release);
+        self.state.draining.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
         self.data_task.abort();
         if let Some(t) = self.apt_forward_task {
@@ -230,13 +226,21 @@ pub async fn spawn_replica_with_keys(
         .map_err(|e| format!("failed to initialize cache_dir spool: {e}"))?,
     );
 
-    let metrics = Arc::new(ProxyMetrics::default());
     let refresh_manager = RefreshManager::new(Arc::clone(&clock));
-
-    let adapters = Adapters::build(cfg, &cache, &spool, &clock, &metrics, signing_keys)?;
+    let context = crate::upstreams::Context {
+        public_base_url: cfg.public_base_url.trim_end_matches('/').to_owned(),
+        config_revision: cfg.config_revision,
+        outbound: crate::transport::Outbound::load(cfg)?,
+        clock,
+        cache,
+        spool,
+        signing_keys,
+        metrics: Arc::default(),
+    };
+    let state = Arc::new(ReplicaState::build(cfg, context)?);
     let data_router = Router::new()
         .fallback(handle_data_plane)
-        .with_state(Arc::clone(&adapters));
+        .with_state(Arc::clone(&state));
 
     let mtls_acceptor = if cfg.listeners.data_plane.auth_mode == DataPlaneAuthMode::Mtls {
         let cert = cfg
@@ -269,7 +273,6 @@ pub async fn spawn_replica_with_keys(
         .local_addr()
         .map_err(|e| format!("data_plane local_addr failed: {e}"))?;
 
-    let draining = Arc::new(AtomicBool::new(false));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // Optional dedicated APT Forward Proxy listener (HTTP absolute-form + HTTPS CONNECT tunnel)
@@ -288,9 +291,7 @@ pub async fn spawn_replica_with_keys(
 
         let proxy_auth_required = cfg.listeners.apt_forward.proxy_auth_required;
         let expected_proxy_auth = std::env::var("OCP_APT_PROXY_AUTH").ok();
-        let apt = &adapters.apt;
-        let apt_for_fwd = Arc::clone(apt);
-        let metrics_for_fwd = Arc::clone(&metrics);
+        let apt = state.apt();
         let mut tunnel_policy = TunnelPolicy::apt_https_default(
             apt.allowed_forward_hosts(),
             apt.any_private_upstream_allowed(),
@@ -305,7 +306,12 @@ pub async fn spawn_replica_with_keys(
                 tunnel_policy.allowed_ports.push(p);
             }
         }
-        let tunnel_policy = Arc::new(tunnel_policy);
+        let forward = Arc::new(AptForward {
+            replica: Arc::clone(&state),
+            tunnel_policy,
+            proxy_auth_required,
+            expected_proxy_auth,
+        });
 
         let mut apt_shutdown_rx = shutdown_rx.clone();
         let task = tokio::spawn(async move {
@@ -317,32 +323,16 @@ pub async fn spawn_replica_with_keys(
                 let Ok((stream, _)) = accept else {
                     break;
                 };
-                let apt_h = Arc::clone(&apt_for_fwd);
-                let metrics_h = Arc::clone(&metrics_for_fwd);
-                let policy_h = Arc::clone(&tunnel_policy);
-                let expected_auth_h = expected_proxy_auth.clone();
+                let forward = Arc::clone(&forward);
                 tokio::spawn(async move {
                     let conn = http1::Builder::new()
                         .preserve_header_case(true)
                         .serve_connection(
                             TokioIo(stream),
                             service_fn(move |req: Request<Incoming>| {
-                                let apt_r = Arc::clone(&apt_h);
-                                let metrics_r = Arc::clone(&metrics_h);
-                                let policy_r = Arc::clone(&policy_h);
-                                let expected_auth_r = expected_auth_h.clone();
+                                let forward = Arc::clone(&forward);
                                 async move {
-                                    Ok::<_, std::convert::Infallible>(
-                                        handle_apt_forward_request(
-                                            req,
-                                            apt_r,
-                                            metrics_r,
-                                            policy_r,
-                                            proxy_auth_required,
-                                            expected_auth_r.as_deref(),
-                                        )
-                                        .await,
-                                    )
+                                    Ok::<_, std::convert::Infallible>(forward.handle(req).await)
                                 }
                             }),
                         )
@@ -357,14 +347,11 @@ pub async fn spawn_replica_with_keys(
     };
 
     let admin_router = build_admin_router(AdminState {
-        config: Arc::new(cfg.clone()),
-        tokens: Arc::new(admin_tokens),
-        cache: Arc::clone(&cache),
-        metrics: Arc::clone(&metrics),
+        config: cfg.clone(),
+        tokens: admin_tokens,
         refresh_manager,
-        adapters: Arc::clone(&adapters),
+        replica: Arc::clone(&state),
         apt_forward_addr: apt_forward_addr.map(|a| a.to_string()),
-        draining: Arc::clone(&draining),
     });
 
     let admin_listener = TcpListener::bind(cfg.listeners.admin.bind)
@@ -427,10 +414,7 @@ pub async fn spawn_replica_with_keys(
         data_plane_addr,
         apt_forward_addr,
         admin_addr,
-        cache,
-        metrics,
-        adapters,
-        draining,
+        state,
         shutdown_tx,
         data_task,
         apt_forward_task,
@@ -449,100 +433,105 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn handle_apt_forward_request(
-    req: Request<Incoming>,
-    apt: Arc<AptAdapter>,
-    metrics: Arc<ProxyMetrics>,
-    tunnel_policy: Arc<TunnelPolicy>,
+struct AptForward {
+    replica: Arc<ReplicaState>,
+    tunnel_policy: TunnelPolicy,
     proxy_auth_required: bool,
-    expected_proxy_auth: Option<&str>,
-) -> http::Response<Full<Bytes>> {
-    if proxy_auth_required {
-        let presented = req
-            .headers()
-            .get(http::header::PROXY_AUTHORIZATION)
-            .and_then(|v| v.to_str().ok());
-        let ok = match (presented, expected_proxy_auth) {
-            (Some(p), Some(exp)) => p == exp,
-            _ => false,
-        };
-        if !ok {
-            return http::Response::builder()
-                .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
-                .header(http::header::PROXY_AUTHENTICATE, "Basic realm=\"omni-apt\"")
-                .body(Full::new(Bytes::from_static(
-                    b"proxy authentication required",
-                )))
-                .unwrap();
-        }
-    }
+    expected_proxy_auth: Option<String>,
+}
 
-    // HTTPS CONNECT -> controlled TCP byte tunnel (zero TLS MITM, zero cache I/O)
-    if req.method() == Method::CONNECT {
-        let authority = req
-            .uri()
-            .authority()
-            .map(|a| a.as_str().to_owned())
-            .unwrap_or_default();
-        let target = match approve_connect_target(&authority, &tunnel_policy).await {
-            Ok(t) => t,
-            Err(_) => {
+impl AptForward {
+    async fn handle(&self, req: Request<Incoming>) -> http::Response<Full<Bytes>> {
+        if self.proxy_auth_required {
+            let presented = req
+                .headers()
+                .get(http::header::PROXY_AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            let ok = match (presented, self.expected_proxy_auth.as_deref()) {
+                (Some(p), Some(exp)) => p == exp,
+                _ => false,
+            };
+            if !ok {
                 return http::Response::builder()
-                    .status(StatusCode::FORBIDDEN)
-                    .body(Full::new(Bytes::from_static(b"CONNECT target forbidden")))
-                    .unwrap();
-            }
-        };
-        let upstream_io = match dial_approved_tunnel(&target, tunnel_policy.connect_timeout).await {
-            Ok(s) => s,
-            Err(_) => {
-                return http::Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
+                    .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+                    .header(http::header::PROXY_AUTHENTICATE, "Basic realm=\"omni-apt\"")
                     .body(Full::new(Bytes::from_static(
-                        b"upstream tunnel connect failed",
+                        b"proxy authentication required",
                     )))
                     .unwrap();
             }
+        }
+
+        // HTTPS CONNECT -> controlled TCP byte tunnel (zero TLS MITM, zero cache I/O)
+        if req.method() == Method::CONNECT {
+            let authority = req
+                .uri()
+                .authority()
+                .map(|a| a.as_str().to_owned())
+                .unwrap_or_default();
+            let target = match approve_connect_target(&authority, &self.tunnel_policy).await {
+                Ok(t) => t,
+                Err(_) => {
+                    return http::Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .body(Full::new(Bytes::from_static(b"CONNECT target forbidden")))
+                        .unwrap();
+                }
+            };
+            let upstream_io =
+                match dial_approved_tunnel(&target, self.tunnel_policy.connect_timeout).await {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return http::Response::builder()
+                            .status(StatusCode::BAD_GATEWAY)
+                            .body(Full::new(Bytes::from_static(
+                                b"upstream tunnel connect failed",
+                            )))
+                            .unwrap();
+                    }
+                };
+            let metrics = self.replica.metrics();
+            metrics.apt_connect_tunnels.fetch_add(1, Ordering::Relaxed);
+            metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                if let Ok(upgraded) = hyper::upgrade::on(req).await {
+                    let _ = relay_tunnel(HyperUpgradedIo(upgraded), upstream_io).await;
+                }
+            });
+            return http::Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+        }
+
+        // HTTP absolute-form -> strip Proxy-Authorization and route into configured APT adapter
+        let apt = self.replica.apt();
+        let raw_uri = req.uri().to_string();
+        let Some((route_id, repo_path)) = apt.match_forward_absolute_uri(&raw_uri) else {
+            return http::Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Full::new(Bytes::from_static(
+                    b"APT forward target is not in configured routes",
+                )))
+                .unwrap();
         };
-        metrics.apt_connect_tunnels.fetch_add(1, Ordering::Relaxed);
-        metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        tokio::spawn(async move {
-            if let Ok(upgraded) = hyper::upgrade::on(req).await {
-                let _ = relay_tunnel(HyperUpgradedIo(upgraded), upstream_io).await;
-            }
-        });
-        return http::Response::builder()
-            .status(StatusCode::OK)
-            .body(Full::new(Bytes::new()))
-            .unwrap();
+
+        let mut clean_headers = req.headers().clone();
+        clean_headers.remove(http::header::PROXY_AUTHORIZATION);
+
+        let proxy_resp = apt
+            .handle_with_query(
+                &route_id,
+                req.method(),
+                &repo_path,
+                req.uri().query(),
+                &clean_headers,
+            )
+            .await;
+        let http_resp = proxy_resp.into_http_response();
+        let (parts, body) = http_resp.into_parts();
+        http::Response::from_parts(parts, Full::new(body))
     }
-
-    // HTTP absolute-form -> strip Proxy-Authorization and route into configured APT adapter
-    let raw_uri = req.uri().to_string();
-    let Some((route_id, repo_path)) = apt.match_forward_absolute_uri(&raw_uri) else {
-        return http::Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(Full::new(Bytes::from_static(
-                b"APT forward target is not in configured routes",
-            )))
-            .unwrap();
-    };
-
-    let mut clean_headers = req.headers().clone();
-    clean_headers.remove(http::header::PROXY_AUTHORIZATION);
-
-    let proxy_resp = apt
-        .handle_with_query(
-            &route_id,
-            req.method(),
-            &repo_path,
-            req.uri().query(),
-            &clean_headers,
-        )
-        .await;
-    let http_resp = proxy_resp.into_http_response();
-    let (parts, body) = http_resp.into_parts();
-    http::Response::from_parts(parts, Full::new(body))
 }
 
 impl ProxyHttpResponse {
@@ -579,7 +568,7 @@ async fn read_post_body(method: &Method, req: Request<Body>) -> Result<Bytes, Re
     }
 }
 
-async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body>) -> Response {
+async fn handle_data_plane(State(state): State<Arc<ReplicaState>>, req: Request<Body>) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(str::to_owned);
@@ -591,7 +580,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .crates_io
+                .crates_io()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -600,7 +589,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             return state
-                .pypi
+                .pypi()
                 .handle_http(&route_id, &method, &remainder, &headers)
                 .await;
         }
@@ -609,7 +598,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .apt
+                .apt()
                 .handle_with_query(&route_id, &method, &remainder, query.as_deref(), &headers)
                 .await
         }
@@ -619,7 +608,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
                 Err(resp) => return resp,
             };
             state
-                .github
+                .github()
                 .handle(
                     &route_id,
                     surface,
@@ -635,7 +624,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .go_proxy
+                .go_proxy()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -644,7 +633,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .npm
+                .npm()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -653,7 +642,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .apk
+                .apk()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -662,7 +651,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .rpm
+                .rpm()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -671,7 +660,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .pacman
+                .pacman()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -684,7 +673,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
                 Err(resp) => return resp,
             };
             state
-                .git
+                .git()
                 .handle(
                     &route_id,
                     &method,
@@ -700,7 +689,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .releases
+                .releases()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -709,7 +698,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .conda
+                .conda()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -718,7 +707,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .maven
+                .maven()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -734,7 +723,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .oci
+                .oci()
                 .handle(&route_id, &method, &remainder, query.as_deref(), &headers)
                 .await
         }
@@ -743,7 +732,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .rubygems
+                .rubygems()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -752,7 +741,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .nix
+                .nix()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -761,7 +750,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .pub_dart
+                .pub_dart()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -770,7 +759,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .cran
+                .cran()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -779,7 +768,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .nuget
+                .nuget()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }
@@ -788,7 +777,7 @@ async fn handle_data_plane(State(state): State<Arc<Adapters>>, req: Request<Body
             remainder,
         }) => {
             state
-                .helm
+                .helm()
                 .handle(&route_id, &method, &remainder, &headers)
                 .await
         }

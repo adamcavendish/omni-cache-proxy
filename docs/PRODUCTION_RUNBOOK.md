@@ -57,6 +57,83 @@ When `listeners.data_plane.auth_mode = "mtls"`:
 - Place the UI and API on the same origin. During upgrades, target one replica for a console session and for each CI job. The API, refresh records and request counters are replica-local. Do not replay a timed-out request against another replica expecting deduplication.
 - See the [console API and migration notes](ADMIN_API.md#pre-release-api-changes) before replacing the pre-release build. Check upstream URLs for embedded credentials, queries or fragments, which configuration validation rejects.
 
+### Outbound proxies
+
+To send only the generic Git route at `/git/github/` through a CONNECT
+proxy, add the following tables to the replica configuration. If the route
+already exists, add just the `proxy` line to that table.
+
+```toml
+[proxies.corp]
+url = "http://proxy.internal:3128"
+
+[routes.git.github]
+upstream_base_url = "https://github.com"
+metadata_retention_ttl_secs = 2592000
+proxy = "corp"
+```
+
+The separate `/github/default/git/` endpoint belongs to
+`[routes.github.default]`. That route also handles web downloads, API, raw
+and LFS. For GitHub LFS, include `github-cloud.githubusercontent.com` in
+its `allowed_redirect_hosts` after reviewing the destination. If the batch
+or download uses a proxy, an unlisted download host yields a per-object 403.
+
+To share a proxy across protocols, keep the proxy definition and add
+domain rules. Quote domain keys in TOML.
+
+```toml
+[transport]
+default_proxy = "direct"
+
+[transport.domains]
+"github.com" = "corp"
+"*.githubusercontent.com" = "corp"
+```
+
+All 20 route types use the same precedence. An explicit route `proxy`
+(including `"direct"`) applies to all approved hops. Otherwise each hop
+uses the exact domain, then the longest matching wildcard suffix, then
+`default_proxy`, then direct. A wildcard covers subdomains at any depth
+and excludes the suffix itself. Redirects and derived URLs such as token
+services undergo their own destination checks. A proxy rule grants no
+additional access. Storage, health checks and inbound APT CONNECT tunnels
+remain independent. Omni ignores system proxy environment variables and
+never retries a failed proxy request directly.
+
+These rules cover requests made by Omni. Clients can also contact external
+services themselves. For example, .NET 10 can fetch repository signature
+metadata directly from `api.nuget.org` even when the NuGet package and
+version list are served by Omni.
+
+Omni resolves each origin and sends its approved IP and port in CONNECT.
+Verify DNS in the replica and allow IP targets on the proxy, including
+port 80 for HTTP origins. A proxy requiring hostnames in CONNECT is
+incompatible. Origin Host, TLS SNI and certificate verification still use
+the original name. A private proxy endpoint does not require
+`allow_private_upstream`. Warm Git checkouts still contact the origin to
+check visibility and negotiate refs. Check the [proxy counters](ADMIN_API.md#health-and-metrics)
+when diagnosing failures.
+
+Use an `https://` proxy URL for Basic authentication to protect credentials
+on the first hop. Set `basic_auth_env = "OCP_PROXY_CORP"` under
+`[proxies.corp]`. Mount a dedicated file containing `user:password` and set
+`OCP_PROXY_CORP_FILE` to its path. The file takes precedence over
+`OCP_PROXY_CORP`. Use uppercase letters, digits and underscores after
+`OCP_PROXY_` and omit the `_FILE` suffix in TOML. Never embed credentials
+in the URL. The server reads credentials at startup and fails if they are
+missing or malformed. Restart replicas after rotating the secret.
+
+With Helm, keep the existing routes in `config.routesToml` and add the
+tables there. For a key named `proxy-corp` in `secrets.existingSecret`,
+set `secrets.proxyAuthFiles` to `{ OCP_PROXY_CORP: proxy-corp }`. See also
+the [Compose override](../deploy/compose/README.md#outbound-proxy).
+
+Upgrade all replicas with their current configuration before adding the
+new fields. Remove those fields before rolling back to an older binary.
+An egress-only change leaves cache keys, `config_revision` and
+`storage_epoch` unchanged.
+
 ## 3. Graceful Shutdown & Rolling Upgrades
 
 1. Kubernetes executes `preStop: sleep 5` while removing the pod from Service endpoints.

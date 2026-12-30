@@ -4,6 +4,71 @@
 //! integrity checks, and client acceptance tests; shared transport and storage modules
 //! never make implicit cacheability decisions.
 
+use std::sync::Arc;
+
+use crate::cache::{clock::Clock, engine::SharedCache, spool::SpoolManager};
+use crate::config::secrets::SigningKeyRing;
+use crate::metrics::ProxyMetrics;
+use crate::transport::{Outbound, ReadTimeout};
+
+/// One per replica. Only resources used by independent tasks, streams or
+/// other replicas need their own shared handles.
+pub(crate) struct Context {
+    pub public_base_url: String,
+    pub config_revision: u64,
+    pub outbound: Outbound,
+    pub cache: Arc<SharedCache>,
+    pub spool: Arc<SpoolManager>,
+    pub clock: Arc<dyn Clock>,
+    pub metrics: Arc<ProxyMetrics>,
+    pub signing_keys: Arc<SigningKeyRing>,
+}
+
+/// A protocol handler borrows both its protocol state and the services
+/// of the same replica for the duration of a request or refresh.
+pub struct Upstream<'a, A> {
+    pub(crate) adapter: &'a A,
+    pub(crate) ctx: &'a Context,
+    pub(crate) timeout: ReadTimeout,
+}
+
+impl<'a, A> Upstream<'a, A> {
+    pub fn public_base_url(&self) -> &'a str {
+        &self.ctx.public_base_url
+    }
+}
+
+// Route tables are private to each protocol. Use the same lookup and
+// outbound policy for requests, redirects and manual refreshes.
+macro_rules! upstream_routes {
+    ($adapter:ty, $route:ty) => {
+        impl<'replica> Upstream<'replica, $adapter> {
+            pub fn has_route(&self, route_id: &str) -> bool {
+                self.adapter.routes.contains_key(route_id)
+            }
+
+            pub fn route_ids(&self) -> Vec<String> {
+                let mut ids: Vec<_> = self.adapter.routes.keys().cloned().collect();
+                ids.sort();
+                ids
+            }
+
+            pub fn route_config(&self, route_id: &str) -> Option<&'replica $route> {
+                self.adapter.routes.get(route_id)
+            }
+
+            fn client_for<'a>(&'a self, route: &'a $route) -> crate::transport::RouteClient<'a> {
+                self.ctx.outbound.route(
+                    self.timeout,
+                    route.proxy.as_deref(),
+                    route.allow_private_upstream,
+                    &self.ctx.metrics,
+                )
+            }
+        }
+    };
+}
+
 pub mod apk;
 pub mod apt;
 pub mod apt_verify;

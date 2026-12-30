@@ -123,7 +123,7 @@ impl Download {
 
     async fn assert_finished(&self, entries: u32) {
         wait_for_spool_cleanup(self.spool.path()).await;
-        let summary = self.replica.cache.cluster_summary().await;
+        let summary = self.replica.state.cache().cluster_summary().await;
         assert_eq!(summary.accounting.published_entries, entries);
         assert_eq!(summary.accounting.active_tickets, 0);
     }
@@ -163,7 +163,8 @@ async fn shared_download(disconnect: bool) {
     assert_eq!(
         fixture
             .replica
-            .cache
+            .state
+            .cache()
             .cluster_summary()
             .await
             .accounting
@@ -180,7 +181,8 @@ async fn shared_download(disconnect: bool) {
     assert_eq!(
         fixture
             .replica
-            .metrics
+            .state
+            .metrics()
             .origin_body_bytes
             .load(Ordering::Relaxed),
         expected.len() as u64
@@ -226,7 +228,8 @@ async fn integrity_errors_interrupt_every_reader_and_never_publish() {
         assert_eq!(
             fixture
                 .replica
-                .metrics
+                .state
+                .metrics()
                 .integrity_failures
                 .load(Ordering::Relaxed),
             1
@@ -321,7 +324,8 @@ async fn missing_spool_does_not_prevent_verified_streaming() {
     assert_eq!(
         fixture
             .replica
-            .cache
+            .state
+            .cache()
             .cluster_summary()
             .await
             .accounting
@@ -431,7 +435,8 @@ async fn a_pending_or_failed_put_does_not_delay_verified_eof_or_force_a_second_g
         assert_eq!(
             fixture
                 .replica
-                .cache
+                .state
+                .cache()
                 .cluster_summary()
                 .await
                 .accounting

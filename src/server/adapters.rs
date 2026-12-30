@@ -1,8 +1,10 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use crate::admin::metrics::ProxyMetrics;
-use crate::cache::{clock::Clock, engine::SharedCache, spool::SpoolManager};
-use crate::config::{Config, secrets::SigningKeyRing};
+use crate::cache::engine::SharedCache;
+use crate::config::Config;
+use crate::metrics::ProxyMetrics;
+use crate::transport::ReadTimeout;
 use crate::upstreams::apk::ApkAdapter;
 use crate::upstreams::apt::AptAdapter;
 use crate::upstreams::conda::CondaAdapter;
@@ -23,93 +25,69 @@ use crate::upstreams::pypi::PypiAdapter;
 use crate::upstreams::releases::ReleasesAdapter;
 use crate::upstreams::rpm::RpmAdapter;
 use crate::upstreams::rubygems::RubyGemsAdapter;
+use crate::upstreams::{Context, Upstream};
 
-/// The two listeners and administration share one immutable registry per replica.
-pub struct Adapters {
-    pub crates_io: Arc<CratesIoAdapter>,
-    pub pypi: Arc<PypiAdapter>,
-    pub apt: Arc<AptAdapter>,
-    pub github: Arc<GitHubAdapter>,
-    pub go_proxy: Arc<GoProxyAdapter>,
-    pub npm: Arc<NpmAdapter>,
-    pub apk: Arc<ApkAdapter>,
-    pub rpm: Arc<RpmAdapter>,
-    pub pacman: Arc<PacmanAdapter>,
-    pub git: Arc<GitAdapter>,
-    pub releases: Arc<ReleasesAdapter>,
-    pub conda: Arc<CondaAdapter>,
-    pub maven: Arc<MavenAdapter>,
-    pub oci: Arc<OciAdapter>,
-    pub rubygems: Arc<RubyGemsAdapter>,
-    pub nix: Arc<NixAdapter>,
-    pub pub_dart: Arc<PubAdapter>,
-    pub cran: Arc<CranAdapter>,
-    pub nuget: Arc<NuGetAdapter>,
-    pub helm: Arc<HelmAdapter>,
+// Keep each adapter, its configuration table and its read timeout together.
+// Only this registry pairs a protocol with its replica's context.
+macro_rules! adapters {
+    ($($field:ident: $adapter:ident => $timeout:ident),+ $(,)?) => {
+        pub struct ReplicaState {
+            pub(crate) draining: AtomicBool,
+            context: Context,
+            $($field: $adapter,)+
+        }
+
+        impl ReplicaState {
+            pub(super) fn build(cfg: &Config, context: Context) -> Result<Self, String> {
+                Ok(Self {
+                    draining: AtomicBool::new(false),
+                    context,
+                    $($field: $adapter::new(cfg.routes.$field.clone().into_iter().collect())?,)+
+                })
+            }
+
+            $(
+                pub fn $field(&self) -> Upstream<'_, $adapter> {
+                    Upstream {
+                        adapter: &self.$field,
+                        ctx: &self.context,
+                        timeout: ReadTimeout::$timeout,
+                    }
+                }
+            )+
+        }
+    };
 }
 
-impl Adapters {
-    pub(super) fn build(
-        cfg: &Config,
-        cache: &Arc<SharedCache>,
-        spool: &Arc<SpoolManager>,
-        clock: &Arc<dyn Clock>,
-        metrics: &Arc<ProxyMetrics>,
-        signing_keys: Arc<SigningKeyRing>,
-    ) -> Result<Arc<Self>, String> {
-        // Most protocols need the same dependencies. Keep exceptions explicit.
-        macro_rules! standard {
-            ($adapter:ident, $routes:ident) => {
-                $adapter::new(
-                    cfg.public_base_url.clone(),
-                    cfg.config_revision,
-                    cfg.routes.$routes.clone().into_iter().collect(),
-                    Arc::clone(cache),
-                    Arc::clone(spool),
-                    Arc::clone(clock),
-                    Arc::clone(metrics),
-                )?
-            };
-        }
-        Ok(Arc::new(Self {
-            crates_io: standard!(CratesIoAdapter, crates_io),
-            pypi: PypiAdapter::new(
-                cfg.public_base_url.clone(),
-                cfg.config_revision,
-                cfg.routes.pypi.clone().into_iter().collect(),
-                Arc::clone(cache),
-                Arc::clone(spool),
-                Arc::clone(clock),
-                Arc::clone(metrics),
-                Arc::clone(&signing_keys),
-            )?,
-            apt: standard!(AptAdapter, apt),
-            github: GitHubAdapter::new(
-                cfg.public_base_url.clone(),
-                cfg.config_revision,
-                cfg.routes.github.clone().into_iter().collect(),
-                signing_keys,
-                Arc::clone(cache),
-                Arc::clone(spool),
-                Arc::clone(clock),
-                Arc::clone(metrics),
-            )?,
-            go_proxy: standard!(GoProxyAdapter, go_proxy),
-            npm: standard!(NpmAdapter, npm),
-            apk: standard!(ApkAdapter, apk),
-            rpm: standard!(RpmAdapter, rpm),
-            pacman: standard!(PacmanAdapter, pacman),
-            git: standard!(GitAdapter, git),
-            releases: standard!(ReleasesAdapter, releases),
-            conda: standard!(CondaAdapter, conda),
-            maven: standard!(MavenAdapter, maven),
-            oci: standard!(OciAdapter, oci),
-            rubygems: standard!(RubyGemsAdapter, rubygems),
-            nix: standard!(NixAdapter, nix),
-            pub_dart: standard!(PubAdapter, pub_dart),
-            cran: standard!(CranAdapter, cran),
-            nuget: standard!(NuGetAdapter, nuget),
-            helm: standard!(HelmAdapter, helm),
-        }))
+adapters! {
+    crates_io: CratesIoAdapter => Short,
+    pypi: PypiAdapter => Short,
+    apt: AptAdapter => Medium,
+    github: GitHubAdapter => Long,
+    go_proxy: GoProxyAdapter => Medium,
+    npm: NpmAdapter => Medium,
+    apk: ApkAdapter => Medium,
+    rpm: RpmAdapter => Medium,
+    pacman: PacmanAdapter => Medium,
+    git: GitAdapter => Long,
+    releases: ReleasesAdapter => Medium,
+    conda: CondaAdapter => Long,
+    maven: MavenAdapter => Long,
+    oci: OciAdapter => Long,
+    rubygems: RubyGemsAdapter => Long,
+    nix: NixAdapter => Long,
+    pub_dart: PubAdapter => Long,
+    cran: CranAdapter => Long,
+    nuget: NuGetAdapter => Long,
+    helm: HelmAdapter => Long,
+}
+
+impl ReplicaState {
+    pub fn cache(&self) -> &Arc<SharedCache> {
+        &self.context.cache
+    }
+
+    pub fn metrics(&self) -> &ProxyMetrics {
+        &self.context.metrics
     }
 }

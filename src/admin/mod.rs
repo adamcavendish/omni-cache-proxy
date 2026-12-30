@@ -1,14 +1,10 @@
 mod auth;
 mod catalog;
-pub mod metrics;
 mod operations;
 pub mod refresh;
 pub mod static_assets;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
 use axum::{
     Extension, Json, Router,
@@ -21,11 +17,11 @@ use axum::{
 use serde::Serialize;
 use serde_json::json;
 
-use crate::cache::engine::{SharedCache, inventory::Search};
+use crate::cache::engine::inventory::Search;
 use crate::config::{Config, DataPlaneAuthMode, secrets::AdminTokenEntry};
-use crate::server::Adapters;
+pub use crate::metrics;
+use crate::server::ReplicaState;
 use auth::Principal;
-use metrics::ProxyMetrics;
 use refresh::RefreshManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -44,16 +40,12 @@ pub struct ReadinessReport {
     pub config_revision: u64,
 }
 
-#[derive(Clone)]
 pub(crate) struct AdminState {
-    pub config: Arc<Config>,
-    pub tokens: Arc<Vec<AdminTokenEntry>>,
-    pub cache: Arc<SharedCache>,
-    pub metrics: Arc<ProxyMetrics>,
-    pub refresh_manager: Arc<RefreshManager>,
-    pub adapters: Arc<Adapters>,
+    pub config: Config,
+    pub tokens: Vec<AdminTokenEntry>,
+    pub refresh_manager: RefreshManager,
+    pub replica: Arc<ReplicaState>,
     pub apt_forward_addr: Option<String>,
-    pub draining: Arc<AtomicBool>,
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
@@ -61,6 +53,7 @@ fn error(status: StatusCode, message: &str) -> Response {
 }
 
 pub(crate) fn build_admin_router(state: AdminState) -> Router {
+    let state = Arc::new(state);
     let api = Router::new()
         .route("/overview", get(overview))
         .route("/cache", get(inventory))
@@ -81,18 +74,23 @@ pub(crate) fn build_admin_router(state: AdminState) -> Router {
         .with_state(state)
 }
 
-async fn inventory(State(state): State<AdminState>, Query(query): Query<Search>) -> Response {
-    match state.cache.inventory(query).await {
+async fn inventory(State(state): State<Arc<AdminState>>, Query(query): Query<Search>) -> Response {
+    match state.replica.cache().inventory(query).await {
         Ok(page) => Json(page).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
 
 async fn versions(
-    State(state): State<AdminState>,
+    State(state): State<Arc<AdminState>>,
     axum::extract::Path((shard, generation)): axum::extract::Path<(u32, u64)>,
 ) -> Response {
-    match state.cache.index_versions(shard, generation).await {
+    match state
+        .replica
+        .cache()
+        .index_versions(shard, generation)
+        .await
+    {
         Ok(Some(list)) => Json(list).into_response(),
         Ok(None) => error(StatusCode::NOT_FOUND, "index no longer available"),
         Err(reason) => error(StatusCode::SERVICE_UNAVAILABLE, reason),
@@ -100,11 +98,11 @@ async fn versions(
 }
 
 async fn overview(
-    State(state): State<AdminState>,
+    State(state): State<Arc<AdminState>>,
     Extension(Principal(index)): Extension<Principal>,
 ) -> impl IntoResponse {
     let scope = &state.tokens[index].scope;
-    let metrics = state.metrics.snapshot();
+    let metrics = state.replica.metrics().snapshot();
     let config = &state.config;
     let auth_mode = match config.listeners.data_plane.auth_mode {
         DataPlaneAuthMode::Open => "open",
@@ -117,8 +115,8 @@ async fn overview(
         "data_plane_auth_mode": auth_mode,
         "apt_forward_addr": state.apt_forward_addr,
         "apt_proxy_auth": config.listeners.apt_forward.proxy_auth_required,
-        "draining": state.draining.load(Ordering::Acquire),
-        "cache": state.cache.cluster_summary().await,
+        "draining": state.replica.draining.load(Ordering::Acquire),
+        "cache": state.replica.cache().cluster_summary().await,
         "metrics": metrics,
         "surfaces": metrics.surfaces().collect::<Vec<_>>(),
         "routes": state.catalog(scope),
@@ -127,9 +125,9 @@ async fn overview(
     }))
 }
 
-async fn handle_readyz(State(state): State<AdminState>) -> Response {
-    let draining = state.draining.load(Ordering::Acquire);
-    let summary = state.cache.cluster_summary().await;
+async fn handle_readyz(State(state): State<Arc<AdminState>>) -> Response {
+    let draining = state.replica.draining.load(Ordering::Acquire);
+    let summary = state.replica.cache().cluster_summary().await;
     let report = ReadinessReport {
         proxy_ready: !draining,
         draining,
@@ -149,10 +147,11 @@ async fn handle_readyz(State(state): State<AdminState>) -> Response {
     (status, Json(report)).into_response()
 }
 
-async fn handle_metrics(State(state): State<AdminState>) -> Response {
-    let body = state
-        .metrics
-        .render_prometheus(state.cache.cas_conflicts(), state.cache.quota_rejections());
+async fn handle_metrics(State(state): State<Arc<AdminState>>) -> Response {
+    let body = state.replica.metrics().render_prometheus(
+        state.replica.cache().cas_conflicts(),
+        state.replica.cache().quota_rejections(),
+    );
     (
         [(
             http::header::CONTENT_TYPE,

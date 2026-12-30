@@ -215,7 +215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Optional periodic shard GC sweeper (disabled when OCP_GC_INTERVAL_SECS=0).
             let gc_interval_secs = env_u64("OCP_GC_INTERVAL_SECS", 300);
             let gc_task = if gc_interval_secs > 0 {
-                let cache_for_gc = Arc::clone(&replica.cache);
+                let cache_for_gc = Arc::clone(replica.state.cache());
                 Some(tokio::spawn(async move {
                     let mut ticker = tokio::time::interval(Duration::from_secs(gc_interval_secs));
                     // Skip the immediate startup tick so replicas don't stampede S3 on cold boot.

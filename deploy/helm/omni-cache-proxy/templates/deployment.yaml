@@ -63,6 +63,13 @@ spec:
               value: /var/run/secrets/omni-cache-proxy/s3-access-key
             - name: OCP_S3_SECRET_KEY_FILE
               value: /var/run/secrets/omni-cache-proxy/s3-secret-key
+            {{- range $name, $key := .Values.secrets.proxyAuthFiles }}
+            {{- if or (not (regexMatch "^OCP_PROXY_[A-Z0-9_]+$" $name)) (hasSuffix "_FILE" $name) (not (regexMatch "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$" $key)) }}
+            {{- fail "secrets.proxyAuthFiles must map OCP_PROXY_ names without _FILE to Secret keys" }}
+            {{- end }}
+            - name: {{ $name }}_FILE
+              value: /var/run/secrets/omni-cache-proxy/{{ $key }}
+            {{- end }}
             - name: OCP_SIGNING_KID
               value: {{ .Values.secrets.signingKid | quote }}
             - name: OCP_SIGNING_KEY_FILE

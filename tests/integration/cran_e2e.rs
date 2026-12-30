@@ -211,6 +211,7 @@ fn make_config(upstream_addr: SocketAddr, spool_dir: &Path) -> Config {
             metadata_retention_ttl_secs: 86400,
             artifact_retention_ttl_secs: 2_592_000,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
     base_test_config(
@@ -322,7 +323,7 @@ async fn run_cran_scenario(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(evil_resp.status(), StatusCode::BAD_GATEWAY);
-    assert!(replica_a.metrics.snapshot().integrity_failures >= 1);
+    assert!(replica_a.state.metrics().snapshot().integrity_failures >= 1);
 
     // 4. Conditional 304 revalidation + scoped refresh picks up v2 PACKAGES.gz.
     clock.advance(Duration::from_secs(120));
@@ -340,8 +341,8 @@ async fn run_cran_scenario(store: Arc<dyn ObjectStore>) {
 
     upstream.version_two.store(true, Ordering::Relaxed);
     let refresh = replica_a
-        .adapters
-        .cran
+        .state
+        .cran()
         .force_refresh_contrib("tuna", "src/contrib")
         .await;
     assert_eq!(refresh.outcome, ResourceRefreshOutcome::Updated);

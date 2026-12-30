@@ -18,11 +18,8 @@
 //! - All write methods (`PUT`, `POST`, `PATCH`, `DELETE`) are blocked (`403 Forbidden`).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -31,15 +28,14 @@ use serde::Deserialize;
 use tokio::sync::{Mutex, watch};
 use url::Url;
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::OciRouteConfig;
-use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
+use crate::transport::{ApprovedTarget, TargetPolicy};
 use crate::upstreams::Ecosystem;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, RedirectMode, build_target_policy, find_header,
@@ -296,79 +292,32 @@ struct OciMetaOutcome {
 }
 
 pub struct OciAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, OciRouteConfig>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_meta: Mutex<HashMap<String, MetaFlightRx>>,
     anon_tokens: Mutex<HashMap<String, CachedBearerToken>>,
 }
 
 impl OciAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, OciRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
+    pub(crate) fn new(routes: HashMap<String, OciRouteConfig>) -> Result<Self, String> {
+        Ok(Self {
             routes,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_meta: Mutex::new(HashMap::new()),
             anon_tokens: Mutex::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(OciAdapter, OciRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&OciRouteConfig> {
-        self.routes.get(route_id)
-    }
-
+impl Upstream<'_, OciAdapter> {
     pub fn registry_host_prefix(&self, route_id: &str) -> String {
         let stripped = self
+            .ctx
             .public_base_url
             .strip_prefix("https://")
-            .or_else(|| self.public_base_url.strip_prefix("http://"))
-            .unwrap_or(&self.public_base_url);
+            .or_else(|| self.ctx.public_base_url.strip_prefix("http://"))
+            .unwrap_or(&self.ctx.public_base_url);
         format!("{stripped}/{route_id}")
-    }
-
-    fn client_for(&self, route: &OciRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
     }
 
     /// Main HTTP handler for `/v2/<route_id>/<remainder>` and `/oci/<route_id>/v2/<remainder>`.
@@ -388,7 +337,7 @@ impl OciAdapter {
             );
         }
 
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return oci_error(StatusCode::NOT_FOUND, "NAME_UNKNOWN", "unknown OCI route");
         };
 
@@ -426,28 +375,32 @@ impl OciAdapter {
         let mut resp = match surface {
             OciSurface::Ping => unreachable!(),
             OciSurface::TagsList { name } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .oci_manifest_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_tags_list(route_id, route, &name, query, client_headers)
                     .await
             }
             OciSurface::ManifestByTag { name, tag } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .oci_manifest_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_tag_manifest(route_id, route, &name, &tag, client_headers)
                     .await
             }
             OciSurface::ManifestByDigest { name, digest } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .oci_manifest_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_digest_manifest(route_id, route, &name, &digest, client_headers)
                     .await
             }
             OciSurface::Blob { name, digest } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .oci_blob_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_blob(route_id, route, &name, &digest, client_headers)
@@ -473,7 +426,7 @@ impl OciAdapter {
         route_id: &str,
         resource_raw: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: resource_raw.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -547,14 +500,14 @@ impl OciAdapter {
             _ => name.to_owned(),
         };
         let key = oci_cache_key(route_id, "tags", &resource_id, "json");
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         let force_revalidate = client_headers
             .get(http::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -564,12 +517,13 @@ impl OciAdapter {
         {
             let etag = entry.validator.etag.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, None, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_oci_response(
@@ -606,10 +560,12 @@ impl OciAdapter {
                 );
             }
         };
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw.len() as u64, Ordering::Relaxed);
 
@@ -621,7 +577,8 @@ impl OciAdapter {
             );
         }
         if serde_json::from_slice::<serde_json::Value>(&raw).is_err() {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return oci_error(
@@ -643,9 +600,10 @@ impl OciAdapter {
                 headers: vec![("content-type".into(), "application/json".into())],
                 sha256_hex: digest_hex,
                 content_length: raw.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -685,14 +643,14 @@ impl OciAdapter {
         let (rep, upstream_accept) = canonical_manifest_accept(client_headers);
         let resource_id = format!("{name}:{tag}");
         let key = oci_cache_key(route_id, "manifest-tag", &resource_id, rep);
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         let force_revalidate = client_headers
             .get(http::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -702,16 +660,17 @@ impl OciAdapter {
         {
             let etag = entry.validator.etag.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, None, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or("application/vnd.oci.image.manifest.v1+json")
                     .to_owned();
                 let digest = format!("sha256:{}", opened.meta.sha256_hex);
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_oci_response(
@@ -776,7 +735,7 @@ impl OciAdapter {
     ) -> Result<OciMetaOutcome, String> {
         let flight_key = format!("{route_id}:{name}:{tag}:{rep}");
         let (tx, existing_rx) = {
-            let mut map = self.in_flight_meta.lock().await;
+            let mut map = self.adapter.in_flight_meta.lock().await;
             if let Some(rx) = map.get(&flight_key) {
                 (None, Some(rx.clone()))
             } else {
@@ -810,7 +769,7 @@ impl OciAdapter {
             .await;
 
         {
-            let mut map = self.in_flight_meta.lock().await;
+            let mut map = self.adapter.in_flight_meta.lock().await;
             map.remove(&flight_key);
         }
         if let Some(tx) = tx {
@@ -832,8 +791,8 @@ impl OciAdapter {
     ) -> Result<OciMetaOutcome, String> {
         let resource_id = format!("{name}:{tag}");
         let key = oci_cache_key(route_id, "manifest-tag", &resource_id, rep);
-        let now = self.clock.now_secs();
-        let existing = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let existing = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => {
                 if !force_revalidate
                     && can_reuse_without_revalidation(
@@ -842,14 +801,15 @@ impl OciAdapter {
                         &HeaderMap::new(),
                         now,
                     )
-                    && let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await
+                    && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
                 {
                     let ct = find_header(&opened.meta.headers, "content-type")
                         .unwrap_or("application/vnd.oci.image.manifest.v1+json")
                         .to_owned();
                     let digest = format!("sha256:{}", opened.meta.sha256_hex);
-                    self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
+                    self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                    self.ctx
+                        .metrics
                         .cache_served_bytes
                         .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                     return Ok(OciMetaOutcome {
@@ -887,10 +847,11 @@ impl OciAdapter {
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(entry) = existing
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
         {
             let refreshed = merge_revalidated_validator(&entry.validator, &resp_headers);
             let _ = self
+                .ctx
                 .cache
                 .revise_revalidated(&key, &entry, refreshed.clone())
                 .await;
@@ -898,10 +859,12 @@ impl OciAdapter {
                 .unwrap_or("application/vnd.oci.image.manifest.v1+json")
                 .to_owned();
             let digest = format!("sha256:{}", opened.meta.sha256_hex);
-            self.metrics
+            self.ctx
+                .metrics
                 .revalidated_hits
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             return Ok(OciMetaOutcome {
@@ -919,10 +882,12 @@ impl OciAdapter {
             .bytes()
             .await
             .map_err(|e| format!("failed reading OCI tag manifest: {e}"))?;
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw.len() as u64, Ordering::Relaxed);
 
@@ -939,7 +904,8 @@ impl OciAdapter {
         }
 
         if (raw.len() as u64) > route.max_manifest_bytes {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err(format!(
@@ -949,7 +915,8 @@ impl OciAdapter {
         }
 
         if serde_json::from_slice::<serde_json::Value>(&raw).is_err() {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err("OCI manifest is not valid JSON".into());
@@ -966,7 +933,8 @@ impl OciAdapter {
             && declared.starts_with("sha256:")
             && !declared.eq_ignore_ascii_case(&actual_digest)
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err(format!(
@@ -991,9 +959,10 @@ impl OciAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 sha256_hex: actual_sha256,
                 content_length: raw.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -1034,18 +1003,19 @@ impl OciAdapter {
         let resource_id = format!("{name}@{digest}");
         let key = oci_cache_key(route_id, "manifest-digest", &resource_id, "raw");
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, Some(digest), "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or("application/vnd.oci.image.manifest.v1+json")
                     .to_owned();
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_oci_response(
@@ -1090,10 +1060,12 @@ impl OciAdapter {
                 );
             }
         };
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw.len() as u64, Ordering::Relaxed);
 
@@ -1105,7 +1077,8 @@ impl OciAdapter {
             );
         }
         if (raw.len() as u64) > route.max_manifest_bytes {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return oci_error(
@@ -1118,7 +1091,8 @@ impl OciAdapter {
         let actual_sha256 = sha256_hex(&raw);
         let expected_hex = digest.strip_prefix("sha256:").unwrap_or("");
         if actual_sha256 != expected_hex {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return oci_error(
@@ -1144,9 +1118,10 @@ impl OciAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 sha256_hex: actual_sha256,
                 content_length: raw.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -1188,15 +1163,15 @@ impl OciAdapter {
         let expected_hex = digest.strip_prefix("sha256:").unwrap_or("");
 
         // Fast path: already verified & published in shared RustFS cache.
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, Some(digest), "direct-hit");
             }
             if let Some((mut range_resp, served)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1208,18 +1183,20 @@ impl OciAdapter {
             .await
             {
                 attach_oci_headers(&mut range_resp.headers, Some(digest));
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or("application/octet-stream")
                     .to_owned();
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_oci_blob_response(
@@ -1261,7 +1238,7 @@ impl OciAdapter {
             .unwrap_or("application/octet-stream")
             .to_owned();
 
-        let mut spool_writer = match self.spool.begin(declared_len) {
+        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -1276,14 +1253,17 @@ impl OciAdapter {
                         );
                     }
                 };
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_full_fetches
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 if sha256_hex(&body) != expected_hex {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return oci_error(
@@ -1292,7 +1272,10 @@ impl OciAdapter {
                         "oversize OCI blob failed SHA-256 digest verification",
                     );
                 }
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
+                    .pass_through
+                    .fetch_add(1, Ordering::Relaxed);
                 return build_oci_blob_response(
                     &ct,
                     digest,
@@ -1354,15 +1337,18 @@ impl OciAdapter {
         let actual_sha256 = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
         if actual_sha256 != expected_hex {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return oci_error(
@@ -1384,9 +1370,10 @@ impl OciAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 sha256_hex: actual_sha256,
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -1405,9 +1392,9 @@ impl OciAdapter {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && let Some((mut range_resp, _)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1438,7 +1425,7 @@ impl OciAdapter {
         route: &OciRouteConfig,
         upstream_path: &str,
         extra_headers: &HeaderMap,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         let initial_url = format!(
             "{}/{}",
             route.upstream_base_url.trim_end_matches('/'),
@@ -1493,9 +1480,9 @@ impl OciAdapter {
             challenge.service.as_deref().unwrap_or(""),
             challenge.scope.as_deref().unwrap_or("")
         );
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         {
-            let guard = self.anon_tokens.lock().await;
+            let guard = self.adapter.anon_tokens.lock().await;
             if let Some(tok) = guard.get(&cache_key)
                 && now < tok.expires_at_secs
             {
@@ -1520,16 +1507,14 @@ impl OciAdapter {
             .await
             .map_err(|e| format!("OCI auth realm rejected: {e}"))?;
 
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
+        );
         let resp = self
             .client_for(route)
-            .get(target.url.as_str())
-            .map_err(|e| format!("OCI token request build failed: {e}"))?
-            .force_addr(target.peer_addr)
-            .header(
-                http::header::USER_AGENT,
-                HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
-            )
-            .send()
+            .send(&target, Method::GET, headers, None)
             .await
             .map_err(|e| format!("OCI anonymous token exchange failed: {e}"))?;
         tracing::debug!(
@@ -1562,7 +1547,7 @@ impl OciAdapter {
             .unwrap_or(60)
             .saturating_sub(15)
             .clamp(15, 240) as i64;
-        let mut guard = self.anon_tokens.lock().await;
+        let mut guard = self.adapter.anon_tokens.lock().await;
         if guard.len() > 512 {
             guard.clear();
         }
@@ -1620,8 +1605,12 @@ impl OciAdapter {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -1660,7 +1649,7 @@ impl OciAdapter {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         send_read_following_redirects(
             self.client_for(route),
             &Method::GET,

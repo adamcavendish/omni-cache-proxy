@@ -1,9 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
@@ -11,17 +8,15 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use super::Upstream;
 use super::git_mirror::Mirror;
-use crate::admin::metrics::ProxyMetrics;
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::GitHubRouteConfig;
-use crate::config::secrets::SigningKeyRing;
 use crate::ingress::GitHubSurface;
-use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
+use crate::transport::{ApprovedTarget, TargetPolicy};
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::github_token::{SealedLfsAction, seal_lfs_action, verify_lfs_action};
 use crate::upstreams::http_cache::{
@@ -33,68 +28,18 @@ const MAX_REDIRECT_HOPS: usize = 6;
 const MAX_LFS_ACTION_TTL_SECS: i64 = 1800;
 
 pub struct GitHubAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, GitHubRouteConfig>,
-    signing_keys: Arc<SigningKeyRing>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
 }
 
 impl GitHubAdapter {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, GitHubRouteConfig>,
-        signing_keys: Arc<SigningKeyRing>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
-            routes,
-            signing_keys,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
-        }))
+    pub(crate) fn new(routes: HashMap<String, GitHubRouteConfig>) -> Result<Self, String> {
+        Ok(Self { routes })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(GitHubAdapter, GitHubRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&GitHubRouteConfig> {
-        self.routes.get(route_id)
-    }
-
-    pub fn public_base_url(&self) -> &str {
-        &self.public_base_url
-    }
-
+impl Upstream<'_, GitHubAdapter> {
     #[allow(clippy::too_many_arguments)]
     pub async fn handle(
         &self,
@@ -105,7 +50,7 @@ impl GitHubAdapter {
         client_headers: &HeaderMap,
         req_body: Bytes,
     ) -> ProxyHttpResponse {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(StatusCode::NOT_FOUND, "unknown GitHub route");
         };
 
@@ -268,7 +213,8 @@ impl GitHubAdapter {
 
         // Git LFS Batch API: `.../<owner>/<repo>.git/info/lfs/objects/batch`
         if *method == Method::POST && remainder.ends_with("/info/lfs/objects/batch") {
-            self.metrics
+            self.ctx
+                .metrics
                 .github_lfs_requests
                 .fetch_add(1, Ordering::Relaxed);
             return self
@@ -283,11 +229,13 @@ impl GitHubAdapter {
         {
             return text_error(StatusCode::METHOD_NOT_ALLOWED, "unsupported Git method");
         }
-        self.metrics
+        self.ctx
+            .metrics
             .github_git_requests
             .fetch_add(1, Ordering::Relaxed);
         if has_client_credentials(client_headers) {
-            self.metrics
+            self.ctx
+                .metrics
                 .github_private_pass_through
                 .fetch_add(1, Ordering::Relaxed);
         }
@@ -305,20 +253,16 @@ impl GitHubAdapter {
         {
             let policy = self.build_target_policy(route, &upstream_url);
             let mirror = Mirror {
-                cache: &self.cache,
-                spool: &self.spool,
-                metrics: &self.metrics,
+                cache: &self.ctx.cache,
+                spool: &self.ctx.spool,
+                metrics: &self.ctx.metrics,
                 policy: &policy,
-                client: if route.allow_private_upstream {
-                    &self.private_client
-                } else {
-                    &self.public_client
-                },
+                client: self.client_for(route),
                 ecosystem: "github",
                 route_id,
                 base: &route.upstream_web_base_url,
                 repo,
-                revision: self.config_revision,
+                revision: self.ctx.config_revision,
                 ttl: route.artifact_retention_ttl_secs,
             };
             let url = &upstream_url;
@@ -328,14 +272,20 @@ impl GitHubAdapter {
                     req_body,
                     query,
                     |headers, body| async move {
-                        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+                        self.ctx
+                            .metrics
+                            .pass_through
+                            .fetch_add(1, Ordering::Relaxed);
                         self.forward_raw_request(route, method, url, &headers, body, true)
                             .await
                     },
                 )
                 .await;
         }
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
         self.forward_raw_request(route, method, &upstream_url, client_headers, req_body, true)
             .await
     }
@@ -351,11 +301,15 @@ impl GitHubAdapter {
     ) -> ProxyHttpResponse {
         let is_anonymous = !has_client_credentials(client_headers);
         if !is_anonymous {
-            self.metrics
+            self.ctx
+                .metrics
                 .github_private_pass_through
                 .fetch_add(1, Ordering::Relaxed);
         }
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
 
         let repo_scope = extract_repo_scope_from_lfs_path(remainder)
             .unwrap_or_else(|| "unknown/unknown".to_owned());
@@ -369,12 +323,19 @@ impl GitHubAdapter {
             query,
         );
 
+        // Git LFS advertises gzip. We must read the JSON before handing actions
+        // to the client, and the shared transport deliberately preserves bytes.
+        let mut batch_headers = client_headers.clone();
+        batch_headers.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
         let upstream_resp = self
             .forward_raw_request(
                 route,
                 &Method::POST,
                 &upstream_url,
-                client_headers,
+                &batch_headers,
                 req_body,
                 true,
             )
@@ -384,104 +345,108 @@ impl GitHubAdapter {
             return upstream_resp;
         }
 
+        let invalid_batch =
+            || text_error(StatusCode::BAD_GATEWAY, "invalid Git LFS batch response");
         let Ok(mut json_val) = serde_json::from_slice::<Value>(&upstream_resp.body) else {
-            return upstream_resp;
+            return invalid_batch();
         };
 
-        let now = self.clock.now_secs();
-        let web_host = Url::parse(&route.upstream_web_base_url)
-            .ok()
-            .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
+        let now = self.ctx.clock.now_secs();
+        let Ok(batch_url) = Url::parse(&upstream_url) else {
+            return invalid_batch();
+        };
+        let client = self.client_for(route);
+        let proxied_batch = client.uses_proxy(&batch_url);
 
-        if let Some(objects) = json_val.get_mut("objects").and_then(|v| v.as_array_mut()) {
-            for obj in objects {
-                // Preserve per-object error entries verbatim (even inside HTTP 200!).
-                if obj.get("error").is_some() {
-                    continue;
+        let Some(objects) = json_val.get_mut("objects").and_then(Value::as_array_mut) else {
+            return invalid_batch();
+        };
+        for obj in objects {
+            // Preserve errors and objects without a download action.
+            if obj.get("error").is_some() || obj.pointer("/actions/download").is_none() {
+                continue;
+            }
+            let (Some(oid), Some(size), Some(download_href)) = (
+                obj.get("oid").and_then(Value::as_str),
+                obj.get("size").and_then(Value::as_u64),
+                obj.pointer("/actions/download/href")
+                    .and_then(Value::as_str),
+            ) else {
+                return invalid_batch();
+            };
+            let Ok(parsed_dl) = Url::parse(download_href) else {
+                return invalid_batch();
+            };
+            let Some(dl_host) = parsed_dl.host_str() else {
+                return invalid_batch();
+            };
+            if oid.len() != 64 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return invalid_batch();
+            }
+            let host_allowed = batch_url.host_str() == Some(dl_host)
+                || route
+                    .allowed_redirect_hosts
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(dl_host));
+            if !host_allowed {
+                // Preserve legacy pass-through on direct routes. Never hand a client a
+                // signed external URL that would circumvent a configured proxy.
+                if proxied_batch || client.uses_proxy(&parsed_dl) {
+                    *obj = serde_json::json!({
+                        "oid": oid, "size": size,
+                        "error": {"code": 403, "message": "Git LFS download host not allowed"}
+                    });
                 }
-                let Some(oid) = obj.get("oid").and_then(|v| v.as_str()).map(str::to_owned) else {
-                    continue;
-                };
-                let Some(size) = obj.get("size").and_then(|v| v.as_u64()) else {
-                    continue;
-                };
-                if oid.len() != 64 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    continue;
-                }
-
-                let Some(download_action) = obj
-                    .get_mut("actions")
-                    .and_then(|a| a.get_mut("download"))
-                    .and_then(|d| d.as_object_mut())
-                else {
-                    continue;
-                };
-                let Some(download_href) = download_action
-                    .get("href")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-                else {
-                    continue;
-                };
-
-                // Ensure the download target host is allowed before sealing an action!
-                let Ok(parsed_dl) = Url::parse(&download_href) else {
-                    continue;
-                };
-                let Some(dl_host) = parsed_dl.host_str() else {
-                    continue;
-                };
-                let host_allowed = web_host
-                    .as_deref()
-                    .is_some_and(|w| w.eq_ignore_ascii_case(dl_host))
-                    || route
-                        .allowed_redirect_hosts
-                        .iter()
-                        .any(|h| h.eq_ignore_ascii_case(dl_host));
-                if !host_allowed {
-                    continue;
-                }
-
-                let mut download_headers = BTreeMap::new();
-                if let Some(hdr_obj) = download_action.get("header").and_then(|v| v.as_object()) {
-                    for (k, v) in hdr_obj {
-                        if let Some(val_str) = v.as_str() {
-                            download_headers.insert(k.clone(), val_str.to_owned());
-                        }
+                continue;
+            }
+            let download_action = &obj["actions"]["download"];
+            let mut download_headers = BTreeMap::new();
+            if let Some(hdr_obj) = download_action.get("header").and_then(|v| v.as_object()) {
+                for (k, v) in hdr_obj {
+                    if let Some(val_str) = v.as_str() {
+                        download_headers.insert(k.clone(), val_str.to_owned());
                     }
                 }
-
-                let expires_in = download_action
-                    .get("expires_in")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(MAX_LFS_ACTION_TTL_SECS)
-                    .clamp(30, MAX_LFS_ACTION_TTL_SECS);
-                let exp = now.saturating_add(expires_in);
-
-                let sealed_payload = SealedLfsAction {
-                    route_id: route_id.to_owned(),
-                    repo_scope: repo_scope.clone(),
-                    oid: oid.to_ascii_lowercase(),
-                    size,
-                    download_href,
-                    download_headers,
-                    is_anonymous,
-                    exp,
-                };
-
-                if let Ok(token) = seal_lfs_action(&self.signing_keys, &sealed_payload) {
-                    let callback_url =
-                        format!("{}/github/{route_id}/lfs-obj/{token}", self.public_base_url);
-                    download_action.insert("href".into(), Value::String(callback_url));
-                    // Remove raw upstream action headers from client-visible JSON;
-                    // they live encrypted inside the sealed token for cross-replica replay.
-                    download_action.remove("header");
-                }
             }
+
+            let expires_in = download_action
+                .get("expires_in")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(MAX_LFS_ACTION_TTL_SECS)
+                .clamp(30, MAX_LFS_ACTION_TTL_SECS);
+            let exp = now.saturating_add(expires_in);
+
+            let sealed_payload = SealedLfsAction {
+                route_id: route_id.to_owned(),
+                repo_scope: repo_scope.clone(),
+                oid: oid.to_ascii_lowercase(),
+                size,
+                download_href: download_href.to_owned(),
+                download_headers,
+                is_anonymous,
+                exp,
+            };
+
+            let Ok(token) = seal_lfs_action(&self.ctx.signing_keys, &sealed_payload) else {
+                return text_error(StatusCode::BAD_GATEWAY, "failed to seal Git LFS action");
+            };
+            let callback_url = format!(
+                "{}/github/{route_id}/lfs-obj/{token}",
+                self.ctx.public_base_url
+            );
+            let Some(download) = obj
+                .pointer_mut("/actions/download")
+                .and_then(Value::as_object_mut)
+            else {
+                return invalid_batch();
+            };
+            download.insert("href".into(), Value::String(callback_url));
+            download.remove("header");
         }
 
-        let rewritten =
-            serde_json::to_vec(&json_val).unwrap_or_else(|_| upstream_resp.body.to_vec());
+        let Ok(rewritten) = serde_json::to_vec(&json_val) else {
+            return invalid_batch();
+        };
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::CONTENT_TYPE,
@@ -513,12 +478,13 @@ impl GitHubAdapter {
         if *method != Method::GET && *method != Method::HEAD {
             return text_error(StatusCode::METHOD_NOT_ALLOWED, "only GET/HEAD supported");
         }
-        self.metrics
+        self.ctx
+            .metrics
             .github_lfs_requests
             .fetch_add(1, Ordering::Relaxed);
 
-        let now = self.clock.now_secs();
-        let action = match verify_lfs_action(&self.signing_keys, token, route_id, now) {
+        let now = self.ctx.clock.now_secs();
+        let action = match verify_lfs_action(&self.ctx.signing_keys, token, route_id, now) {
             Ok(a) => a,
             Err(e) => {
                 return text_error(
@@ -530,10 +496,14 @@ impl GitHubAdapter {
 
         // Private LFS objects NEVER touch shared cache (read or write)!
         if !action.is_anonymous {
-            self.metrics
+            self.ctx
+                .metrics
                 .github_private_pass_through
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
+                .pass_through
+                .fetch_add(1, Ordering::Relaxed);
             let mut action_headers = HeaderMap::new();
             for (k, v) in &action.download_headers {
                 if let (Ok(name), Ok(val)) = (
@@ -573,10 +543,10 @@ impl GitHubAdapter {
             representation: "raw".into(),
         };
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
             if *method == Method::GET
                 && let Some((resp, served)) = try_serve_cached_range(
-                    &self.cache,
+                    &self.ctx.cache,
                     &key,
                     &entry,
                     client_headers,
@@ -587,15 +557,17 @@ impl GitHubAdapter {
                 )
                 .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return resp;
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 let mut resp = build_binary_response(opened.body, "direct-hit-verified", None);
@@ -649,7 +621,8 @@ impl GitHubAdapter {
             };
 
         if actual_sha != action.oid || body_bytes.len() as u64 != action.size {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -658,7 +631,8 @@ impl GitHubAdapter {
             );
         }
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
         let mut cache_label = "origin-pass-through";
@@ -669,11 +643,12 @@ impl GitHubAdapter {
                 headers: vec![("content-type".into(), "application/octet-stream".into())],
                 sha256_hex: actual_sha,
                 content_length: body_bytes.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let validator = extract_validator_summary(&resp_headers);
             if matches!(
-                self.cache
+                self.ctx
+                    .cache
                     .fill_bytes(
                         &key,
                         &meta,
@@ -714,7 +689,8 @@ impl GitHubAdapter {
                 "GitHub REST proxy supports GET and HEAD only",
             );
         }
-        self.metrics
+        self.ctx
+            .metrics
             .github_api_requests
             .fetch_add(1, Ordering::Relaxed);
 
@@ -729,10 +705,14 @@ impl GitHubAdapter {
 
         // Early credential gate: authenticated REST requests NEVER touch shared cache!
         if has_client_credentials(client_headers) {
-            self.metrics
+            self.ctx
+                .metrics
                 .github_private_pass_through
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
+                .pass_through
+                .fetch_add(1, Ordering::Relaxed);
             let mut resp = self
                 .forward_raw_request(
                     route,
@@ -746,7 +726,7 @@ impl GitHubAdapter {
             rewrite_api_link_header(
                 &mut resp.headers,
                 &route.upstream_api_base_url,
-                &format!("{}/github/{route_id}/api", self.public_base_url),
+                &format!("{}/github/{route_id}/api", self.ctx.public_base_url),
             );
             resp.headers.insert(
                 HeaderName::from_static("x-ocp-cache"),
@@ -784,7 +764,7 @@ impl GitHubAdapter {
             representation: format!("accept={accept};ver={api_version}"),
         };
 
-        let cached = match self.cache.lookup(&key).await {
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -836,7 +816,7 @@ impl GitHubAdapter {
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(ref entry) = cached
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
             let mut validator = entry.validator.clone();
             let fresh = extract_validator_summary(&resp_headers);
@@ -847,13 +827,16 @@ impl GitHubAdapter {
                 validator.last_modified = fresh.last_modified;
             }
             let _ = self
+                .ctx
                 .cache
                 .revise_revalidated(&key, entry, validator.clone())
                 .await;
-            self.metrics
+            self.ctx
+                .metrics
                 .revalidated_hits
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
 
@@ -861,7 +844,7 @@ impl GitHubAdapter {
             rewrite_api_link_header(
                 &mut out_headers,
                 &route.upstream_api_base_url,
-                &format!("{}/github/{route_id}/api", self.public_base_url),
+                &format!("{}/github/{route_id}/api", self.ctx.public_base_url),
             );
             out_headers.insert(
                 HeaderName::from_static("x-ocp-cache"),
@@ -890,7 +873,8 @@ impl GitHubAdapter {
             Ok(b) => b,
             Err(e) => return text_error(StatusCode::BAD_GATEWAY, &format!("read error: {e}")),
         };
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body_bytes.len() as u64, Ordering::Relaxed);
 
@@ -898,7 +882,7 @@ impl GitHubAdapter {
         rewrite_api_link_header(
             &mut out_headers,
             &route.upstream_api_base_url,
-            &format!("{}/github/{route_id}/api", self.public_base_url),
+            &format!("{}/github/{route_id}/api", self.ctx.public_base_url),
         );
 
         // Non-200 (401/403/404/429 etc.): return verbatim, never cache, never serve stale!
@@ -918,7 +902,8 @@ impl GitHubAdapter {
             };
         }
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
 
@@ -942,10 +927,11 @@ impl GitHubAdapter {
                 headers: vec![("content-type".into(), content_type)],
                 sha256_hex: hex::encode(Sha256::digest(&body_bytes)),
                 content_length: body_bytes.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if matches!(
-                self.cache
+                self.ctx
+                    .cache
                     .fill_bytes(
                         &key,
                         &meta,
@@ -991,7 +977,8 @@ impl GitHubAdapter {
         if *method != Method::GET && *method != Method::HEAD {
             return text_error(StatusCode::METHOD_NOT_ALLOWED, "only GET/HEAD supported");
         }
-        self.metrics
+        self.ctx
+            .metrics
             .github_raw_requests
             .fetch_add(1, Ordering::Relaxed);
 
@@ -1006,10 +993,14 @@ impl GitHubAdapter {
 
         // Early credential gate: authenticated requests NEVER touch shared cache!
         if has_client_credentials(client_headers) {
-            self.metrics
+            self.ctx
+                .metrics
                 .github_private_pass_through
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
+                .pass_through
+                .fetch_add(1, Ordering::Relaxed);
             let mut resp = self
                 .fetch_following_allowed_redirects_raw(route, method, &upstream_url, client_headers)
                 .await;
@@ -1083,7 +1074,8 @@ impl GitHubAdapter {
         method: &Method,
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
-        self.metrics
+        self.ctx
+            .metrics
             .github_web_requests
             .fetch_add(1, Ordering::Relaxed);
 
@@ -1091,14 +1083,18 @@ impl GitHubAdapter {
         let private = has_client_credentials(client_headers);
         if private || *method == Method::HEAD {
             let marker = if private {
-                self.metrics
+                self.ctx
+                    .metrics
                     .github_private_pass_through
                     .fetch_add(1, Ordering::Relaxed);
                 "private-pass-through"
             } else {
                 "pass-through"
             };
-            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
+                .pass_through
+                .fetch_add(1, Ordering::Relaxed);
             let mut resp = self
                 .fetch_following_allowed_redirects_raw(route, method, upstream_url, client_headers)
                 .await;
@@ -1143,7 +1139,7 @@ impl GitHubAdapter {
                 representation: "raw".into(),
             };
 
-            let cached = match self.cache.lookup(&candidate_key).await {
+            let cached = match self.ctx.cache.lookup(&candidate_key).await {
                 LookupResult::Hit(entry) => Some(entry),
                 LookupResult::Miss | LookupResult::Unavailable(_) => None,
             };
@@ -1241,7 +1237,7 @@ impl GitHubAdapter {
         client_headers: &HeaderMap,
         retention_ttl_secs: i64,
     ) -> ProxyHttpResponse {
-        let cached = match self.cache.lookup(key).await {
+        let cached = match self.ctx.cache.lookup(key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -1295,7 +1291,7 @@ impl GitHubAdapter {
         _route: &GitHubRouteConfig,
         key: &CacheKey,
         cached: Option<crate::cache::ledger::PublishedEntry>,
-        resp: aioduct::Response,
+        resp: crate::transport::UpstreamResponse,
         method: &Method,
         client_headers: &HeaderMap,
         retention_ttl_secs: i64,
@@ -1315,13 +1311,15 @@ impl GitHubAdapter {
                 validator.last_modified = fresh.last_modified;
             }
             let _ = self
+                .ctx
                 .cache
                 .revise_revalidated(key, entry, validator.clone())
                 .await;
 
             // RFC 9110 §13.2.2: Evaluate client preconditions (If-None-Match) BEFORE Range!
             if client_if_none_match_matches(client_headers, validator.etag.as_deref()) {
-                self.metrics
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
                 return build_revalidated_response(
@@ -1336,7 +1334,7 @@ impl GitHubAdapter {
 
             if *method == Method::GET
                 && let Some((resp, served)) = try_serve_cached_range(
-                    &self.cache,
+                    &self.ctx.cache,
                     key,
                     entry,
                     client_headers,
@@ -1347,20 +1345,24 @@ impl GitHubAdapter {
                 )
                 .await
             {
-                self.metrics
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return resp;
             }
 
-            if let OpenResult::Hit(opened) = self.cache.open_full(key, entry).await {
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
 
@@ -1392,7 +1394,8 @@ impl GitHubAdapter {
 
         if status != StatusCode::OK {
             let body = resp.bytes().await.unwrap_or_default();
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_body_bytes
                 .fetch_add(body.len() as u64, Ordering::Relaxed);
             let mut headers = HeaderMap::new();
@@ -1420,7 +1423,8 @@ impl GitHubAdapter {
                 Err(err_resp) => return err_resp,
             };
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
 
@@ -1445,10 +1449,11 @@ impl GitHubAdapter {
                 headers: vec![("content-type".into(), content_type.clone())],
                 sha256_hex: actual_sha,
                 content_length: body_bytes.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if matches!(
-                self.cache
+                self.ctx
+                    .cache
                     .fill_bytes(
                         key,
                         &meta,
@@ -1514,36 +1519,30 @@ impl GitHubAdapter {
         url: &str,
         headers: &HeaderMap,
         body: Bytes,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         let policy = self.build_target_policy(route, url);
         let target = ApprovedTarget::approve(url, &policy)
             .await
             .map_err(|e| format!("GitHub upstream target denied: {e}"))?;
-        let client = if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        };
+        let client = self.client_for(route);
 
-        let mut rb = match *method {
-            Method::GET => client.get(target.url.as_str()),
-            Method::HEAD => client.head(target.url.as_str()),
-            Method::POST => client.post(target.url.as_str()),
-            _ => return Err(format!("unsupported HTTP method {method}")),
+        if !matches!(*method, Method::GET | Method::HEAD | Method::POST) {
+            return Err(format!("unsupported HTTP method {method}"));
         }
-        .map_err(|e| format!("failed to build upstream request: {e}"))?
-        .force_addr(target.peer_addr);
-
+        let mut outbound = HeaderMap::new();
         for (name, val) in headers {
             if is_hop_by_hop_or_host(name) {
                 continue;
             }
-            rb = rb.header(name.clone(), val.clone());
+            outbound.insert(name.clone(), val.clone());
         }
-        if !body.is_empty() {
-            rb = rb.body(body);
-        }
-        rb.send()
+        client
+            .send(
+                &target,
+                method.clone(),
+                outbound,
+                (!body.is_empty()).then_some(body),
+            )
             .await
             .map_err(|e| format!("GitHub upstream request failed: {e}"))
     }
@@ -1555,7 +1554,7 @@ impl GitHubAdapter {
         start_url: &str,
         headers: &HeaderMap,
         allow_auth_on_first_origin: bool,
-    ) -> Result<(aioduct::Response, String), String> {
+    ) -> Result<(crate::transport::UpstreamResponse, String), String> {
         let mut current_url = start_url.to_owned();
         let mut hop_headers = headers.clone();
         hop_headers.remove(http::header::PROXY_AUTHORIZATION);
@@ -1615,7 +1614,8 @@ impl GitHubAdapter {
             Ok(b) => b,
             Err(e) => return text_error(StatusCode::BAD_GATEWAY, &format!("read error: {e}")),
         };
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -1679,7 +1679,8 @@ impl GitHubAdapter {
             Ok(b) => b,
             Err(e) => return text_error(StatusCode::BAD_GATEWAY, &format!("read error: {e}")),
         };
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -1709,11 +1710,11 @@ impl GitHubAdapter {
 
     async fn stream_and_verify_to_spool(
         &self,
-        resp: aioduct::Response,
+        resp: crate::transport::UpstreamResponse,
     ) -> Result<(Bytes, String, HeaderMap, bool), ProxyHttpResponse> {
         let content_len = resp.content_length();
         let resp_headers = resp.headers().clone();
-        let mut spool_writer = match self.spool.begin(content_len) {
+        let mut spool_writer = match self.ctx.spool.begin(content_len) {
             Ok(w) => Some(w),
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -1745,14 +1746,16 @@ impl GitHubAdapter {
             }
         }
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(total_bytes, Ordering::Relaxed);
 
         if let Some(expected_len) = content_len
             && total_bytes != expected_len
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err(text_error(

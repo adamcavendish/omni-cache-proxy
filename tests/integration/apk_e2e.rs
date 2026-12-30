@@ -233,6 +233,7 @@ fn make_apk_replica_config(origin_addr: SocketAddr, spool_dir: &Path, public_bas
             max_index_decompressed_bytes: 16 * 1024 * 1024,
             max_index_entries: 100_000,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
@@ -344,8 +345,8 @@ async fn run_apk_dual_replica_suite(store: Arc<dyn ObjectStore>) {
 
     assert_eq!(origin.index_hits.load(Ordering::SeqCst), 1);
     assert_eq!(origin.pkg_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(replica_b.metrics.snapshot().origin_body_bytes, 0);
-    assert!(replica_b.metrics.snapshot().direct_hits >= 4);
+    assert_eq!(replica_b.state.metrics().snapshot().origin_body_bytes, 0);
+    assert!(replica_b.state.metrics().snapshot().direct_hits >= 4);
 
     // 3. Revalidate window expiry -> 304 Not Modified on APKINDEX.tar.gz.
     clock.advance(Duration::from_secs(65));
@@ -370,13 +371,13 @@ async fn run_apk_dual_replica_suite(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(bad_resp.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(replica_a.metrics.snapshot().integrity_failures, 1);
+    assert_eq!(replica_a.state.metrics().snapshot().integrity_failures, 1);
 
     // 5. Upstream publishes tiny-apk-2.0-r0.apk -> scoped force_refresh_repo picks it up immediately!
     origin.publish_v2().await;
     let refresh_res = replica_a
-        .adapters
-        .apk
+        .state
+        .apk()
         .force_refresh_repo("alpine", "v3.21/main/aarch64")
         .await;
     assert_eq!(refresh_res.outcome, ResourceRefreshOutcome::Updated);

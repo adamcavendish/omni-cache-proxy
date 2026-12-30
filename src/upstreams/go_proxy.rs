@@ -1,24 +1,20 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::GoProxyRouteConfig;
-use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
+use crate::transport::{ApprovedTarget, TargetPolicy};
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, build_not_modified, build_target_policy, find_header, gunzip_bytes,
     maybe_gunzip, send_get_following_redirects, text_error,
@@ -161,72 +157,24 @@ struct MetadataFetchOutcome {
 }
 
 pub struct GoProxyAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, GoProxyRouteConfig>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_metadata: Mutex<HashMap<String, MetadataFlightRx>>,
 }
 
 impl GoProxyAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, GoProxyRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
+    pub(crate) fn new(routes: HashMap<String, GoProxyRouteConfig>) -> Result<Self, String> {
+        Ok(Self {
             routes,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_metadata: Mutex::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(GoProxyAdapter, GoProxyRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&GoProxyRouteConfig> {
-        self.routes.get(route_id)
-    }
-
+impl Upstream<'_, GoProxyAdapter> {
     pub fn goproxy_url(&self, route_id: &str) -> String {
-        format!("{}/go/{route_id}", self.public_base_url)
-    }
-
-    fn client_for(&self, route: &GoProxyRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
+        format!("{}/go/{route_id}", self.ctx.public_base_url)
     }
 
     /// Main HTTP handler for `/go/<route_id>/<remainder>`.
@@ -244,7 +192,7 @@ impl GoProxyAdapter {
             );
         }
 
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(StatusCode::NOT_FOUND, "unknown Go module proxy route");
         };
 
@@ -270,7 +218,8 @@ impl GoProxyAdapter {
 
         let mut resp = match surface {
             GoProxySurface::VersionList { module } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .go_proxy_metadata_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_mutable_metadata(
@@ -286,7 +235,8 @@ impl GoProxyAdapter {
                 .await
             }
             GoProxySurface::Latest { module } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .go_proxy_metadata_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_mutable_metadata(
@@ -302,7 +252,8 @@ impl GoProxyAdapter {
                 .await
             }
             GoProxySurface::VersionInfo { module, version } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .go_proxy_artifact_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_immutable_artifact(
@@ -317,7 +268,8 @@ impl GoProxyAdapter {
                 .await
             }
             GoProxySurface::VersionMod { module, version } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .go_proxy_artifact_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_immutable_artifact(
@@ -332,7 +284,8 @@ impl GoProxyAdapter {
                 .await
             }
             GoProxySurface::VersionZip { module, version } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .go_proxy_artifact_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_immutable_artifact(
@@ -364,7 +317,7 @@ impl GoProxyAdapter {
         route_id: &str,
         module_path: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: module_path.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -461,8 +414,8 @@ impl GoProxyAdapter {
             representation: "raw".into(),
         };
 
-        let now = self.clock.now_secs();
-        let cached = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -475,10 +428,11 @@ impl GoProxyAdapter {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
-            self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             let ct = find_header(&opened.meta.headers, "content-type")
@@ -498,7 +452,7 @@ impl GoProxyAdapter {
         // Singleflight coalescing for concurrent refreshes on the same (route, surface, module).
         let flight_key = format!("{route_id}:{surface}:{module}");
         let (is_leader, mut rx, tx_opt) = {
-            let mut guard = self.in_flight_metadata.lock().await;
+            let mut guard = self.adapter.in_flight_metadata.lock().await;
             if let Some(existing_rx) = guard.get(&flight_key) {
                 (false, existing_rx.clone(), None)
             } else {
@@ -514,7 +468,8 @@ impl GoProxyAdapter {
             return match borrowed {
                 Some(Ok(outcome)) => {
                     if outcome.status == StatusCode::OK {
-                        self.metrics
+                        self.ctx
+                            .metrics
                             .cache_served_bytes
                             .fetch_add(outcome.body.len() as u64, Ordering::Relaxed);
                     }
@@ -548,7 +503,7 @@ impl GoProxyAdapter {
             .await;
 
         {
-            let mut guard = self.in_flight_metadata.lock().await;
+            let mut guard = self.adapter.in_flight_metadata.lock().await;
             guard.remove(&flight_key);
         }
         if let Some(tx) = tx_opt {
@@ -618,13 +573,19 @@ impl GoProxyAdapter {
             }
             validator.upstream_max_age_secs = updated.upstream_max_age_secs;
             validator.upstream_age_secs = updated.upstream_age_secs;
-            let _ = self.cache.revise_revalidated(key, entry, validator).await;
+            let _ = self
+                .ctx
+                .cache
+                .revise_revalidated(key, entry, validator)
+                .await;
 
-            if let OpenResult::Hit(opened) = self.cache.open_full(key, entry).await {
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 let ct = find_header(&opened.meta.headers, "content-type")
@@ -645,10 +606,12 @@ impl GoProxyAdapter {
             .bytes()
             .await
             .map_err(|e| format!("failed reading Go proxy metadata response: {e}"))?;
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
 
@@ -672,7 +635,8 @@ impl GoProxyAdapter {
         }
 
         if validate_json_info && !is_valid_go_info_json(&body) {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err("upstream /@latest payload is not a valid Go .info JSON object".into());
@@ -687,9 +651,10 @@ impl GoProxyAdapter {
                 headers: vec![("content-type".into(), content_type.clone())],
                 sha256_hex: sha,
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let _ = self
+                .ctx
                 .cache
                 .fill_bytes(
                     key,
@@ -732,20 +697,20 @@ impl GoProxyAdapter {
             representation: "raw".into(),
         };
 
-        let now = self.clock.now_secs();
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        let now = self.ctx.clock.now_secs();
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
             let last_modified = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
 
             if validation == ArtifactValidation::ZipMagic
                 && let Some((range_resp, served)) = try_serve_cached_range(
-                    &self.cache,
+                    &self.ctx.cache,
                     &key,
                     &entry,
                     client_headers,
@@ -756,16 +721,18 @@ impl GoProxyAdapter {
                 )
                 .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
 
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 let ct = find_header(&opened.meta.headers, "content-type")
@@ -811,10 +778,12 @@ impl GoProxyAdapter {
 
         if status != StatusCode::OK {
             let body = resp.bytes().await.unwrap_or_default();
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_full_fetches
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_body_bytes
                 .fetch_add(body.len() as u64, Ordering::Relaxed);
             let mut headers = HeaderMap::new();
@@ -842,7 +811,7 @@ impl GoProxyAdapter {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
 
-        let mut spool_writer = match self.spool.begin(declared_len) {
+        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
             Err(SpoolError::ObjectTooLarge { .. })
             | Err(SpoolError::ConcurrentBudgetExhausted { .. }) => {
@@ -855,8 +824,12 @@ impl GoProxyAdapter {
                         );
                     }
                 };
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
+                    .pass_through
+                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 return build_artifact_response(
@@ -915,17 +888,20 @@ impl GoProxyAdapter {
         let actual_len = staged.size();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
         if let Some(expected_len) = declared_len
             && actual_len != expected_len
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -938,7 +914,8 @@ impl GoProxyAdapter {
             match gunzip_bytes(&raw_collected) {
                 Ok(b) => b,
                 Err(msg) => {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return text_error(StatusCode::BAD_GATEWAY, &msg);
@@ -949,7 +926,8 @@ impl GoProxyAdapter {
         };
 
         if let Err(msg) = validate_artifact_payload(validation, &final_bytes) {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(StatusCode::BAD_GATEWAY, &msg);
@@ -972,9 +950,10 @@ impl GoProxyAdapter {
                 headers: vec![("content-type".into(), content_type.clone())],
                 sha256_hex: sha_hex,
                 content_length: final_bytes.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -993,9 +972,9 @@ impl GoProxyAdapter {
 
         // If the client requested a single byte range on a .zip and we just filled it, satisfy it cleanly.
         if validation == ArtifactValidation::ZipMagic
-            && let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1045,7 +1024,10 @@ impl GoProxyAdapter {
 
         // Go sends `/sumdb/<host>/supported` to probe whether the proxy supports forwarding this sumdb.
         if path == "supported" {
-            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
+                .pass_through
+                .fetch_add(1, Ordering::Relaxed);
             let mut headers = HeaderMap::new();
             headers.insert(
                 HeaderName::from_static("x-ocp-cache"),
@@ -1073,19 +1055,16 @@ impl GoProxyAdapter {
             }
         };
 
-        let req = match self.client_for(route).get(target.url.as_str()) {
-            Ok(r) => r.force_addr(target.peer_addr).header(
-                http::header::USER_AGENT,
-                HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
-            ),
-            Err(e) => {
-                return text_error(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("sumdb request build failed: {e}"),
-                );
-            }
-        };
-        let resp = match req.send().await {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
+        );
+        let resp = match self
+            .client_for(route)
+            .send(&target, Method::GET, headers, None)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 return text_error(
@@ -1098,8 +1077,12 @@ impl GoProxyAdapter {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -1142,26 +1125,23 @@ impl GoProxyAdapter {
                 );
             }
         };
-        let mut req = match self.client_for(route).get(target.url.as_str()) {
-            Ok(r) => r.force_addr(target.peer_addr).header(
-                http::header::USER_AGENT,
-                HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
-            ),
-            Err(e) => {
-                return text_error(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("private pass-through request build failed: {e}"),
-                );
-            }
-        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
+        );
         if let Some(auth) = client_headers.get(http::header::AUTHORIZATION) {
-            req = req.header(http::header::AUTHORIZATION, auth.clone());
+            headers.insert(http::header::AUTHORIZATION, auth.clone());
         }
         if let Some(cookie) = client_headers.get(http::header::COOKIE) {
-            req = req.header(http::header::COOKIE, cookie.clone());
+            headers.insert(http::header::COOKIE, cookie.clone());
         }
 
-        let resp = match req.send().await {
+        let resp = match self
+            .client_for(route)
+            .send(&target, Method::GET, headers, None)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 return text_error(
@@ -1174,8 +1154,12 @@ impl GoProxyAdapter {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -1204,7 +1188,7 @@ impl GoProxyAdapter {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,

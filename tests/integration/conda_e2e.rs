@@ -258,6 +258,7 @@ fn make_config(upstream_addr: SocketAddr, spool_dir: &std::path::Path) -> Config
             max_repodata_decompressed_bytes: 16 * 1024 * 1024,
             max_repodata_entries: 100_000,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
@@ -418,7 +419,7 @@ async fn run_conda_scenario(store: Arc<dyn ObjectStore>) {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
 
-    let b_snap = rep_b.metrics.snapshot();
+    let b_snap = rep_b.state.metrics().snapshot();
     assert_eq!(b_snap.origin_full_fetches, 0);
     assert_eq!(b_snap.origin_body_bytes, 0);
     assert_eq!(b_snap.direct_hits, 6);
@@ -433,7 +434,7 @@ async fn run_conda_scenario(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(rep_a.metrics.snapshot().integrity_failures, 1);
+    assert_eq!(rep_a.state.metrics().snapshot().integrity_failures, 1);
 
     // 4. Unlisted package rejected 404 without fetching upstream package bytes.
     let pkg_fetches_before_ghost = upstream.pkg_fetches.load(Ordering::Relaxed);
@@ -490,16 +491,16 @@ async fn run_conda_scenario(store: Arc<dyn ObjectStore>) {
 
     // 7. Scoped subdir refresh: unchanged on 304, then updated after upstream rotates repodata.
     let unchanged = rep_a
-        .adapters
-        .conda
+        .state
+        .conda()
         .force_refresh_subdir("anaconda", "pkgs/main/noarch")
         .await;
     assert_eq!(unchanged.outcome, ResourceRefreshOutcome::Unchanged);
 
     upstream.version_two.store(true, Ordering::Relaxed);
     let updated = rep_a
-        .adapters
-        .conda
+        .state
+        .conda()
         .force_refresh_subdir("anaconda", "pkgs/main/noarch")
         .await;
     assert_eq!(updated.outcome, ResourceRefreshOutcome::Updated);

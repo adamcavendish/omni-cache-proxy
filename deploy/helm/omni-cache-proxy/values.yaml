@@ -72,6 +72,9 @@ secrets:
   hasAdminReadToken: true
   hasAdminRefreshToken: true
   hasAdminScopedTokens: false
+  # Map each basic_auth_env name to a dedicated key in existingSecret.
+  # Example: { OCP_PROXY_CORP: proxy-corp }
+  proxyAuthFiles: {}
 
 # Core Omni Cache Proxy configuration
 config:
@@ -129,6 +132,7 @@ config:
     artifact_retention_ttl_secs = 2592000
     allow_private_upstream = false
 
+    # Add "github-cloud.githubusercontent.com" to allowed_redirect_hosts for GitHub LFS.
     [routes.github.default]
     allowed_redirect_hosts = [
       "objects.githubusercontent.com",

@@ -17,11 +17,11 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::admin::metrics::ProxyMetrics;
 use crate::cache::CacheKey;
 use crate::cache::engine::{FillOutcome, SharedCache};
 use crate::cache::ledger::{ObjectEnvelopeMeta, ValidatorSummary};
 use crate::cache::spool::{SpoolFile, SpoolManager, SpoolWriter};
+use crate::metrics::ProxyMetrics;
 
 const CHUNK: usize = 64 * 1024;
 const MAX_READERS: usize = 64;
@@ -131,7 +131,7 @@ impl Origin {
 }
 
 pub(super) fn verified(
-    upstream: aioduct::Response,
+    upstream: crate::transport::UpstreamResponse,
     expected: Option<String>,
     metrics: Arc<ProxyMetrics>,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {

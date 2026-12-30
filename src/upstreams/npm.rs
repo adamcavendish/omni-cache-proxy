@@ -1,9 +1,7 @@
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use base64::Engine as _;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -11,15 +9,14 @@ use http_body_util::BodyExt;
 use sha2::{Digest, Sha256, Sha512};
 use tokio::sync::watch;
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::NpmRouteConfig;
-use crate::transport::{TargetPolicy, build_upstream_client};
+use crate::transport::TargetPolicy;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, RedirectMode, build_not_modified, build_target_policy,
     cached_archive_head, forwarded_archive_head, maybe_gunzip, send_read_following_redirects,
@@ -318,72 +315,24 @@ fn registry_response_headers(upstream: &HeaderMap, private: bool) -> HeaderMap {
 }
 
 pub struct NpmAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, NpmRouteConfig>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_packuments: PackumentFlights,
 }
 
 impl NpmAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, NpmRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
+    pub(crate) fn new(routes: HashMap<String, NpmRouteConfig>) -> Result<Self, String> {
+        Ok(Self {
             routes,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_packuments: Mutex::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(NpmAdapter, NpmRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&NpmRouteConfig> {
-        self.routes.get(route_id)
-    }
-
+impl Upstream<'_, NpmAdapter> {
     pub fn registry_url(&self, route_id: &str) -> String {
-        format!("{}/npm/{route_id}/", self.public_base_url)
-    }
-
-    fn client_for(&self, route: &NpmRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
+        format!("{}/npm/{route_id}/", self.ctx.public_base_url)
     }
 
     /// Main HTTP handler for `/npm/<route_id>/<remainder>`.
@@ -411,7 +360,7 @@ impl NpmAdapter {
             );
         }
 
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(StatusCode::NOT_FOUND, "unknown npm registry route");
         };
 
@@ -421,9 +370,9 @@ impl NpmAdapter {
         };
 
         let counter = match &surface {
-            NpmSurface::Packument { .. } => &self.metrics.npm_packument_requests,
-            NpmSurface::Tarball { .. } => &self.metrics.npm_tarball_requests,
-            NpmSurface::Attestations { .. } => &self.metrics.npm_attestation_requests,
+            NpmSurface::Packument { .. } => &self.ctx.metrics.npm_packument_requests,
+            NpmSurface::Tarball { .. } => &self.ctx.metrics.npm_tarball_requests,
+            NpmSurface::Attestations { .. } => &self.ctx.metrics.npm_attestation_requests,
         };
         let private = client_headers.contains_key(http::header::AUTHORIZATION)
             || client_headers.contains_key(http::header::COOKIE);
@@ -453,7 +402,7 @@ impl NpmAdapter {
 
     // Only the outer request gets a terminal outcome. Refreshes skip this path.
     fn record_client_response(&self, response: &ProxyHttpResponse) {
-        let metrics = &self.metrics;
+        let metrics = &self.ctx.metrics;
         let outcome = if response.status.is_client_error() || response.status.is_server_error() {
             &metrics.npm_errors
         } else {
@@ -490,7 +439,7 @@ impl NpmAdapter {
         route_id: &str,
         raw_package: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: raw_package.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -567,8 +516,8 @@ impl NpmAdapter {
         force_origin: bool,
     ) -> ProxyHttpResponse {
         let key = packument_cache_key(route_id, package, variant);
-        let now = self.clock.now_secs();
-        let cached = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -581,7 +530,7 @@ impl NpmAdapter {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
             && let Ok((rewritten, downstream_etag)) =
                 self.rewrite_packument(route_id, package, &opened.body)
         {
@@ -597,7 +546,7 @@ impl NpmAdapter {
 
         let flight_key = format!("{route_id}:{}:{package}", variant.representation());
         let (mut rx, leader) = {
-            let mut flights = self.in_flight_packuments.lock().unwrap();
+            let mut flights = self.adapter.in_flight_packuments.lock().unwrap();
             if let Some(existing) = flights.get(&flight_key) {
                 (existing.clone(), None)
             } else {
@@ -606,7 +555,7 @@ impl NpmAdapter {
                 (
                     rx,
                     Some(PackumentLeader {
-                        flights: &self.in_flight_packuments,
+                        flights: &self.adapter.in_flight_packuments,
                         key: flight_key,
                         tx,
                     }),
@@ -680,7 +629,8 @@ impl NpmAdapter {
             }
         }
 
-        self.metrics
+        self.ctx
+            .metrics
             .npm_packument_origin_operations
             .fetch_add(1, Ordering::Relaxed);
         let resp = send_read_following_redirects(
@@ -710,9 +660,13 @@ impl NpmAdapter {
             }
             validator.upstream_max_age_secs = updated.upstream_max_age_secs;
             validator.upstream_age_secs = updated.upstream_age_secs;
-            let _ = self.cache.revise_revalidated(key, entry, validator).await;
+            let _ = self
+                .ctx
+                .cache
+                .revise_revalidated(key, entry, validator)
+                .await;
 
-            if let OpenResult::Hit(opened) = self.cache.open_full(key, entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
                 return Ok(PackumentFetchOutcome::Ready {
                     raw_body: opened.body,
                     last_modified: entry.validator.last_modified.clone(),
@@ -725,7 +679,8 @@ impl NpmAdapter {
             .bytes()
             .await
             .map_err(|e| format!("failed reading npm packument: {e}"))?;
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
 
@@ -742,7 +697,8 @@ impl NpmAdapter {
         let parsed: serde_json::Value = serde_json::from_slice(&decoded)
             .map_err(|e| format!("upstream npm packument is not valid JSON: {e}"))?;
         if !parsed.is_object() {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err("upstream npm packument must be a JSON object".into());
@@ -760,9 +716,10 @@ impl NpmAdapter {
                 )],
                 sha256_hex: sha,
                 content_length: decoded.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             match self
+                .ctx
                 .cache
                 .fill_bytes(
                     key,
@@ -804,8 +761,8 @@ impl NpmAdapter {
         // 1. Try cached Corgi or Full packuments first.
         for variant in [PackumentVariant::Corgi, PackumentVariant::Full] {
             let key = packument_cache_key(route_id, package, variant);
-            if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
-                && let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await
+            if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+                && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
                 && let Ok(spec) = extract_tarball_spec(&opened.body, filename)
             {
                 return Ok(spec);
@@ -861,8 +818,8 @@ impl NpmAdapter {
             representation: "tgz".into(),
         };
 
-        let now = self.clock.now_secs();
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        let now = self.ctx.clock.now_secs();
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
@@ -874,7 +831,7 @@ impl NpmAdapter {
                 return cached_archive_head(&entry, "application/octet-stream");
             }
             if let Some((range_resp, _)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -887,7 +844,7 @@ impl NpmAdapter {
             {
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 return build_tarball_response(etag, last_modified, opened.body, DIRECT_HIT);
             }
         }
@@ -897,7 +854,8 @@ impl NpmAdapter {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let empty = HeaderMap::new();
-        self.metrics
+        self.ctx
+            .metrics
             .npm_tarball_origin_operations
             .fetch_add(1, Ordering::Relaxed);
         let resp = match self
@@ -915,7 +873,8 @@ impl NpmAdapter {
         let resp_headers = resp.headers().clone();
         if status != StatusCode::OK {
             let body = resp.bytes().await.unwrap_or_default();
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_body_bytes
                 .fetch_add(body.len() as u64, Ordering::Relaxed);
             return ProxyHttpResponse {
@@ -930,7 +889,7 @@ impl NpmAdapter {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.spool.begin(declared_len) {
+        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
             Err(SpoolError::ObjectTooLarge { .. })
             | Err(SpoolError::ConcurrentBudgetExhausted { .. }) => {
@@ -943,7 +902,8 @@ impl NpmAdapter {
                         );
                     }
                 };
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 return build_tarball_response(None, None, body, OVERSIZE_PASS_THROUGH);
@@ -996,14 +956,16 @@ impl NpmAdapter {
         let sha256_hex = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
         if let Some(expected_len) = declared_len
             && actual_len != expected_len
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1013,7 +975,8 @@ impl NpmAdapter {
         }
 
         if let Err(msg) = verify_tarball_integrity(&raw_bytes, &spec) {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(StatusCode::BAD_GATEWAY, &msg);
@@ -1034,9 +997,10 @@ impl NpmAdapter {
                 headers: vec![("content-type".into(), "application/octet-stream".into())],
                 sha256_hex,
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -1055,9 +1019,9 @@ impl NpmAdapter {
             PASS_THROUGH
         };
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1092,17 +1056,17 @@ impl NpmAdapter {
         let (upstream_url, counter, policy) = match surface {
             NpmSurface::Packument { package } => (
                 format!("{base}/{}", encode_package_for_upstream(package)),
-                &self.metrics.npm_packument_origin_operations,
+                &self.ctx.metrics.npm_packument_origin_operations,
                 build_tarball_policy(route),
             ),
             NpmSurface::Tarball { package, filename } => (
                 format!("{base}/{package}/-/{filename}"),
-                &self.metrics.npm_tarball_origin_operations,
+                &self.ctx.metrics.npm_tarball_origin_operations,
                 build_tarball_policy(route),
             ),
             NpmSurface::Attestations { package, version } => (
                 format!("{base}/-/npm/v1/attestations/{package}@{version}"),
-                &self.metrics.npm_attestation_origin_operations,
+                &self.ctx.metrics.npm_attestation_origin_operations,
                 build_registry_policy(route),
             ),
         };
@@ -1135,7 +1099,8 @@ impl NpmAdapter {
             Ok(bytes) => bytes,
             Err(_) => return text_error(StatusCode::BAD_GATEWAY, "failed reading npm response"),
         };
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw_body.len() as u64, Ordering::Relaxed);
 
@@ -1180,7 +1145,7 @@ impl NpmAdapter {
                 {
                     let rewritten_url = format!(
                         "{}/npm/{route_id}/tarballs/{package}/-/{filename}",
-                        self.public_base_url
+                        self.ctx.public_base_url
                     );
                     dist.insert("tarball".into(), serde_json::Value::String(rewritten_url));
                 }
@@ -1188,7 +1153,11 @@ impl NpmAdapter {
         }
         let rewritten = Bytes::from(serde_json::to_vec(&val).expect("valid JSON"));
         let sha_hex = hex::encode(Sha256::digest(&rewritten));
-        let downstream_etag = format!("\"ocp-npm-r{}-{}\"", self.config_revision, &sha_hex[..16]);
+        let downstream_etag = format!(
+            "\"ocp-npm-r{}-{}\"",
+            self.ctx.config_revision,
+            &sha_hex[..16]
+        );
         Ok((rewritten, downstream_etag))
     }
 
@@ -1199,7 +1168,7 @@ impl NpmAdapter {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         send_read_following_redirects(
             self.client_for(route),
             method,

@@ -25,14 +25,14 @@ macro_rules! refreshable {
         impl AdminState {
             pub(super) fn refresh_route(&self, ecosystem: &str, id: &str) -> Option<bool> {
                 match ecosystem {
-                    $($name => Some(self.adapters.$field.has_route(id)),)*
+                    $($name => Some(self.replica.$field().has_route(id)),)*
                     _ => None,
                 }
             }
 
             pub(super) async fn refresh_one(&self, ecosystem: &str, id: &str, resource: &str) -> ResourceRefreshResult {
                 match ecosystem {
-                    $($name => self.adapters.$field.$method(id, resource).await,)*
+                    $($name => self.replica.$field().$method(id, resource).await,)*
                     _ => unreachable!("validated at admission"),
                 }
             }
@@ -64,7 +64,7 @@ refreshable! {
 impl AdminState {
     pub(super) fn catalog(&self, scope: &AdminScope) -> Vec<Route> {
         let mut routes = Vec::new();
-        let a = &self.adapters;
+        let a = &self.replica;
         macro_rules! add {
             ($field:ident, $name:expr, $id:ident, $r:ident, $endpoint:expr, $upstream:ident, $ttl:expr, $details:tt) => {
                 for ($id, $r) in &self.config.routes.$field {
@@ -89,7 +89,7 @@ impl AdminState {
                     stringify!($field),
                     $id,
                     $r,
-                    a.$field.$endpoint($id),
+                    a.$field().$endpoint($id),
                     $upstream,
                     Some($r.artifact_retention_ttl_secs),
                     $details
@@ -104,11 +104,11 @@ impl AdminState {
         });
         add!(apt, id, r, rewrite_base_url, upstream_base_url, {
             "is_security_source": r.is_security_source,
-            "keyring_loaded": a.apt.has_loaded_keyring(id),
+            "keyring_loaded": a.apt().has_loaded_keyring(id),
         });
         add!(
             github, "github", id, r,
-            format!("{}/github/{id}/", a.github.public_base_url()),
+            format!("{}/github/{id}/", a.github().public_base_url()),
             upstream_web_base_url, Some(r.artifact_retention_ttl_secs),
             {
                 "allowed_redirect_hosts": r.allowed_redirect_hosts,
@@ -131,7 +131,7 @@ impl AdminState {
         });
         add!(rpm, id, r, repo_base_url, upstream_base_url, {
             "keyring_configured": r.keyring_path.is_some(),
-            "keyring_loaded": a.rpm.has_loaded_keyring(id),
+            "keyring_loaded": a.rpm().has_loaded_keyring(id),
             "max_primary_decompressed_bytes": r.max_primary_decompressed_bytes,
             "max_primary_entries": r.max_primary_entries,
         });
@@ -139,7 +139,7 @@ impl AdminState {
             "max_db_decompressed_bytes": r.max_db_decompressed_bytes,
             "max_db_entries": r.max_db_entries,
         });
-        add!(git, "git", id, r, a.git.git_prefix_url(id), upstream_base_url, None, {
+        add!(git, "git", id, r, a.git().git_prefix_url(id), upstream_base_url, None, {
             "allowed_redirect_hosts": r.allowed_redirect_hosts,
         });
         add!(releases, id, r, release_base_url, upstream_base_url, {
@@ -148,7 +148,7 @@ impl AdminState {
             "require_manifest_match": r.require_manifest_match,
             "allowed_redirect_hosts": r.allowed_redirect_hosts,
             "keyring_configured": r.keyring_path.is_some(),
-            "keyring_loaded": a.releases.has_loaded_keyring(id),
+            "keyring_loaded": a.releases().has_loaded_keyring(id),
         });
         add!(conda, id, r, channel_base_url, upstream_base_url, {
             "max_repodata_decompressed_bytes": r.max_repodata_decompressed_bytes,
@@ -157,7 +157,7 @@ impl AdminState {
         add!(maven, id, r, repo_base_url, upstream_base_url, {
             "require_checksum": r.require_checksum,
             "keyring_configured": r.keyring_path.is_some(),
-            "keyring_loaded": a.maven.has_loaded_keyring(id),
+            "keyring_loaded": a.maven().has_loaded_keyring(id),
         });
         add!(oci, id, r, registry_host_prefix, upstream_base_url, {
             "allowed_auth_hosts": r.allowed_auth_hosts,
@@ -172,13 +172,13 @@ impl AdminState {
         });
         add!(nix, id, r, cache_base_url, upstream_base_url, {
             "trusted_public_keys": r.trusted_public_keys,
-            "trusted_key_names": a.nix.trusted_key_names(id),
+            "trusted_key_names": a.nix().trusted_key_names(id),
             "allowed_redirect_hosts": r.allowed_redirect_hosts,
             "max_narinfo_bytes": r.max_narinfo_bytes,
         });
         add!(
             pub_dart, "pub", id, r,
-            a.pub_dart.hosted_url(id), upstream_base_url, Some(r.artifact_retention_ttl_secs),
+            a.pub_dart().hosted_url(id), upstream_base_url, Some(r.artifact_retention_ttl_secs),
             {
                 "require_sha256": r.require_sha256,
                 "allowed_archive_hosts": r.allowed_archive_hosts,

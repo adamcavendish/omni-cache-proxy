@@ -6,7 +6,7 @@
 
 use std::io::Read;
 
-use aioduct::TokioClient;
+use crate::transport::RouteClient;
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http::header::HeaderName;
@@ -60,14 +60,14 @@ pub fn build_target_policy(
 /// - Sends `extra_headers` ONLY on `hop == 0` so credentials/cookies never leak to cross-host CDNs.
 /// - Optionally injects `default_user_agent` when `User-Agent` is absent.
 pub async fn send_get_following_redirects(
-    client: &TokioClient,
+    client: RouteClient<'_>,
     initial_url: &str,
     policy: &TargetPolicy,
     extra_headers: &HeaderMap,
     max_redirect_hops: usize,
     default_user_agent: Option<&'static str>,
     label: &str,
-) -> Result<aioduct::Response, String> {
+) -> Result<crate::transport::UpstreamResponse, String> {
     send_read_following_redirects(
         client,
         &Method::GET,
@@ -91,13 +91,13 @@ pub(super) enum RedirectMode {
 }
 
 pub(super) async fn send_index_get(
-    client: &TokioClient,
+    client: RouteClient<'_>,
     url: &str,
     allow_private: bool,
     headers: &HeaderMap,
     max_hops: usize,
     label: &str,
-) -> Result<aioduct::Response, String> {
+) -> Result<crate::transport::UpstreamResponse, String> {
     let policy = build_target_policy(url, &[], allow_private)?;
     let response = send_read_following_redirects(
         client,
@@ -128,7 +128,7 @@ pub(super) fn sidecar_url(raw: &str, suffix: &str) -> Result<String, String> {
 /// Keep HEAD on every hop, using the same destination and header rules as GET.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn send_read_following_redirects(
-    client: &TokioClient,
+    client: RouteClient<'_>,
     method: &Method,
     initial_url: &str,
     policy: &TargetPolicy,
@@ -136,7 +136,7 @@ pub(super) async fn send_read_following_redirects(
     max_redirect_hops: usize,
     mode: RedirectMode,
     label: &str,
-) -> Result<aioduct::Response, String> {
+) -> Result<crate::transport::UpstreamResponse, String> {
     let default_user_agent = match mode {
         RedirectMode::FirstHop(ua) => ua,
         _ => Some(DEFAULT_PROXY_USER_AGENT),
@@ -146,17 +146,14 @@ pub(super) async fn send_read_following_redirects(
         let target = ApprovedTarget::approve(&current_url, policy)
             .await
             .map_err(|e| format!("{label} target rejected: {e}"))?;
-        let mut req = match *method {
-            Method::HEAD => client.head(target.url.as_str()),
-            Method::GET => client.get(target.url.as_str()),
-            _ => return Err(format!("unsupported {label} method {method}")),
+        if !matches!(*method, Method::HEAD | Method::GET) {
+            return Err(format!("unsupported {label} method {method}"));
         }
-        .map_err(|e| format!("{label} request build failed: {e}"))?
-        .force_addr(target.peer_addr);
+        let mut headers = HeaderMap::new();
         if let Some(ua) = default_user_agent
             && (hop > 0 || !extra_headers.contains_key(http::header::USER_AGENT))
         {
-            req = req.header(http::header::USER_AGENT, HeaderValue::from_static(ua));
+            headers.insert(http::header::USER_AGENT, HeaderValue::from_static(ua));
         }
         for (name, val) in extra_headers {
             // Never replay credentials, cookies, or conditional validators at a new URL.
@@ -166,11 +163,11 @@ pub(super) async fn send_read_following_redirects(
                 RedirectMode::SameOriginIndex => name == http::header::ACCEPT,
             };
             if hop == 0 || negotiate {
-                req = req.header(name.clone(), val.clone());
+                headers.insert(name.clone(), val.clone());
             }
         }
-        let resp = req
-            .send()
+        let resp = client
+            .send(&target, method.clone(), headers, None)
             .await
             .map_err(|e| format!("{label} upstream request failed: {e}"))?;
         tracing::debug!(
@@ -241,7 +238,9 @@ pub(super) fn cached_archive_head(
 }
 
 /// HEAD reports the upstream representation length but cannot publish a cache entry.
-pub(super) fn forwarded_archive_head(resp: &aioduct::Response) -> ProxyHttpResponse {
+pub(super) fn forwarded_archive_head(
+    resp: &crate::transport::UpstreamResponse,
+) -> ProxyHttpResponse {
     let mut headers = HeaderMap::new();
     for name in [
         http::header::CONTENT_TYPE,

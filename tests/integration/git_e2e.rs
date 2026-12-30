@@ -279,6 +279,7 @@ fn make_git_replica_config(origin_addr: SocketAddr, spool_dir: &Path, public_bas
             revalidate_after_secs: 60,
             metadata_retention_ttl_secs: 3600,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
@@ -363,7 +364,7 @@ async fn run_git_dual_replica_suite(store: Arc<dyn ObjectStore>) {
         "Replica B must make a fresh anonymous visibility check"
     );
     assert_eq!(origin.fetches.load(Ordering::SeqCst), 1);
-    let counts = replica_b.metrics.snapshot();
+    let counts = replica_b.state.metrics().snapshot();
     assert_eq!(counts.git_mirror_hits, 1);
     assert_eq!(counts.git_origin_fetches, 0);
     assert!(counts.git_mirror_pack_bytes > 0);
@@ -405,8 +406,8 @@ async fn run_git_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     assert!(origin.refs_304s.load(Ordering::SeqCst) >= 1);
 
     let refresh_res = replica_a
-        .adapters
-        .git
+        .state
+        .git()
         .force_refresh_repo("tuna", "sample.git")
         .await;
     assert_eq!(refresh_res.outcome, ResourceRefreshOutcome::Unchanged);
@@ -511,6 +512,7 @@ async fn github_partial_mirror_coalesces_checks_visibility_and_expires() {
                 metadata_retention_ttl_secs: 3600,
                 artifact_retention_ttl_secs: 3600,
                 allow_private_upstream: true,
+                proxy: None,
             },
         );
         let store = store.clone();
@@ -563,7 +565,7 @@ async fn github_partial_mirror_coalesces_checks_visibility_and_expires() {
     clone(&c, "three").await.unwrap();
     // An unfiltered negotiation is also possible once all of the tree's blobs are present.
     run_native_git_clone(&url(&c), &root.path().join("four")).await;
-    assert_eq!(c.metrics.snapshot().git_mirror_hits, 3);
+    assert_eq!(c.state.metrics().snapshot().git_mirror_hits, 3);
     assert_eq!(origin.fetches.load(Ordering::SeqCst), 2);
 
     // Send POSTs directly so cached discovery cannot mask the visibility boundary.
@@ -619,6 +621,141 @@ async fn github_partial_mirror_coalesces_checks_visibility_and_expires() {
         send().send().await.unwrap().status(),
         StatusCode::TOO_MANY_REQUESTS
     );
-    assert_eq!(c.metrics.snapshot().git_mirror_hits, 4);
+    assert_eq!(c.state.metrics().snapshot().git_mirror_hits, 4);
     c.abort();
+}
+
+#[tokio::test]
+async fn git_outbound_proxy_covers_discovery_fetch_and_warm_visibility_without_direct_fallback() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    let root = tempfile::tempdir().unwrap();
+    let bare = init_bare_git_repo(root.path());
+    let head = Command::new("git")
+        .current_dir(&bare)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let commit = String::from_utf8(head.stdout).unwrap();
+    let origin = MockGitSmartOrigin::start(bare).await;
+    let addr = origin.addr;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let connects = Arc::new(AtomicUsize::new(0));
+    let count = connects.clone();
+    let reject = Arc::new(AtomicBool::new(false));
+    let fail = reject.clone();
+    let proxy = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let count = count.clone();
+            let fail = fail.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                while !buf.ends_with(b"\r\n\r\n") {
+                    assert!(buf.len() < 8192);
+                    buf.push(socket.read_u8().await.unwrap());
+                }
+                assert!(buf.starts_with(format!("CONNECT {addr} HTTP/1.1\r\n").as_bytes()));
+                count.fetch_add(1, Ordering::SeqCst);
+                if fail.load(Ordering::SeqCst) {
+                    socket.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                    return;
+                }
+                let mut origin = TcpStream::connect(addr).await.unwrap();
+                socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut socket, &mut origin).await;
+            });
+        }
+    });
+    let store: Arc<dyn ObjectStore> = InMemoryObjectStore::new();
+    let clock = Arc::new(MockClock::new(1_740_000_000));
+    let spawn = |id: &str| {
+        let mut cfg = make_git_replica_config(addr, &root.path().join(id), "http://127.0.0.1:1");
+        cfg.proxies.insert(
+            "corp".into(),
+            omni_cache_proxy::config::ProxyConfig {
+                url: format!("http://localhost:{}", endpoint.port()),
+                basic_auth_env: None,
+            },
+        );
+        let mut direct = cfg.routes.git["tuna"].clone();
+        direct.proxy = Some("direct".into());
+        cfg.routes.git.insert("other".into(), direct);
+        cfg.routes.git.get_mut("tuna").unwrap().proxy = Some("corp".into());
+        let store = store.clone();
+        let clock = clock.clone();
+        async move { spawn_replica(&cfg, store, clock, vec![]).await.unwrap() }
+    };
+    let url = |node: &RunningReplica, route: &str| {
+        format!("http://{}/git/{route}/sample.git", node.data_plane_addr)
+    };
+    let a = spawn("a").await;
+    run_native_git_clone(&url(&a, "tuna"), &root.path().join("cold")).await;
+    let cold = a.state.metrics().snapshot();
+    assert!(
+        cold.git_origin_pack_bytes > 0
+            && cold.git_visibility_checks > 0
+            && cold.git_origin_ls_refs > 0
+    );
+    assert!(
+        cold.outbound_proxy_requests >= 4
+            && cold.outbound_proxy_body_bytes == cold.origin_body_bytes
+    );
+    let before = connects.load(Ordering::SeqCst);
+    assert!(before > 0);
+    run_native_git_clone(&url(&a, "other"), &root.path().join("direct")).await;
+    assert_eq!(connects.load(Ordering::SeqCst), before);
+    assert_eq!(
+        a.state.metrics().snapshot().outbound_proxy_requests,
+        cold.outbound_proxy_requests
+    );
+    a.abort();
+    let b = spawn("b").await;
+    run_native_git_clone(&url(&b, "tuna"), &root.path().join("warm")).await;
+    let warm = b.state.metrics().snapshot();
+    assert!(
+        warm.git_mirror_hits > 0
+            && warm.git_visibility_checks > 0
+            && warm.outbound_proxy_requests > 0
+    );
+    assert_eq!(
+        (warm.git_origin_fetches, warm.git_origin_pack_bytes),
+        (0, 0)
+    );
+    b.abort();
+
+    // A fresh pool guarantees the proxy must handle a new CONNECT.
+    reject.store(true, Ordering::SeqCst);
+    let c = spawn("c").await;
+    let before = origin.v2_refs_hits.load(Ordering::SeqCst);
+    let client =
+        build_upstream_client(true, Duration::from_secs(3), Duration::from_secs(5)).unwrap();
+    let response = client
+        .post(&format!("{}/git-upload-pack", url(&c, "tuna")))
+        .unwrap()
+        .header(
+            http::HeaderName::from_static("git-protocol"),
+            HeaderValue::from_static("version=2"),
+        )
+        .header(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-git-upload-pack-request"),
+        )
+        .body(Bytes::from(format!(
+            "0011command=fetch0001000cdeepen 10032want {commit}0009done\n0000"
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let denied = c.state.metrics().snapshot();
+    assert_eq!(denied.git_visibility_checks, 1);
+    assert_eq!((denied.git_mirror_hits, denied.git_origin_fetches), (0, 0));
+    assert_eq!(
+        (denied.outbound_proxy_requests, denied.outbound_proxy_errors),
+        (1, 1)
+    );
+    assert_eq!(origin.v2_refs_hits.load(Ordering::SeqCst), before);
+    c.abort();
+    proxy.abort();
 }

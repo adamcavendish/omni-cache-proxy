@@ -37,6 +37,7 @@ macro_rules! counters {
 
 counters! {
     global {
+        outbound_proxy_requests, outbound_proxy_body_bytes, outbound_proxy_errors, outbound_proxy_timeouts,
         direct_hits, revalidated_hits, origin_full_fetches, pass_through,
         integrity_failures, origin_body_bytes, cache_served_bytes,
         npm_errors, npm_packument_origin_operations, npm_tarball_origin_operations,
@@ -151,6 +152,15 @@ impl ProxyMetrics {
             cas_conflicts,
             quota_rejections,
         );
+        for (name, count) in [
+            ("requests", s.outbound_proxy_requests),
+            ("body_bytes", s.outbound_proxy_body_bytes),
+            ("errors", s.outbound_proxy_errors),
+            ("timeouts", s.outbound_proxy_timeouts),
+        ] {
+            writeln!(out,"# TYPE ocp_outbound_proxy_{name}_total counter\nocp_outbound_proxy_{name}_total {count}")
+                .expect("writing to a String is infallible");
+        }
         for (ecosystem, surface, count) in s.surfaces() {
             writeln!(out, "ocp_ecosystem_requests_total{{ecosystem=\"{ecosystem}\",surface=\"{surface}\"}} {count}")
                 .expect("writing to a String is infallible");
@@ -180,12 +190,15 @@ mod tests {
     #[test]
     fn renders_prometheus_with_all_ecosystems() {
         let m = ProxyMetrics::default();
+        m.outbound_proxy_requests.fetch_add(2, Ordering::Relaxed);
         m.direct_hits.fetch_add(7, Ordering::Relaxed);
         m.conda_package_requests.fetch_add(3, Ordering::Relaxed);
         m.maven_artifact_requests.fetch_add(5, Ordering::Relaxed);
         m.oci_blob_requests.fetch_add(11, Ordering::Relaxed);
 
         let text = m.render_prometheus(2, 1);
+        assert_eq!(m.snapshot().outbound_proxy_requests, 2);
+        assert!(text.contains("ocp_outbound_proxy_requests_total 2\n"));
         assert!(text.contains("ocp_requests_total{outcome=\"direct_hit\"} 7\n"));
         assert!(text.contains("ocp_cache_cas_conflicts_total 2\n"));
         assert!(text.contains("ocp_cache_quota_rejections_total 1\n"));

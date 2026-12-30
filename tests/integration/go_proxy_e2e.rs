@@ -341,6 +341,7 @@ fn make_go_replica_config(origin_addr: SocketAddr, spool_dir: &Path, public_base
             metadata_retention_ttl_secs: 3600,
             artifact_retention_ttl_secs: 86_400,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
@@ -420,8 +421,8 @@ async fn run_go_proxy_dual_replica_suite(store: Arc<dyn ObjectStore>) {
         artifacts_after_a,
         "Replica B must serve v0.1.0 strictly from shared cache with zero origin fetches"
     );
-    assert!(replica_b.metrics.snapshot().direct_hits >= 3);
-    assert_eq!(replica_b.metrics.snapshot().origin_body_bytes, 0);
+    assert!(replica_b.state.metrics().snapshot().direct_hits >= 3);
+    assert_eq!(replica_b.state.metrics().snapshot().origin_body_bytes, 0);
 
     // 3. RFC 9110 single-range 206 + 416 on cached .zip from Replica B (0 origin hits).
     let client =
@@ -487,8 +488,8 @@ async fn run_go_proxy_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     // Publish v0.2.0 upstream and run scoped manual refresh immediately (within fresh window).
     origin.publish_v2().await;
     let refresh_res = replica_a
-        .adapters
-        .go_proxy
+        .state
+        .go_proxy()
         .force_refresh_module("default", "example.com/tinygo")
         .await;
     assert_eq!(refresh_res.outcome, ResourceRefreshOutcome::Updated);
@@ -515,7 +516,7 @@ async fn run_go_proxy_dual_replica_suite(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(bad_info.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(replica_a.metrics.snapshot().integrity_failures, 2);
+    assert_eq!(replica_a.state.metrics().snapshot().integrity_failures, 2);
 
     // 6. Private authenticated request bypasses shared cache completely.
     let priv_resp = client

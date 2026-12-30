@@ -15,11 +15,8 @@
 //!   `private-pass-through` for `Authorization`/`Cookie`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use base64::Engine as _;
 use bytes::Bytes;
 use http::header::HeaderName;
@@ -28,15 +25,14 @@ use http_body_util::BodyExt;
 use ring::signature::{ED25519, UnparsedPublicKey};
 use tokio::sync::{Mutex, watch};
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::NixRouteConfig;
-use crate::transport::{TargetPolicy, build_upstream_client};
+use crate::transport::TargetPolicy;
 use crate::upstreams::Ecosystem;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, build_not_modified, build_target_policy, find_header,
@@ -402,29 +398,13 @@ struct MetaFetchOutcome {
 }
 
 pub struct NixAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, NixRouteConfig>,
     trusted_keys: HashMap<String, Vec<NixTrustedKey>>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_meta: Mutex<HashMap<String, MetaFlightRx>>,
 }
 
 impl NixAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, NixRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
+    pub(crate) fn new(routes: HashMap<String, NixRouteConfig>) -> Result<Self, String> {
         let mut trusted_keys = HashMap::new();
         for (id, cfg) in &routes {
             let mut parsed = Vec::with_capacity(cfg.trusted_public_keys.len());
@@ -436,66 +416,27 @@ impl NixAdapter {
             trusted_keys.insert(id.clone(), parsed);
         }
 
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| format!("failed to build public Nix client: {e}"))?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| format!("failed to build private Nix client: {e}"))?;
-
-        Ok(Arc::new(Self {
-            public_base_url,
-            config_revision,
+        Ok(Self {
             routes,
             trusted_keys,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_meta: Mutex::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn public_base_url(&self) -> &str {
-        &self.public_base_url
-    }
+upstream_routes!(NixAdapter, NixRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&NixRouteConfig> {
-        self.routes.get(route_id)
-    }
-
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
-
+impl Upstream<'_, NixAdapter> {
     pub fn cache_base_url(&self, route_id: &str) -> String {
-        format!(
-            "{}/nix/{route_id}",
-            self.public_base_url.trim_end_matches('/')
-        )
+        format!("{}/nix/{route_id}", self.ctx.public_base_url)
     }
 
     pub fn trusted_key_names(&self, route_id: &str) -> Vec<String> {
-        self.trusted_keys
+        self.adapter
+            .trusted_keys
             .get(route_id)
             .map(|keys| keys.iter().map(|k| k.name.clone()).collect())
             .unwrap_or_default()
-    }
-
-    fn client_for(&self, route: &NixRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
     }
 
     fn policy_for(&self, route: &NixRouteConfig) -> Result<TargetPolicy, String> {
@@ -513,7 +454,7 @@ impl NixAdapter {
         remainder: &str,
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(
                 StatusCode::NOT_FOUND,
                 &format!("unknown Nix route `{route_id}`"),
@@ -536,7 +477,8 @@ impl NixAdapter {
         if client_headers.contains_key(http::header::AUTHORIZATION)
             || client_headers.contains_key(http::header::COOKIE)
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .nix_private_pass_through
                 .fetch_add(1, Ordering::Relaxed);
             let mut resp = self
@@ -555,7 +497,8 @@ impl NixAdapter {
 
         let mut resp = match surface {
             NixSurface::CacheInfo => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .nix_narinfo_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_metadata_surface(
@@ -571,7 +514,8 @@ impl NixAdapter {
                 .await
             }
             NixSurface::NarInfo { store_hash } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .nix_narinfo_requests
                     .fetch_add(1, Ordering::Relaxed);
                 let rel = format!("{store_hash}.narinfo");
@@ -588,7 +532,8 @@ impl NixAdapter {
                 .await
             }
             NixSurface::Realisation { filename } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .nix_narinfo_requests
                     .fetch_add(1, Ordering::Relaxed);
                 let rel = format!("realisations/{filename}");
@@ -605,7 +550,8 @@ impl NixAdapter {
                 .await
             }
             NixSurface::BuildLog { filename } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .nix_nar_requests
                     .fetch_add(1, Ordering::Relaxed);
                 let rel = format!("log/{filename}");
@@ -622,7 +568,8 @@ impl NixAdapter {
                 .await
             }
             NixSurface::NarArchive { filename } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .nix_nar_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_nar_archive(route_id, route, &filename, client_headers)
@@ -643,7 +590,7 @@ impl NixAdapter {
         route_id: &str,
         resource_raw: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: resource_raw.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -806,8 +753,12 @@ impl NixAdapter {
                 );
             }
         };
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -843,14 +794,14 @@ impl NixAdapter {
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
         let key = nix_cache_key(route_id, surface_name, rel_path);
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         let force_revalidate = client_headers
             .get(http::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -861,15 +812,16 @@ impl NixAdapter {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_simple_response(&ct, opened.body, etag, last_mod, "direct-hit");
@@ -923,7 +875,7 @@ impl NixAdapter {
     ) -> Result<MetaFetchOutcome, String> {
         let flight_key = format!("{route_id}:{surface_name}:{rel_path}:{force_revalidate}");
         let (tx, is_leader) = {
-            let mut guard = self.in_flight_meta.lock().await;
+            let mut guard = self.adapter.in_flight_meta.lock().await;
             if let Some(existing) = guard.get(&flight_key) {
                 let mut rx = existing.clone();
                 drop(guard);
@@ -956,7 +908,7 @@ impl NixAdapter {
             .await;
 
         if is_leader {
-            let mut guard = self.in_flight_meta.lock().await;
+            let mut guard = self.adapter.in_flight_meta.lock().await;
             guard.remove(&flight_key);
             let _ = tx.send(Some(result.clone()));
         }
@@ -976,7 +928,7 @@ impl NixAdapter {
         force_revalidate: bool,
     ) -> Result<MetaFetchOutcome, String> {
         let key = nix_cache_key(route_id, surface_name, rel_path);
-        let prev_entry = match self.cache.lookup(&key).await {
+        let prev_entry = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(e) => Some(e),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -987,9 +939,9 @@ impl NixAdapter {
                 e,
                 route.revalidate_after_secs,
                 &HeaderMap::new(),
-                self.clock.now_secs(),
+                self.ctx.clock.now_secs(),
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, e).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, e).await
         {
             let ct = find_header(&opened.meta.headers, "content-type")
                 .unwrap_or(default_ct)
@@ -1044,17 +996,20 @@ impl NixAdapter {
         {
             let merged_validator = merge_revalidated_validator(&prev.validator, &resp_headers);
             let _ = self
+                .ctx
                 .cache
                 .revise_revalidated(&key, &prev, merged_validator.clone())
                 .await;
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &prev).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &prev).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
-                self.metrics
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return Ok(MetaFetchOutcome {
@@ -1084,7 +1039,8 @@ impl NixAdapter {
             .await
             .map_err(|e| format!("failed to read Nix metadata body: {e}"))?;
         if raw.len() > max_bytes {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err(format!(
@@ -1096,26 +1052,31 @@ impl NixAdapter {
 
         if verify_narinfo {
             let parsed = parse_narinfo(&raw, max_bytes).inspect_err(|_| {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
             })?;
             let keys = self
+                .adapter
                 .trusted_keys
                 .get(route_id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             parsed.verify_any_signature(keys).inspect_err(|_| {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
             })?;
         }
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw.len() as u64, Ordering::Relaxed);
 
@@ -1139,9 +1100,10 @@ impl NixAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 content_length: raw.len() as u64,
                 sha256_hex: sha256_hex(&raw),
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(&key, &meta, &raw, validator.clone(), ttl as i64)
                 .await
@@ -1175,15 +1137,15 @@ impl NixAdapter {
         let key = nix_cache_key(route_id, "nar", &rel_path);
         let default_ct = "application/x-nix-nar";
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
             if let Some((range_resp, served)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1194,18 +1156,20 @@ impl NixAdapter {
             )
             .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_simple_response(&ct, opened.body, etag, last_mod, "direct-hit");
@@ -1214,7 +1178,8 @@ impl NixAdapter {
 
         let expected_sha256 = extract_expected_nar_sha256(filename);
         if expected_sha256.is_none() {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1261,7 +1226,7 @@ impl NixAdapter {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
-        let mut spool_writer = match self.spool.begin(content_len_hint) {
+        let mut spool_writer = match self.ctx.spool.begin(content_len_hint) {
             Ok(w) => w,
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -1275,16 +1240,19 @@ impl NixAdapter {
                         );
                     }
                 };
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_full_fetches
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 if let Some(ref expected) = expected_sha256
                     && sha256_hex(&body) != *expected
                 {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return text_error(
@@ -1292,7 +1260,10 @@ impl NixAdapter {
                         "oversize Nix NAR failed content-addressed SHA-256 verification",
                     );
                 }
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
+                    .pass_through
+                    .fetch_add(1, Ordering::Relaxed);
                 return build_simple_response(
                     default_ct,
                     body,
@@ -1349,17 +1320,20 @@ impl NixAdapter {
         let actual_sha256 = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
         if let Some(ref expected) = expected_sha256
             && actual_sha256 != *expected
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1384,9 +1358,10 @@ impl NixAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 content_length: body.len() as u64,
                 sha256_hex: actual_sha256,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,

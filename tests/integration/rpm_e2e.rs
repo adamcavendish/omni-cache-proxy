@@ -293,6 +293,7 @@ fn make_rpm_replica_config(
             max_primary_decompressed_bytes: 16 * 1024 * 1024,
             max_primary_entries: 100_000,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
@@ -331,8 +332,8 @@ async fn run_rpm_dual_replica_suite(store: Arc<dyn ObjectStore>) {
             .await
             .unwrap();
 
-    assert!(replica_a.adapters.rpm.has_loaded_keyring("elrepo"));
-    assert!(replica_b.adapters.rpm.has_loaded_keyring("elrepo"));
+    assert!(replica_a.state.rpm().has_loaded_keyring("elrepo"));
+    assert!(replica_b.state.rpm().has_loaded_keyring("elrepo"));
 
     let base_a = format!(
         "http://{}/rpm/elrepo/elrepo/el9/x86_64",
@@ -413,7 +414,7 @@ async fn run_rpm_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     assert_eq!(origin.repomd_hits.load(Ordering::SeqCst), 1);
     assert_eq!(origin.repodata_hits.load(Ordering::SeqCst), 1);
     assert_eq!(origin.rpm_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(replica_b.metrics.snapshot().origin_body_bytes, 0);
+    assert_eq!(replica_b.state.metrics().snapshot().origin_body_bytes, 0);
 
     // 3. Tampered RPM fails primary.xml SHA-256 verification with 502 and increments integrity_failures.
     let bad_resp = client
@@ -423,7 +424,7 @@ async fn run_rpm_dual_replica_suite(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(bad_resp.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(replica_a.metrics.snapshot().integrity_failures, 1);
+    assert_eq!(replica_a.state.metrics().snapshot().integrity_failures, 1);
 
     // 4. Revalidate window expiry -> 304 Not Modified on repomd.xml.
     clock.advance(Duration::from_secs(65));
@@ -443,8 +444,8 @@ async fn run_rpm_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     // 5. Upstream publishes signed v2 repomd + tiny-2.0 -> scoped force_refresh picks up v2 immediately!
     origin.publish_v2().await;
     let refresh_res = replica_a
-        .adapters
-        .rpm
+        .state
+        .rpm()
         .force_refresh_repo("elrepo", "elrepo/el9/x86_64")
         .await;
     assert_eq!(refresh_res.outcome, ResourceRefreshOutcome::Updated);

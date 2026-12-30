@@ -146,6 +146,10 @@ populating the shared cache. The proxy does not decrypt
 
 ## Deploy
 
+If a replica needs a proxy to reach GitHub or another upstream, configure an
+[outbound CONNECT proxy](docs/PRODUCTION_RUNBOOK.md#outbound-proxies) for a
+route, a set of domains or all upstreams. Connections default to direct.
+
 The [Linux release](https://github.com/adamcavendish/omni-cache-proxy/releases/tag/0.1.2)
 includes x86-64 and ARM64 binaries, a shell installer and a Helm chart.
 The matching image is `ghcr.io/adamcavendish/omni-cache-proxy:0.1.2`.
