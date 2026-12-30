@@ -151,9 +151,24 @@ An egress-only change leaves cache keys, `config_revision` and
     curl -fsS -X POST http://127.0.0.1:9090/admin/api/gc \
       -H "OCP-Authorization: $OCP_GC_TOKEN"
     ```
-- **Changing `shard_count` or Sharding Layout (`storage_epoch` Bump):**
-  - Never change `storage.shard_count` in place under the same `storage_epoch`; shard hash routing would diverge between replicas.
-  - Increment `storage_epoch` by `+1` in `config.toml` together with the new `shard_count`, roll out all replicas, and optionally delete objects under the old `epoch/<old>/` S3 prefix once all pods run the new epoch.
+
+### Changing the shard layout
+
+Keep the shard count, per-shard limits and epoch consistent across replicas
+sharing a bucket. The [ledger key](../src/cache/engine.rs) for shard zero
+is `shards/s0000/ledger.json` across epochs. The [stored ledger](../src/cache/ledger.rs)
+contains the epoch and limits. Changing only `storage_epoch` makes existing
+ledgers unreadable. Changing the shard count can send the same key to a
+different shard.
+
+For a new layout, plan a cold cache and allow for the extra origin traffic.
+
+1. Prepare a separate empty, non-versioned bucket. Configure the new replicas
+   with that bucket, a new `storage_epoch` and the intended layout.
+2. Check `cache_status` is `ok` on each replica's `/readyz` response. Verify
+   a cold fill and a cross-replica hit before shifting client traffic.
+3. Drain the old replicas. Keep the old bucket and matching configuration
+   together for rollback. Each bucket has its own capacity budget.
 
 ## 5. Alert Response Playbook
 
@@ -161,6 +176,6 @@ An egress-only change leaves cache keys, `config_revision` and
 | --- | --- | --- |
 | `OcpReplicaDown` | Process crash, OOMKill, or network partition | Check `kubectl logs` / `kubectl describe pod`; verify `spool.sizeLimit` and `resources.limits.memory` accommodate `max_concurrent_fill_bytes`. |
 | `OcpIntegrityFailureDetected` | Upstream mirror served corrupted/truncated file, mismatched digest, or invalid OpenPGP/Ed25519 signature | Inspect structured JSON logs (`integrity`) for route & resource; confirm upstream health or switch mirror URL. Corrupted bytes were rejected before publishing to S3. |
-| `OcpShardQuotaRejections` | Shard cap reached or quarantined unknown-outcome tickets occupying quota | Trigger `POST /admin/api/gc`, verify RustFS latency and non-versioned bucket setting, or increase `max_bytes_per_shard` / bump `storage_epoch` with higher `shard_count`. |
-| `OcpShardCasConflictsHigh` | Heavy concurrent write contention on too few shards | Increase `storage.shard_count` via a planned `storage_epoch` increment. |
+| `OcpShardQuotaRejections` | Shard cap reached or quarantined tickets occupying quota | Check RustFS latency, bucket versioning and charge categories. Run GC for eligible objects. Quarantined bytes remain charged. For more capacity, plan a [new layout](#changing-the-shard-layout). |
+| `OcpShardCasConflictsHigh` | Concurrent writes to the same shards | Check which keys contend. If writes span many keys, consider [a new layout with more shards](#changing-the-shard-layout). |
 | `OcpLowCacheHitRatio` | RustFS degraded (`/readyz` `cache_status: degraded`), short retention TTLs, or cache-busting client queries | Check `/readyz` and the readable shard count in **Operations**. Verify RustFS health and `artifact_retention_ttl_secs`. |
