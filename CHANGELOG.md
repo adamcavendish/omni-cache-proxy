@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.1.3
+
+### Upgrading from 0.1.2
+
+- Upgrade all replicas with the current configuration before adding
+  `proxies`, `transport` or a route's `proxy` setting. Remove these
+  settings before rolling back. Keep the existing bucket and
+  `storage_epoch`. Changing only the outbound proxy leaves cache keys
+  and `config_revision` unchanged.
+- Before enabling a proxy, verify that each replica can resolve the
+  upstream names and that the proxy accepts IP addresses in CONNECT
+  requests. Omni uses the original hostname for TLS verification.
+  For Basic authentication, use an HTTPS proxy and mount a separate
+  credential file for each proxy.
+
+### Changes
+
+- All 20 route types can send upstream requests through HTTP or HTTPS
+  CONNECT proxies. A route setting takes precedence over domain rules
+  and the default. Existing configurations connect directly. If a
+  selected proxy fails, Omni never retries the request directly.
+- If a Git client disconnects during `info/refs`, later requests for
+  the same repository on that replica can reach the origin again.
+  Clients already waiting on the cancelled request may receive one 502.
+- Omni distinguishes missing objects from failed reads and keeps
+  incomplete downloads out of the cache. If a storage write loses its
+  reply, Omni retains the quota charge while the outcome is uncertain.
+- Garbage collection reports partial failures in `failed_shards` even
+  when the HTTP response is 200. Failed deletions stay charged until
+  a later sweep confirms removal.
+
 ## 0.1.2
 
 ### Upgrading from 0.1.1

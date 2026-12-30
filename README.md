@@ -28,7 +28,7 @@ on separate ports.
 ## Quickstart
 
 The [local stack](deploy/compose/README.md) runs two proxy replicas and
-RustFS on loopback using the `0.1.2` image and demo credentials.
+RustFS on loopback using the `0.1.3` image and demo credentials.
 Run these commands from the repository root with a version of Docker
 Compose that supports `--wait` and curl 7.71 or later. The probe retries
 while RustFS starts.
@@ -150,9 +150,9 @@ If a replica needs a proxy to reach GitHub or another upstream, configure an
 [outbound CONNECT proxy](docs/PRODUCTION_RUNBOOK.md#outbound-proxies) for a
 route, a set of domains or all upstreams. Connections default to direct.
 
-The [Linux release](https://github.com/adamcavendish/omni-cache-proxy/releases/tag/0.1.2)
+The [Linux release](https://github.com/adamcavendish/omni-cache-proxy/releases/tag/0.1.3)
 includes x86-64 and ARM64 binaries, a shell installer and a Helm chart.
-The matching image is `ghcr.io/adamcavendish/omni-cache-proxy:0.1.2`.
+The matching image is `ghcr.io/adamcavendish/omni-cache-proxy:0.1.3`.
 See the [upgrade notes](CHANGELOG.md) and the [installation guide](docs/DEVELOPMENT.md).
 
 Before deploying, set `public_base_url` to the address clients can reach,
