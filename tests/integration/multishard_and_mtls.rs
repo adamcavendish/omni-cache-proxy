@@ -14,7 +14,7 @@ use tokio_rustls::TlsConnector;
 use omni_cache_proxy::cache::CacheKey;
 use omni_cache_proxy::cache::backend::{InMemoryObjectStore, ObjectStore, RustFsObjectStore};
 use omni_cache_proxy::cache::clock::MockClock;
-use omni_cache_proxy::cache::engine::{FillOutcome, LookupResult, SharedCache, SharedCacheConfig};
+use omni_cache_proxy::cache::engine::{FillOutcome, SharedCache, SharedCacheConfig};
 use omni_cache_proxy::cache::ledger::{
     ObjectEnvelopeMeta, ValidatorSummary, encode_object_envelope,
 };
@@ -122,10 +122,7 @@ async fn run_multishard_quota_scenario(store: Arc<dyn ObjectStore>) {
 
     // Most recently written key must be readable from the opposite replica.
     let last_key = sample_key(23);
-    assert!(matches!(
-        replica_a.lookup(&last_key).await,
-        LookupResult::Hit(_)
-    ));
+    assert!(matches!(replica_a.lookup(&last_key).await, Ok(Some(_))));
 }
 
 #[tokio::test]

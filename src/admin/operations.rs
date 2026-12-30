@@ -9,10 +9,8 @@ use axum::{
 };
 use serde::Deserialize;
 
-use super::{
-    AdminState, Principal, error,
-    refresh::{AdmissionError, RefreshRequest},
-};
+use super::{AdminState, Principal, error, refresh::RefreshRequest};
+use crate::OmniCacheProxyError;
 
 #[derive(Deserialize)]
 pub(super) struct RefreshQuery {
@@ -65,16 +63,22 @@ pub(super) async fn submit(
         .admit(state.replica.cache().clock(), &req, key)
         .await
     {
-        Err(AdmissionError::Busy) => {
+        Err(e) if matches!(e.root(), OmniCacheProxyError::RefreshBusy) => {
             return error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many active refresh jobs",
             );
         }
-        Err(AdmissionError::Conflict) => {
+        Err(e) if matches!(e.root(), OmniCacheProxyError::RefreshConflict) => {
             return error(
                 StatusCode::CONFLICT,
                 "idempotency key used with a different request",
+            );
+        }
+        Err(_) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "refresh admission failed",
             );
         }
         Ok(job) => job,

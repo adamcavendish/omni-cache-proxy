@@ -6,16 +6,16 @@ use base64::Engine as _;
 use bytes::Bytes;
 use flate2::bufread::{GzDecoder, MultiGzDecoder};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::ApkRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
@@ -45,22 +45,22 @@ pub enum ApkSurface {
 }
 
 /// Parses a path remainder under `/apk/<route_id>/` into a typed Alpine APK surface.
-pub fn parse_apk_path(remainder: &str) -> Result<ApkSurface, String> {
+pub fn parse_apk_path(remainder: &str) -> Result<ApkSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty Alpine APK path".into());
+        return Err(OmniCacheProxyError::InvalidPath("APK"));
     }
     if trimmed.contains('\\')
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
-        return Err("invalid characters in Alpine APK path".into());
+        return Err(OmniCacheProxyError::InvalidPath("APK"));
     }
 
     let (repo_prefix, leaf) = trimmed
         .rsplit_once('/')
-        .ok_or_else(|| "Alpine APK path must include <branch>/<repo>/<arch>/<file>".to_owned())?;
+        .ok_or(OmniCacheProxyError::InvalidPath("APK"))?;
     validate_repo_prefix(repo_prefix)?;
 
     if leaf == "APKINDEX.tar.gz" {
@@ -76,15 +76,13 @@ pub fn parse_apk_path(remainder: &str) -> Result<ApkSurface, String> {
         });
     }
 
-    Err(format!("unsupported Alpine APK file `{leaf}`"))
+    Err(OmniCacheProxyError::InvalidPath("APK"))
 }
 
-fn validate_repo_prefix(prefix: &str) -> Result<(), String> {
+fn validate_repo_prefix(prefix: &str) -> Result<(), OmniCacheProxyError> {
     let segs: Vec<&str> = prefix.split('/').collect();
     if segs.len() < 2 || segs.len() > 5 {
-        return Err(format!(
-            "Alpine APK repo prefix `{prefix}` must have 2..=5 path segments"
-        ));
+        return Err(OmniCacheProxyError::InvalidPath("APK"));
     }
     for seg in segs {
         if seg.is_empty()
@@ -94,7 +92,7 @@ fn validate_repo_prefix(prefix: &str) -> Result<(), String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
         {
-            return Err(format!("invalid Alpine APK repo segment `{seg}`"));
+            return Err(OmniCacheProxyError::InvalidPath("APK"));
         }
     }
     Ok(())
@@ -113,24 +111,25 @@ pub fn parse_apkindex_tar_gz(
     raw_tar_gz: &[u8],
     max_decompressed_bytes: u64,
     max_entries: u64,
-) -> Result<HashMap<String, ApkPackageSpec>, String> {
+) -> Result<HashMap<String, ApkPackageSpec>, OmniCacheProxyError> {
     let decoder = MultiGzDecoder::new(Cursor::new(raw_tar_gz));
     let mut limited = decoder.take(max_decompressed_bytes.saturating_add(1));
     let mut tar_bytes = Vec::new();
     limited
         .read_to_end(&mut tar_bytes)
-        .map_err(|e| format!("failed decompressing APKINDEX.tar.gz: {e}"))?;
+        .map_err(|e| OmniCacheProxyError::decode("gzip", e))?;
 
     if tar_bytes.len() as u64 > max_decompressed_bytes {
-        return Err(format!(
-            "APKINDEX.tar.gz decompressed size exceeds limit ({max_decompressed_bytes} bytes)"
-        ));
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "APKINDEX",
+            limit: max_decompressed_bytes,
+        });
     }
 
     let apkindex_text = extract_tar_member(&tar_bytes, "APKINDEX")
-        .ok_or_else(|| "APKINDEX.tar.gz does not contain an `APKINDEX` member".to_owned())?;
+        .ok_or(OmniCacheProxyError::MissingEntry("APKINDEX"))?;
     let text = std::str::from_utf8(apkindex_text)
-        .map_err(|e| format!("APKINDEX member is not valid UTF-8: {e}"))?;
+        .map_err(|_| OmniCacheProxyError::InvalidUtf8("APKINDEX"))?;
 
     parse_apkindex_text(text, max_entries)
 }
@@ -138,7 +137,7 @@ pub fn parse_apkindex_tar_gz(
 fn parse_apkindex_text(
     text: &str,
     max_entries: u64,
-) -> Result<HashMap<String, ApkPackageSpec>, String> {
+) -> Result<HashMap<String, ApkPackageSpec>, OmniCacheProxyError> {
     let mut map = HashMap::new();
     let mut pkg_name: Option<&str> = None;
     let mut pkg_ver: Option<&str> = None;
@@ -150,12 +149,13 @@ fn parse_apkindex_text(
                  ver: &mut Option<&str>,
                  size: &mut Option<u64>,
                  cksum: &mut Option<&str>|
-     -> Result<(), String> {
+     -> Result<(), OmniCacheProxyError> {
         if let (Some(p), Some(v), Some(s), Some(c)) = (*name, *ver, *size, *cksum) {
             if map.len() as u64 >= max_entries {
-                return Err(format!(
-                    "APKINDEX exceeds max_index_entries ({max_entries})"
-                ));
+                return Err(OmniCacheProxyError::EntryLimit {
+                    resource: "APKINDEX",
+                    limit: max_entries,
+                });
             }
             let digest_tag = hex::encode(Sha256::digest(c.as_bytes()))[..16].to_owned();
             map.insert(
@@ -204,7 +204,7 @@ fn parse_apkindex_text(
     )?;
 
     if map.is_empty() {
-        return Err("APKINDEX contained zero valid package entries".into());
+        return Err(OmniCacheProxyError::InvalidMetadata("APKINDEX"));
     }
     Ok(map)
 }
@@ -265,43 +265,44 @@ fn parse_tar_octal(slice: &[u8]) -> Option<usize> {
 
 /// Verifies an Alpine `.apk` v2 package against its `APKINDEX` entry (`S:` exact size and
 /// `C: Q1<base64(sha1)>` of the compressed control gzip stream containing `.PKGINFO`).
-pub fn verify_apk_package(apk_bytes: &[u8], spec: &ApkPackageSpec) -> Result<(), String> {
+pub fn verify_apk_package(
+    apk_bytes: &[u8],
+    spec: &ApkPackageSpec,
+) -> Result<(), OmniCacheProxyError> {
     if apk_bytes.len() as u64 != spec.size {
-        return Err(format!(
-            "APK size mismatch: got {} bytes, expected {} bytes",
-            apk_bytes.len(),
-            spec.size
-        ));
+        return Err(OmniCacheProxyError::LengthMismatch {
+            resource: "APK",
+            actual: apk_bytes.len() as u64,
+            expected: spec.size,
+        });
     }
 
     let expected_sha1_b64 = spec
         .checksum_c
         .strip_prefix("Q1")
-        .ok_or_else(|| format!("unsupported Alpine checksum format `{}`", spec.checksum_c))?;
+        .ok_or(OmniCacheProxyError::InvalidDigest("APK Q1"))?;
     let expected_sha1 = base64::engine::general_purpose::STANDARD
         .decode(expected_sha1_b64)
-        .map_err(|e| format!("invalid base64 in APKINDEX C: field: {e}"))?;
+        .map_err(|_| OmniCacheProxyError::InvalidEncoding("base64"))?;
     if expected_sha1.len() != 20 {
-        return Err("APKINDEX Q1 checksum did not decode to 20-byte SHA-1".into());
+        return Err(OmniCacheProxyError::InvalidDigest("APK Q1"));
     }
 
     // Read stream 0 (either `.SIGN.*` for signed APK or `.PKGINFO` for unsigned APK).
     let (stream0_end, stream0_tar) = read_single_gzip_member(apk_bytes, 0)?;
     let stream0_first = first_tar_member_name(&stream0_tar)
-        .ok_or_else(|| "APK first gzip stream contained no tar header".to_owned())?;
+        .ok_or(OmniCacheProxyError::MissingEntry("APK tar header"))?;
 
     let (control_slice, data_start) = if stream0_first.starts_with(".SIGN.") {
         let (stream1_end, stream1_tar) = read_single_gzip_member(apk_bytes, stream0_end)?;
         if extract_tar_member(&stream1_tar, ".PKGINFO").is_none() {
-            return Err("signed APK control stream missing `.PKGINFO`".into());
+            return Err(OmniCacheProxyError::MissingEntry(".PKGINFO"));
         }
         (&apk_bytes[stream0_end..stream1_end], stream1_end)
     } else if extract_tar_member(&stream0_tar, ".PKGINFO").is_some() {
         (&apk_bytes[..stream0_end], stream0_end)
     } else {
-        return Err(format!(
-            "APK first stream unexpected member `{stream0_first}`"
-        ));
+        return Err(OmniCacheProxyError::InvalidEncoding("APK stream"));
     };
 
     // Ensure the trailing data gzip stream exists and starts with valid gzip magic (1f 8b).
@@ -309,12 +310,12 @@ pub fn verify_apk_package(apk_bytes: &[u8], spec: &ApkPackageSpec) -> Result<(),
         || apk_bytes[data_start] != 0x1f
         || apk_bytes[data_start + 1] != 0x8b
     {
-        return Err("APK missing valid data gzip stream header".into());
+        return Err(OmniCacheProxyError::InvalidEncoding("APK stream"));
     }
 
     let actual_sha1 = sha1_digest(control_slice);
     if actual_sha1.as_slice() != expected_sha1.as_slice() {
-        return Err("APK control stream failed Q1 SHA-1 integrity verification".into());
+        return Err(OmniCacheProxyError::Integrity("APK Q1"));
     }
 
     Ok(())
@@ -322,9 +323,12 @@ pub fn verify_apk_package(apk_bytes: &[u8], spec: &ApkPackageSpec) -> Result<(),
 
 /// Decompresses exactly one gzip member starting at `offset` in `buf`, returning
 /// `(next_offset, decompressed_bytes)` with a strict memory cap.
-fn read_single_gzip_member(buf: &[u8], offset: usize) -> Result<(usize, Vec<u8>), String> {
+fn read_single_gzip_member(
+    buf: &[u8],
+    offset: usize,
+) -> Result<(usize, Vec<u8>), OmniCacheProxyError> {
     if offset + 2 > buf.len() || buf[offset] != 0x1f || buf[offset + 1] != 0x8b {
-        return Err(format!("missing gzip header at offset {offset}"));
+        return Err(OmniCacheProxyError::InvalidEncoding("APK stream"));
     }
     let cursor = Cursor::new(&buf[offset..]);
     let mut decoder = GzDecoder::new(cursor);
@@ -333,18 +337,21 @@ fn read_single_gzip_member(buf: &[u8], offset: usize) -> Result<(usize, Vec<u8>)
     loop {
         let n = decoder
             .read(&mut chunk)
-            .map_err(|e| format!("gzip member decode failed at offset {offset}: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::decode("gzip", e))?;
         if n == 0 {
             break;
         }
         if out.len().saturating_add(n) > MAX_APK_CONTROL_DECOMPRESSED_BYTES {
-            return Err("APK control/signature gzip member exceeds safety cap".into());
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "APK control",
+                limit: MAX_APK_CONTROL_DECOMPRESSED_BYTES as u64,
+            });
         }
         out.extend_from_slice(&chunk[..n]);
     }
     let consumed = decoder.into_inner().position() as usize;
     if consumed == 0 {
-        return Err("gzip member consumed zero bytes".into());
+        return Err(OmniCacheProxyError::InvalidEncoding("APK stream"));
     }
     Ok((offset + consumed, out))
 }
@@ -366,12 +373,14 @@ struct ParsedIndexCacheEntry {
 
 pub struct ApkAdapter {
     routes: BTreeMap<String, ApkRouteConfig>,
-    in_flight_indexes: Flights<String, Result<IndexFetchOutcome, String>>,
+    in_flight_indexes: Flights<String, Result<IndexFetchOutcome, OmniCacheProxyError>>,
     parsed_indexes: RwLock<HashMap<String, ParsedIndexCacheEntry>>,
 }
 
 impl ApkAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, ApkRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, ApkRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_indexes: Flights::default(),
@@ -474,7 +483,7 @@ impl Upstream<'_, ApkAdapter> {
             return ResourceRefreshResult {
                 resource: raw_repo_prefix.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
-                detail: Some(msg),
+                detail: Some(msg.to_string()),
             };
         }
 
@@ -517,10 +526,7 @@ impl Upstream<'_, ApkAdapter> {
     ) -> ProxyHttpResponse {
         let key = apkindex_cache_key(route_id, repo_prefix);
         let now = self.ctx.cache.clock().now_secs();
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         if !force_origin
             && let Some(ref entry) = cached
@@ -530,7 +536,7 @@ impl Upstream<'_, ApkAdapter> {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
             self.ctx
@@ -613,7 +619,7 @@ impl Upstream<'_, ApkAdapter> {
         key: &CacheKey,
         cached: Option<&crate::cache::ledger::PublishedEntry>,
         repo_prefix: &str,
-    ) -> Result<IndexFetchOutcome, String> {
+    ) -> Result<IndexFetchOutcome, OmniCacheProxyError> {
         let upstream_url = format!(
             "{}/{repo_prefix}/APKINDEX.tar.gz",
             route.upstream_base_url.trim_end_matches('/')
@@ -659,7 +665,7 @@ impl Upstream<'_, ApkAdapter> {
                 .revise_revalidated(key, entry, validator)
                 .await;
 
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(key, entry).await {
                 self.ctx
                     .metrics
                     .revalidated_hits
@@ -674,10 +680,7 @@ impl Upstream<'_, ApkAdapter> {
             }
         }
 
-        let raw_bytes = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading upstream APKINDEX.tar.gz: {e}"))?;
+        let raw_bytes = response_body.bytes().await?;
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
@@ -754,12 +757,12 @@ impl Upstream<'_, ApkAdapter> {
         route: &ApkRouteConfig,
         repo_prefix: &str,
         filename: &str,
-    ) -> Result<ApkPackageSpec, String> {
+    ) -> Result<ApkPackageSpec, OmniCacheProxyError> {
         let index_key = apkindex_cache_key(route_id, repo_prefix);
         let mem_key = format!("{route_id}:{repo_prefix}");
 
         // 1. Check shared cache for current APKINDEX generation and reuse parsed map if SHA matches.
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&index_key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&index_key).await {
             if let Some(cached_parsed) = self.adapter.parsed_indexes.read().await.get(&mem_key)
                 && cached_parsed.index_sha256 == entry.sha256_hex
                 && let Some(spec) = cached_parsed.packages.get(filename)
@@ -767,7 +770,7 @@ impl Upstream<'_, ApkAdapter> {
                 return Ok(spec.clone());
             }
 
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&index_key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&index_key, &entry).await {
                 let parsed = parse_apkindex_tar_gz(
                     &opened.body,
                     route.max_index_decompressed_bytes,
@@ -792,19 +795,17 @@ impl Upstream<'_, ApkAdapter> {
             .fetch_apkindex_from_origin(route_id, route, &index_key, None, repo_prefix)
             .await?;
         if outcome.status != StatusCode::OK {
-            return Err(format!(
-                "upstream APKINDEX for `{repo_prefix}` returned HTTP {}",
-                outcome.status
-            ));
+            return Err(OmniCacheProxyError::DependencyStatus {
+                resource: "APKINDEX",
+                status: outcome.status,
+            });
         }
         let guard = self.adapter.parsed_indexes.read().await;
         guard
             .get(&mem_key)
             .and_then(|e| e.packages.get(filename))
             .cloned()
-            .ok_or_else(|| {
-                format!("package `{filename}` not found in APKINDEX for `{repo_prefix}`")
-            })
+            .ok_or(OmniCacheProxyError::MissingEntry("APK package"))
     }
 
     async fn handle_apk_package(
@@ -834,7 +835,7 @@ impl Upstream<'_, ApkAdapter> {
         };
 
         let now = self.ctx.cache.clock().now_secs();
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
@@ -862,7 +863,7 @@ impl Upstream<'_, ApkAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 self.ctx
                     .metrics
@@ -892,7 +893,10 @@ impl Upstream<'_, ApkAdapter> {
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
         if status != StatusCode::OK {
-            let body = response_body.bytes().await.unwrap_or_default();
+            let body = match response_body.bytes().await {
+                Ok(body) => body,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+            };
             self.ctx.metrics.record_origin_fetch();
             self.ctx.metrics.record_origin_bytes(body.len() as u64);
             return ProxyHttpResponse {
@@ -907,10 +911,9 @@ impl Upstream<'_, ApkAdapter> {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
+        let spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
-            Err(SpoolError::ObjectTooLarge { .. })
-            | Err(SpoolError::ConcurrentBudgetExhausted { .. }) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -935,41 +938,9 @@ impl Upstream<'_, ApkAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("upstream APK stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream APK package exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         let sha256_hex = staged.sha256_hex().to_owned();
@@ -1020,7 +991,7 @@ impl Upstream<'_, ApkAdapter> {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
                 &self.ctx.cache,
                 &key,
@@ -1076,7 +1047,10 @@ impl Upstream<'_, ApkAdapter> {
         };
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+        };
         self.ctx
             .metrics
             .pass_through
@@ -1108,7 +1082,7 @@ impl Upstream<'_, ApkAdapter> {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,
@@ -1134,7 +1108,7 @@ fn apkindex_cache_key(route_id: &str, repo_prefix: &str) -> CacheKey {
     }
 }
 
-fn build_apk_policy(route: &ApkRouteConfig) -> Result<TargetPolicy, String> {
+fn build_apk_policy(route: &ApkRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
     build_target_policy(&route.upstream_base_url, &[], route.allow_private_upstream)
 }
 

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::OmniCacheProxyError;
+
 /// Wrapper for secret values that prevents accidental plaintext formatting in logs/errors.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretString(String);
@@ -75,16 +77,18 @@ impl SigningKeyRing {
 
 /// Loads a secret from `<var_name>_FILE` (trimmed UTF-8 file contents, preferred for mounted
 /// Kubernetes/Docker secrets) or falls back to the plain `<var_name>` environment variable.
-pub fn load_secret_env_or_file(var_name: &str) -> Result<Option<SecretString>, String> {
+pub fn load_secret_env_or_file(
+    var_name: &str,
+) -> Result<Option<SecretString>, OmniCacheProxyError> {
     let file_var = format!("{var_name}_FILE");
     if let Ok(path) = std::env::var(&file_var) {
         let trimmed_path = path.trim();
         if !trimmed_path.is_empty() {
             let content = std::fs::read_to_string(trimmed_path)
-                .map_err(|e| format!("failed to read secret file `{file_var}`: {e}"))?;
+                .map_err(|e| OmniCacheProxyError::io("read secret file", e))?;
             let val = content.trim();
             if val.is_empty() {
-                return Err(format!("secret file `{file_var}` is empty"));
+                return Err(OmniCacheProxyError::EmptySecret);
             }
             return Ok(Some(SecretString::new(val.to_owned())));
         }
@@ -104,7 +108,7 @@ pub fn load_secret_env_or_file(var_name: &str) -> Result<Option<SecretString>, S
 /// Recognized scope values:
 /// - `read_only` -> `AdminScope::ReadOnly`
 /// - `*`, `gc:*`, or `<ecosystem>:<route_id>` -> `AdminScope::RefreshRoutes(...)`
-pub fn parse_scoped_admin_tokens(raw: &str) -> Result<Vec<AdminTokenEntry>, String> {
+pub fn parse_scoped_admin_tokens(raw: &str) -> Result<Vec<AdminTokenEntry>, OmniCacheProxyError> {
     let mut entries = Vec::new();
     for (idx, chunk) in raw.split([';', '\n']).enumerate() {
         let line = chunk.trim();
@@ -112,24 +116,24 @@ pub fn parse_scoped_admin_tokens(raw: &str) -> Result<Vec<AdminTokenEntry>, Stri
             continue;
         }
         let Some((lhs, rhs)) = line.split_once('=') else {
-            return Err(format!(
-                "invalid scoped admin token entry #{}: expected `token_id:secret=scopes`",
-                idx + 1
-            ));
+            return Err(OmniCacheProxyError::InvalidScope {
+                entry: idx + 1,
+                requirement: "expected `token_id:secret=scopes`",
+            });
         };
         let Some((token_id, secret)) = lhs.split_once(':') else {
-            return Err(format!(
-                "invalid scoped admin token entry #{}: expected `token_id:secret` before `=`",
-                idx + 1
-            ));
+            return Err(OmniCacheProxyError::InvalidScope {
+                entry: idx + 1,
+                requirement: "expected `token_id:secret` before `=`",
+            });
         };
         let token_id = token_id.trim();
         let secret = secret.trim();
         if token_id.is_empty() || secret.is_empty() {
-            return Err(format!(
-                "invalid scoped admin token entry #{}: token_id and secret must be non-empty",
-                idx + 1
-            ));
+            return Err(OmniCacheProxyError::InvalidScope {
+                entry: idx + 1,
+                requirement: "token_id and secret must be non-empty",
+            });
         }
         let scopes: Vec<String> = rhs
             .split(',')
@@ -138,19 +142,19 @@ pub fn parse_scoped_admin_tokens(raw: &str) -> Result<Vec<AdminTokenEntry>, Stri
             .map(str::to_owned)
             .collect();
         if scopes.is_empty() {
-            return Err(format!(
-                "invalid scoped admin token entry #{}: at least one scope is required",
-                idx + 1
-            ));
+            return Err(OmniCacheProxyError::InvalidScope {
+                entry: idx + 1,
+                requirement: "at least one scope is required",
+            });
         }
         let scope = if scopes.len() == 1 && scopes[0].eq_ignore_ascii_case("read_only") {
             AdminScope::ReadOnly
         } else {
             if scopes.iter().any(|s| s.eq_ignore_ascii_case("read_only")) {
-                return Err(format!(
-                    "invalid scoped admin token entry #{}: `read_only` cannot be combined with refresh scopes",
-                    idx + 1
-                ));
+                return Err(OmniCacheProxyError::InvalidScope {
+                    entry: idx + 1,
+                    requirement: "`read_only` cannot be combined with refresh scopes",
+                });
             }
             AdminScope::RefreshRoutes(scopes)
         };

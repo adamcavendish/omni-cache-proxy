@@ -9,11 +9,11 @@ use tokio::sync::RwLock;
 use url::Url;
 
 use super::Upstream;
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::AptRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::{ApprovedTarget, TargetPolicy};
@@ -74,16 +74,17 @@ pub struct AptAdapter {
     keyrings: HashMap<String, AptKeyring>,
     /// Per-`(route_id, suite)` verified InRelease & parsed `Packages` digest map.
     verified_generations: RwLock<HashMap<(String, String), VerifiedGenerationState>>,
-    in_flight_inrelease: Flights<String, Result<InReleaseFetchOutcome, String>>,
+    in_flight_inrelease: Flights<String, Result<InReleaseFetchOutcome, OmniCacheProxyError>>,
 }
 
 impl AptAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, AptRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, AptRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         let mut keyrings = HashMap::new();
         for (route_id, cfg) in &routes {
             if cfg.keyring_path.exists() {
-                let ring = AptKeyring::from_file(&cfg.keyring_path)
-                    .map_err(|e| format!("APT route `{route_id}` keyring error: {e}"))?;
+                let ring = AptKeyring::from_file(&cfg.keyring_path)?;
                 keyrings.insert(route_id.clone(), ring);
             }
         }
@@ -303,14 +304,11 @@ impl Upstream<'_, AptAdapter> {
             route.revalidate_after_secs
         };
 
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         if let Some(ref entry) = cached
             && can_reuse_without_revalidation(entry, effective_window, client_headers, now)
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             // Signature & Valid-Until guard: even inside local window, re-check OpenPGP & Valid-Until!
             if self
@@ -362,7 +360,7 @@ impl Upstream<'_, AptAdapter> {
         suite: &str,
         repo_path: &str,
         force_bypass_window: bool,
-    ) -> Result<InReleaseFetchOutcome, String> {
+    ) -> Result<InReleaseFetchOutcome, OmniCacheProxyError> {
         if force_bypass_window {
             return self
                 .revalidate_inrelease_from_origin(route_id, route, suite, repo_path)
@@ -390,12 +388,9 @@ impl Upstream<'_, AptAdapter> {
         route: &AptRouteConfig,
         suite: &str,
         repo_path: &str,
-    ) -> Result<InReleaseFetchOutcome, String> {
+    ) -> Result<InReleaseFetchOutcome, OmniCacheProxyError> {
         let key = inrelease_cache_key(route_id, suite);
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         let upstream_url = format!(
             "{}/{}",
@@ -424,7 +419,7 @@ impl Upstream<'_, AptAdapter> {
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(ref entry) = cached
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             // HTTP 304 NEVER extends OpenPGP Valid-Until!
             if self
@@ -464,10 +459,7 @@ impl Upstream<'_, AptAdapter> {
             }
         }
 
-        let raw_bytes = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading upstream InRelease: {e}"))?;
+        let raw_bytes = response_body.bytes().await?;
         self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
         if status != StatusCode::OK {
@@ -589,8 +581,8 @@ impl Upstream<'_, AptAdapter> {
             representation: "raw".into(),
         };
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await
         {
             self.maybe_index_packages_by_digest(
                 route_id,
@@ -622,7 +614,10 @@ impl Upstream<'_, AptAdapter> {
         };
         if resp.status() != StatusCode::OK {
             let status = resp.status();
-            let body = resp.bytes().await.unwrap_or_default();
+            let body = match resp.bytes().await {
+                Ok(body) => body,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+            };
             return ProxyHttpResponse {
                 status,
                 headers: HeaderMap::new(),
@@ -633,7 +628,7 @@ impl Upstream<'_, AptAdapter> {
         let (body_bytes, actual_sha, resp_headers, staged_ok) =
             match self.stream_and_verify_to_spool(resp).await {
                 Ok(v) => v,
-                Err(err_resp) => return err_resp,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
             };
 
         if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
@@ -812,7 +807,7 @@ impl Upstream<'_, AptAdapter> {
                 representation: "raw".into(),
             };
 
-            if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+            if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
                 if let Some((resp, served)) = try_serve_cached_range(
                     &self.ctx.cache,
                     &key,
@@ -832,7 +827,7 @@ impl Upstream<'_, AptAdapter> {
                         .fetch_add(served, Ordering::Relaxed);
                     return resp;
                 }
-                if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                     self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                     self.ctx
                         .metrics
@@ -856,7 +851,10 @@ impl Upstream<'_, AptAdapter> {
             };
             if resp.status() != StatusCode::OK {
                 let status = resp.status();
-                let body = resp.bytes().await.unwrap_or_default();
+                let body = match resp.bytes().await {
+                    Ok(body) => body,
+                    Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+                };
                 return ProxyHttpResponse {
                     status,
                     headers: HeaderMap::new(),
@@ -867,7 +865,7 @@ impl Upstream<'_, AptAdapter> {
             let (body_bytes, actual_sha, resp_headers, staged_ok) =
                 match self.stream_and_verify_to_spool(resp).await {
                     Ok(v) => v,
-                    Err(err_resp) => return err_resp,
+                    Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
                 };
 
             if actual_sha != trusted.sha256_hex || body_bytes.len() as u64 != trusted.size {
@@ -923,10 +921,7 @@ impl Upstream<'_, AptAdapter> {
             representation: "raw".into(),
         };
 
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(e) => Some(e),
-            _ => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         let upstream_url = format!(
             "{}/{}",
@@ -952,7 +947,7 @@ impl Upstream<'_, AptAdapter> {
 
         if resp.status() == StatusCode::NOT_MODIFIED
             && let Some(ref entry) = cached
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             self.ctx
                 .metrics
@@ -971,7 +966,10 @@ impl Upstream<'_, AptAdapter> {
 
         if resp.status() != StatusCode::OK {
             let status = resp.status();
-            let body = resp.bytes().await.unwrap_or_default();
+            let body = match resp.bytes().await {
+                Ok(body) => body,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+            };
             return ProxyHttpResponse {
                 status,
                 headers: HeaderMap::new(),
@@ -982,7 +980,7 @@ impl Upstream<'_, AptAdapter> {
         let (body_bytes, actual_sha, resp_headers, staged_ok) =
             match self.stream_and_verify_to_spool(resp).await {
                 Ok(v) => v,
-                Err(err_resp) => return err_resp,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
             };
 
         let validator = extract_validator_summary(&resp_headers);
@@ -1098,15 +1096,15 @@ impl Upstream<'_, AptAdapter> {
     async fn stream_and_verify_to_spool(
         &self,
         resp: crate::transport::UpstreamResponse<'_>,
-    ) -> Result<(Bytes, String, HeaderMap, bool), ProxyHttpResponse> {
+    ) -> Result<(Bytes, String, HeaderMap, bool), OmniCacheProxyError> {
         let content_len = resp.content_length();
         let (resp_headers, mut stream) = resp.into_parts();
         let mut spool_writer = match self.ctx.spool.begin(content_len) {
             Ok(w) => Some(w),
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => None,
-            Err(_) => None,
+            Err(e) => {
+                tracing::debug!(%e, "forward without staging");
+                None
+            }
         };
 
         let mut hasher = Sha256::new();
@@ -1114,12 +1112,7 @@ impl Upstream<'_, AptAdapter> {
         let mut total_bytes = 0u64;
 
         while let Some(frame_res) = stream.frame().await {
-            let frame = frame_res.map_err(|e| {
-                text_error(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("APT upstream stream interrupted: {e}"),
-                )
-            })?;
+            let frame = frame_res?;
             if let Ok(data) = frame.into_data() {
                 total_bytes += data.len() as u64;
                 hasher.update(&data);
@@ -1138,14 +1131,11 @@ impl Upstream<'_, AptAdapter> {
             && total_bytes != expected_len
         {
             self.ctx.metrics.record_integrity_failure();
-            return Err(text_error(
-                StatusCode::BAD_GATEWAY,
-                "APT upstream payload truncated",
-            ));
+            return Err(OmniCacheProxyError::Truncated("APT"));
         }
 
         let actual_sha = hex::encode(hasher.finalize());
-        let staged_ok = spool_writer.and_then(|w| w.finish().ok()).is_some();
+        let staged_ok = spool_writer.is_some_and(|w| w.finish().is_ok());
         Ok((Bytes::from(collected), actual_sha, resp_headers, staged_ok))
     }
 
@@ -1154,7 +1144,7 @@ impl Upstream<'_, AptAdapter> {
         initial_url: &str,
         route: &'a AptRouteConfig,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         let mut current_url = initial_url.to_owned();
         let mut allowed_hosts = Vec::new();
         if let Ok(u) = Url::parse(&route.upstream_base_url)
@@ -1173,9 +1163,7 @@ impl Upstream<'_, AptAdapter> {
             {
                 policy.allowed_ports.push(port);
             }
-            let target = ApprovedTarget::approve(&current_url, &policy)
-                .await
-                .map_err(|e| format!("APT target rejected: {e}"))?;
+            let target = ApprovedTarget::approve(&current_url, &policy).await?;
 
             let mut headers = extra_headers.clone();
             if !headers.contains_key(http::header::USER_AGENT) {
@@ -1187,8 +1175,7 @@ impl Upstream<'_, AptAdapter> {
             let resp = self
                 .client_for(route)
                 .send(&target, Method::GET, headers, None)
-                .await
-                .map_err(|e| format!("APT upstream fetch failed: {e}"))?;
+                .await?;
             tracing::debug!(
                 surface = "apt",
                 hop,
@@ -1205,13 +1192,13 @@ impl Upstream<'_, AptAdapter> {
                 let next = target
                     .url
                     .join(loc)
-                    .map_err(|e| format!("invalid APT redirect: {e}"))?;
+                    .map_err(|_| OmniCacheProxyError::InvalidRedirect)?;
                 current_url = next.into();
                 continue;
             }
             return Ok(resp);
         }
-        Err("exceeded maximum APT redirect hops".into())
+        Err(OmniCacheProxyError::RedirectLimit)
     }
 
     /// Manual refresh for CI/admin: bypasses local `revalidate_after`, refreshes `dists/<suite>/InRelease`,
@@ -1234,8 +1221,14 @@ impl Upstream<'_, AptAdapter> {
 
         let key = inrelease_cache_key(route_id, suite);
         let prev_gen = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(e) => Some(e.generation),
-            _ => None,
+            Ok(entry) => entry.map(|e| e.generation),
+            Err(error) => {
+                return ResourceRefreshResult {
+                    resource: suite.to_owned(),
+                    outcome: ResourceRefreshOutcome::Failed,
+                    detail: Some(error.to_string()),
+                };
+            }
         };
         let repo_path = format!("dists/{suite}/InRelease");
 
@@ -1252,14 +1245,14 @@ impl Upstream<'_, AptAdapter> {
                     }
                 } else {
                     match self.ctx.cache.lookup(&key).await {
-                        LookupResult::Hit(now_entry) if prev_gen != Some(now_entry.generation) => {
+                        Ok(Some(now_entry)) if prev_gen != Some(now_entry.generation) => {
                             ResourceRefreshResult {
                                 resource: suite.to_owned(),
                                 outcome: ResourceRefreshOutcome::Updated,
                                 detail: Some(format!("generation {}", now_entry.generation)),
                             }
                         }
-                        LookupResult::Hit(_) => ResourceRefreshResult {
+                        Ok(Some(_)) => ResourceRefreshResult {
                             resource: suite.to_owned(),
                             outcome: ResourceRefreshOutcome::Unchanged,
                             detail: None,
@@ -1283,7 +1276,7 @@ impl Upstream<'_, AptAdapter> {
             Err(e) => ResourceRefreshResult {
                 resource: suite.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
-                detail: Some(e),
+                detail: Some(e.to_string()),
             },
         }
     }
@@ -1349,7 +1342,7 @@ fn classify_apt_surface(repo_path: &str) -> AptSurface {
     AptSurface::MutableMetadata
 }
 
-fn text_error(status: StatusCode, msg: &str) -> ProxyHttpResponse {
+fn text_error(status: StatusCode, msg: &(impl std::fmt::Display + ?Sized)) -> ProxyHttpResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
@@ -1358,7 +1351,7 @@ fn text_error(status: StatusCode, msg: &str) -> ProxyHttpResponse {
     ProxyHttpResponse {
         status,
         headers,
-        body: Bytes::from(msg.to_owned()),
+        body: Bytes::from(msg.to_string()),
     }
 }
 

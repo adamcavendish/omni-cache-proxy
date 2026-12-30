@@ -38,7 +38,7 @@ macro_rules! adapters {
         }
 
         impl ReplicaState {
-            pub(super) fn build(routes: RoutesConfig, context: Context) -> Result<Self, String> {
+            pub(super) fn build(routes: RoutesConfig, context: Context) -> Result<Self, crate::OmniCacheProxyError> {
                 Ok(Self {
                     draining: AtomicBool::new(false),
                     context,

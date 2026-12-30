@@ -3,27 +3,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use thiserror::Error;
 
+use crate::OmniCacheProxyError;
 use crate::config::secrets::SigningKeyRing;
 
 type HmacSha256 = Hmac<Sha256>;
-
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum SealedTokenError {
-    #[error("no active signing key configured")]
-    NoActiveKey,
-    #[error("malformed sealed file token")]
-    Malformed,
-    #[error("unknown signing key id `{0}`")]
-    UnknownKid(String),
-    #[error("invalid sealed token signature")]
-    InvalidSignature,
-    #[error("sealed token expired")]
-    Expired,
-    #[error("sealed token route mismatch")]
-    RouteMismatch,
-}
 
 /// Tamper-proof capability reference sealed into a URL path segment:
 /// `/pypi/<route>/files/<sealed_token>/<filename>`
@@ -45,8 +29,10 @@ pub struct SealedPypiFileRef {
 pub fn seal_pypi_file_ref(
     keyring: &SigningKeyRing,
     payload: &SealedPypiFileRef,
-) -> Result<String, SealedTokenError> {
-    let (kid, key_bytes) = keyring.active_key().ok_or(SealedTokenError::NoActiveKey)?;
+) -> Result<String, OmniCacheProxyError> {
+    let (kid, key_bytes) = keyring
+        .active_key()
+        .ok_or(OmniCacheProxyError::NoActiveKey)?;
     let json = serde_json::to_vec(payload).expect("SealedPypiFileRef serialization infallible");
     let b64_payload = URL_SAFE_NO_PAD.encode(json);
     let signing_input = format!("{kid}.{b64_payload}");
@@ -62,39 +48,39 @@ pub fn verify_pypi_file_ref(
     token: &str,
     expected_route_id: &str,
     now_secs: i64,
-) -> Result<SealedPypiFileRef, SealedTokenError> {
+) -> Result<SealedPypiFileRef, OmniCacheProxyError> {
     let mut parts = token.split('.');
-    let kid = parts.next().ok_or(SealedTokenError::Malformed)?;
-    let b64_payload = parts.next().ok_or(SealedTokenError::Malformed)?;
-    let b64_sig = parts.next().ok_or(SealedTokenError::Malformed)?;
+    let kid = parts.next().ok_or(OmniCacheProxyError::MalformedToken)?;
+    let b64_payload = parts.next().ok_or(OmniCacheProxyError::MalformedToken)?;
+    let b64_sig = parts.next().ok_or(OmniCacheProxyError::MalformedToken)?;
     if parts.next().is_some() || kid.is_empty() || b64_payload.is_empty() || b64_sig.is_empty() {
-        return Err(SealedTokenError::Malformed);
+        return Err(OmniCacheProxyError::MalformedToken);
     }
 
     let key_bytes = keyring
         .verify_key(kid)
-        .ok_or_else(|| SealedTokenError::UnknownKid(kid.to_owned()))?;
+        .ok_or(OmniCacheProxyError::UnknownKid)?;
     let expected_sig = URL_SAFE_NO_PAD
         .decode(b64_sig)
-        .map_err(|_| SealedTokenError::Malformed)?;
+        .map_err(|_| OmniCacheProxyError::MalformedToken)?;
 
     let signing_input = format!("{kid}.{b64_payload}");
     let mut mac = HmacSha256::new_from_slice(key_bytes).expect("HMAC accepts any key length");
     mac.update(signing_input.as_bytes());
     mac.verify_slice(&expected_sig)
-        .map_err(|_| SealedTokenError::InvalidSignature)?;
+        .map_err(|_| OmniCacheProxyError::InvalidSignature)?;
 
     let json = URL_SAFE_NO_PAD
         .decode(b64_payload)
-        .map_err(|_| SealedTokenError::Malformed)?;
+        .map_err(|_| OmniCacheProxyError::MalformedToken)?;
     let payload: SealedPypiFileRef =
-        serde_json::from_slice(&json).map_err(|_| SealedTokenError::Malformed)?;
+        serde_json::from_slice(&json).map_err(|_| OmniCacheProxyError::MalformedToken)?;
 
     if payload.route_id != expected_route_id {
-        return Err(SealedTokenError::RouteMismatch);
+        return Err(OmniCacheProxyError::RouteMismatch);
     }
     if now_secs >= payload.exp {
-        return Err(SealedTokenError::Expired);
+        return Err(OmniCacheProxyError::TokenExpired);
     }
     Ok(payload)
 }
@@ -142,12 +128,12 @@ mod tests {
         // Wrong route rejected
         assert_eq!(
             verify_pypi_file_ref(&ring_new, &token, "other", 1_500),
-            Err(SealedTokenError::RouteMismatch)
+            Err(OmniCacheProxyError::RouteMismatch)
         );
         // Expired token rejected
         assert_eq!(
             verify_pypi_file_ref(&ring_new, &token, "default", 2_000),
-            Err(SealedTokenError::Expired)
+            Err(OmniCacheProxyError::TokenExpired)
         );
         // Tampered token rejected
         let mut tampered = token.clone();

@@ -15,8 +15,9 @@ use super::Context;
 use super::common::DEFAULT_PROXY_USER_AGENT;
 use super::crates_io::ProxyHttpResponse;
 use super::http_cache::{CacheControl, has_vary_star};
+use crate::OmniCacheProxyError;
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, ReserveOutcome, SkipReason};
+use crate::cache::engine::{FillOutcome, ReserveOutcome, SkipReason};
 use crate::cache::ledger::{ObjectEnvelopeMeta, PublicationTicket, ValidatorSummary};
 use crate::transport::{ApprovedTarget, RouteClient, TargetPolicy};
 use repo::Repository;
@@ -143,20 +144,20 @@ impl Mirror<'_> {
     }
 
     /// Never use the cached info/refs representation as an authorization signal.
-    async fn require_visibility(&self) -> Result<(), Prepared> {
+    async fn visibility_blocker(&self) -> Option<Prepared> {
         let url = format!(
             "{}/{}/info/refs?service=git-upload-pack",
             self.base.trim_end_matches('/'),
             self.repo
         );
-        let target = ApprovedTarget::approve(&url, self.policy)
-            .await
-            .map_err(|_| Prepared::Bypass)?;
+        let Ok(target) = ApprovedTarget::approve(&url, self.policy).await else {
+            return Some(Prepared::Bypass);
+        };
         // Direct routes retain the existing pass-through behavior. A failed
         // proxy hop must not trigger another upstream request for the fetch.
-        let on_failure = || {
+        let on_failure = |error| {
             if self.client.uses_proxy(&target.url) {
-                Prepared::Unavailable
+                Prepared::Unavailable(error)
             } else {
                 Prepared::Bypass
             }
@@ -172,11 +173,14 @@ impl Mirror<'_> {
         );
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         self.ctx.metrics.git_visibility_checks.fetch_add(1, Relaxed);
-        let response = self
+        let response = match self
             .client
             .send(&target, http::Method::GET, headers, None)
             .await
-            .map_err(|_| on_failure())?;
+        {
+            Ok(res) => res,
+            Err(e) => return Some(on_failure(e)),
+        };
         if response.status() != StatusCode::OK
             || !shareable(response.headers())
             || !response
@@ -184,13 +188,14 @@ impl Mirror<'_> {
                 .get(header::CONTENT_TYPE)
                 .is_some_and(|v| v == "application/x-git-upload-pack-advertisement")
         {
-            return Err(Prepared::Bypass);
+            return Some(Prepared::Bypass);
         }
-        let body = response.bytes().await.map_err(|_| on_failure())?;
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(e) => return Some(on_failure(e)),
+        };
         self.ctx.metrics.record_origin_bytes(body.len() as u64);
-        protocol::advertisement(&body)
-            .then_some(())
-            .ok_or(Prepared::Bypass)
+        (!protocol::advertisement(&body)).then_some(Prepared::Bypass)
     }
 
     fn hit(&self, result: Vec<u8>, pack_bytes: u64) -> ProxyHttpResponse {
@@ -225,7 +230,7 @@ impl Mirror<'_> {
         snapshot: Bytes,
         pack: Vec<u8>,
     ) {
-        let Some(pack) = repo.verify(pack).await else {
+        let Ok(pack) = repo.verify(pack).await else {
             pending.cancel().await;
             return;
         };
@@ -269,7 +274,13 @@ impl Mirror<'_> {
         query: Option<&str>,
         forward: impl AsyncFnOnce(&HeaderMap, Bytes) -> ProxyHttpResponse,
     ) -> ProxyHttpResponse {
-        let raw = protocol::decode(headers, &body);
+        let raw = match protocol::decode(headers, &body) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                tracing::debug!(%error, "bypass Git mirror for unrecognized request");
+                None
+            }
+        };
         if raw.as_deref().is_some_and(protocol::is_ls_refs) {
             self.ctx.metrics.git_origin_ls_refs.fetch_add(1, Relaxed);
             return forward(headers, body).await;
@@ -296,7 +307,8 @@ impl Mirror<'_> {
                 Prepared::Hit(response) => return response,
                 Prepared::Fill(repo, snapshot) => state = Some((pending, repo, snapshot, request)),
                 Prepared::Bypass => pending.cancel().await,
-                Prepared::Unavailable => {
+                Prepared::Unavailable(error) => {
+                    tracing::debug!(%error, "Git visibility check failed");
                     pending.cancel().await;
                     return super::common::text_error(
                         StatusCode::BAD_GATEWAY,
@@ -359,9 +371,8 @@ impl Mirror<'_> {
         // Re-read the generation once we own the ticket, before merging.
         loop {
             let entry = match self.ctx.cache.lookup(key).await {
-                LookupResult::Hit(e) => Some(e),
-                LookupResult::Miss => None,
-                LookupResult::Unavailable(_) => return Prepared::Bypass,
+                Ok(entry) => entry,
+                Err(_) => return Prepared::Bypass,
             };
             let generation = entry.as_ref().map(|entry| entry.generation);
             if generation != seen {
@@ -369,23 +380,34 @@ impl Mirror<'_> {
                 drop(local.take());
                 snapshot = match entry {
                     Some(entry) => match self.ctx.cache.open_full(key, &entry).await {
-                        OpenResult::Hit(obj) => obj.body,
+                        Ok(Some(obj)) => obj.body,
                         _ => return Prepared::Bypass,
                     },
                     None => Bytes::new(),
                 };
-                local = Repository::restore(&self.ctx.spool, limit, snapshot.clone()).await;
-                let Some(repo) = &local else {
-                    return Prepared::Bypass;
+                let repo = match Repository::restore(&self.ctx.spool, limit, snapshot.clone()).await
+                {
+                    Ok(repo) => local.insert(repo),
+                    Err(error) => {
+                        tracing::debug!(%error, "bypass unavailable Git mirror");
+                        return Prepared::Bypass;
+                    }
                 };
-                if let Some(result) = repo.negotiate(request, limit).await {
+                let result = match repo.negotiate(request, limit).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        tracing::warn!(%error, "Git mirror negotiation failed");
+                        return Prepared::Bypass;
+                    }
+                };
+                if let Some(result) = result {
                     let mut size = 0;
                     if (protocol::pack(&result, |b| size += b.len() as u64) && size >= 32)
                         || protocol::acknowledgments(&result)
                     {
                         drop(local);
                         pending.cancel().await;
-                        if let Err(outcome) = self.require_visibility().await {
+                        if let Some(outcome) = self.visibility_blocker().await {
                             return outcome;
                         }
                         return Prepared::Hit(self.hit(result, size));
@@ -393,13 +415,19 @@ impl Mirror<'_> {
                 }
             }
             if pending.ticket.is_some() {
-                if local.is_none() {
-                    local = Repository::restore(&self.ctx.spool, limit, snapshot.clone()).await;
-                }
-                let Some(repo) = local else {
-                    return Prepared::Bypass;
+                let repo = match local {
+                    Some(repo) => repo,
+                    None => {
+                        match Repository::restore(&self.ctx.spool, limit, snapshot.clone()).await {
+                            Ok(repo) => repo,
+                            Err(error) => {
+                                tracing::debug!(%error, "bypass unavailable Git mirror");
+                                return Prepared::Bypass;
+                            }
+                        }
+                    }
                 };
-                if let Err(outcome) = self.require_visibility().await {
+                if let Some(outcome) = self.visibility_blocker().await {
                     return outcome;
                 }
                 return Prepared::Fill(repo, snapshot);
@@ -428,7 +456,7 @@ enum Prepared {
     Hit(ProxyHttpResponse),
     Fill(Repository, Bytes),
     Bypass,
-    Unavailable,
+    Unavailable(OmniCacheProxyError),
 }
 
 #[cfg(test)]

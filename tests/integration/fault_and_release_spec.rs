@@ -13,9 +13,10 @@ use axum::routing::get;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
+use omni_cache_proxy::OmniCacheProxyError;
 use omni_cache_proxy::cache::backend::{
-    ConditionalGetResult, InMemoryObjectStore, ObjectStore, RustFsObjectStore, StoreError,
-    StoreFuture, StoredObject,
+    ConditionalGetResult, InMemoryObjectStore, ObjectStore, RustFsObjectStore, StoreFuture,
+    StoredObject,
 };
 use omni_cache_proxy::cache::clock::MockClock;
 use omni_cache_proxy::cache::ledger::{PublishedEntry, ShardLedger, TicketState, ValidatorSummary};
@@ -33,8 +34,11 @@ use omni_cache_proxy::transport::build_upstream_client;
 
 /// Fault-injecting wrapper around any `ObjectStore` to simulate total RustFS outage
 /// and clean recovery mid-flight.
+#[derive(Default)]
 struct OutageObjectStore {
-    inner: Arc<dyn ObjectStore>,
+    inner: Arc<InMemoryObjectStore>,
+    fail_one_delete: AtomicBool,
+    conflict: AtomicBool,
     outage: Arc<AtomicBool>,
 }
 
@@ -46,7 +50,7 @@ impl ObjectStore for OutageObjectStore {
     ) -> StoreFuture<'a, ConditionalGetResult> {
         Box::pin(async move {
             if self.outage.load(Ordering::SeqCst) {
-                return Err(StoreError::Unavailable("injected RustFS outage".into()));
+                return Err(OmniCacheProxyError::StoreUnavailable);
             }
             self.inner.get_conditional(key, if_none_match).await
         })
@@ -55,7 +59,10 @@ impl ObjectStore for OutageObjectStore {
     fn put_if_none_match_star<'a>(&'a self, key: &'a str, body: Bytes) -> StoreFuture<'a, String> {
         Box::pin(async move {
             if self.outage.load(Ordering::SeqCst) {
-                return Err(StoreError::Unavailable("injected RustFS outage".into()));
+                return Err(OmniCacheProxyError::StoreUnavailable);
+            }
+            if self.conflict.load(Ordering::SeqCst) {
+                return Err(OmniCacheProxyError::PreconditionFailed.context("conditional create"));
             }
             self.inner.put_if_none_match_star(key, body).await
         })
@@ -69,7 +76,7 @@ impl ObjectStore for OutageObjectStore {
     ) -> StoreFuture<'a, String> {
         Box::pin(async move {
             if self.outage.load(Ordering::SeqCst) {
-                return Err(StoreError::Unavailable("injected RustFS outage".into()));
+                return Err(OmniCacheProxyError::StoreUnavailable);
             }
             self.inner.put_if_match(key, body, etag).await
         })
@@ -78,7 +85,7 @@ impl ObjectStore for OutageObjectStore {
     fn get_object<'a>(&'a self, key: &'a str) -> StoreFuture<'a, StoredObject> {
         Box::pin(async move {
             if self.outage.load(Ordering::SeqCst) {
-                return Err(StoreError::Unavailable("injected RustFS outage".into()));
+                return Err(OmniCacheProxyError::StoreUnavailable);
             }
             self.inner.get_object(key).await
         })
@@ -92,7 +99,7 @@ impl ObjectStore for OutageObjectStore {
     ) -> StoreFuture<'a, Bytes> {
         Box::pin(async move {
             if self.outage.load(Ordering::SeqCst) {
-                return Err(StoreError::Unavailable("injected RustFS outage".into()));
+                return Err(OmniCacheProxyError::StoreUnavailable);
             }
             self.inner.get_range(key, start, end_inclusive).await
         })
@@ -101,7 +108,10 @@ impl ObjectStore for OutageObjectStore {
     fn delete_object<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
         Box::pin(async move {
             if self.outage.load(Ordering::SeqCst) {
-                return Err(StoreError::Unavailable("injected RustFS outage".into()));
+                return Err(OmniCacheProxyError::StoreUnavailable);
+            }
+            if self.fail_one_delete.swap(false, Ordering::SeqCst) {
+                return Err(OmniCacheProxyError::StoreUnavailable.context("delete"));
             }
             self.inner.delete_object(key).await
         })
@@ -556,8 +566,8 @@ async fn rustfs_outage_degrades_readiness_gracefully_and_recovers() {
 
     let outage = Arc::new(AtomicBool::new(false));
     let store: Arc<dyn ObjectStore> = Arc::new(OutageObjectStore {
-        inner: InMemoryObjectStore::new(),
         outage: Arc::clone(&outage),
+        ..Default::default()
     });
     let clock = MockClock::new(1_797_600_000);
     let tokens = vec![
@@ -782,4 +792,57 @@ fn mutation_verifiers_catch_all_broken_invariants() {
     let tmp = tempfile::tempdir().unwrap();
     let spool = SpoolManager::new(tmp.path().to_path_buf(), 64, 128).unwrap();
     assert!(spool.begin(Some(100)).is_err());
+}
+
+#[tokio::test]
+async fn wrapped_conflicts_stop_at_retry_limit_and_gc_preserves_failed_charges() {
+    use super::cache_ledger_spec::{make_replica, sample_key, sample_meta};
+    use omni_cache_proxy::cache::engine::{FillOutcome, ReserveOutcome, SkipReason};
+    let store = Arc::new(OutageObjectStore::default());
+    let clock = Arc::new(MockClock::new(1_000));
+    let a = make_replica(store.clone(), clock.clone(), 65536, 1);
+    let b = make_replica(store.clone(), clock.clone(), 65536, 1);
+    store.conflict.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        a.reserve_fill(&sample_key("busy"), 1024).await,
+        ReserveOutcome::Skipped(SkipReason::CasConflictExhausted)
+    ));
+    assert_eq!(a.cas_conflicts(), 8);
+    store.conflict.store(false, Ordering::SeqCst);
+    for name in ["a", "b"] {
+        assert!(matches!(
+            a.fill_bytes(
+                &sample_key(name),
+                &sample_meta(b"body"),
+                b"body",
+                ValidatorSummary::default(),
+                30
+            )
+            .await,
+            FillOutcome::Published(_)
+        ));
+    }
+    clock.advance(Duration::from_secs(60));
+    store.fail_one_delete.store(true, Ordering::SeqCst);
+    let partial = b.gc_all_shards().await;
+    assert_eq!(partial.failed_shards, 1);
+    assert_eq!(partial.total_reclaimed_objects, 1);
+    assert_eq!(
+        partial.shards[0].error.as_ref().unwrap().root(),
+        &OmniCacheProxyError::StoreUnavailable
+    );
+    assert!(serde_json::to_value(&partial).unwrap()["shards"][0]["error"].is_string());
+    let remaining = store.inner.total_physical_bytes("objects/").await;
+    assert!(remaining > 0);
+    assert_eq!(
+        a.cluster_summary().await.accounting.retiring_bytes,
+        remaining
+    );
+    let recovered = a.gc_all_shards().await;
+    assert_eq!(recovered.failed_shards, 0);
+    assert_eq!(recovered.total_reclaimed_objects, 1);
+    assert_eq!(
+        b.cluster_summary().await.accounting.total_charged_bytes(),
+        0
+    );
 }

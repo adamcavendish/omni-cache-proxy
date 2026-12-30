@@ -21,14 +21,14 @@ use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::CranRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
@@ -123,18 +123,18 @@ fn is_valid_contrib_dir(segments: &[&str]) -> bool {
 }
 
 /// Classifies and validates a `/cran/<route>/<remainder>` relative path.
-pub fn parse_cran_path(remainder: &str) -> Result<CranSurface, String> {
+pub fn parse_cran_path(remainder: &str) -> Result<CranSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty CRAN path".into());
+        return Err(OmniCacheProxyError::InvalidPath("CRAN"));
     }
     if trimmed.contains('\\') || trimmed.contains('?') || trimmed.contains('#') {
-        return Err("invalid characters in CRAN path".into());
+        return Err(OmniCacheProxyError::InvalidPath("CRAN"));
     }
 
     let segments: Vec<&str> = trimmed.split('/').collect();
     if segments.len() < 3 || segments.iter().any(|s| !is_safe_segment(s)) {
-        return Err(format!("invalid CRAN path `{trimmed}`"));
+        return Err(OmniCacheProxyError::InvalidPath("CRAN"));
     }
 
     // Historical archive tarball: `<prefix>/src/contrib/Archive/<Pkg>/<Pkg>_<Ver>.tar.gz`
@@ -164,7 +164,7 @@ pub fn parse_cran_path(remainder: &str) -> Result<CranSurface, String> {
         segments[segments.len() - 1],
     );
     if !is_valid_contrib_dir(dir_segs) {
-        return Err(format!("unsupported CRAN contrib path `{trimmed}`"));
+        return Err(OmniCacheProxyError::InvalidPath("CRAN"));
     }
     let contrib_dir = dir_segs.join("/");
 
@@ -184,7 +184,7 @@ pub fn parse_cran_path(remainder: &str) -> Result<CranSurface, String> {
         });
     }
 
-    Err(format!("unsupported CRAN file `{trimmed}`"))
+    Err(OmniCacheProxyError::InvalidPath("CRAN"))
 }
 
 /// Parses CRAN `PACKAGES` or `PACKAGES.gz` (DCF stanza format) into a map of
@@ -194,32 +194,32 @@ pub fn parse_cran_packages_md5(
     is_gz: bool,
     max_decompressed_bytes: u64,
     max_entries: u64,
-) -> Result<HashMap<(String, String), String>, String> {
+) -> Result<HashMap<(String, String), String>, OmniCacheProxyError> {
     let text_bytes = if is_gz {
         let mut decoder = GzDecoder::new(raw).take(max_decompressed_bytes.saturating_add(1));
         let mut buf = Vec::new();
         decoder
             .read_to_end(&mut buf)
-            .map_err(|e| format!("failed to gunzip CRAN PACKAGES.gz: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::decode("gzip", e))?;
         if buf.len() as u64 > max_decompressed_bytes {
-            return Err(format!(
-                "CRAN PACKAGES.gz decompressed size exceeded {} byte cap",
-                max_decompressed_bytes
-            ));
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "CRAN PACKAGES",
+                limit: max_decompressed_bytes,
+            });
         }
         buf
     } else {
         if raw.len() as u64 > max_decompressed_bytes {
-            return Err(format!(
-                "CRAN PACKAGES size exceeded {} byte cap",
-                max_decompressed_bytes
-            ));
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "CRAN PACKAGES",
+                limit: max_decompressed_bytes,
+            });
         }
         raw.to_vec()
     };
 
     let text = std::str::from_utf8(&text_bytes)
-        .map_err(|e| format!("CRAN PACKAGES is not valid UTF-8: {e}"))?;
+        .map_err(|_| OmniCacheProxyError::InvalidUtf8("CRAN PACKAGES"))?;
 
     let mut out = HashMap::new();
     let mut cur_pkg: Option<String> = None;
@@ -232,14 +232,17 @@ pub fn parse_cran_packages_md5(
                  ver: &mut Option<String>,
                  md5: &mut Option<String>,
                  count: &mut u64|
-     -> Result<(), String> {
+     -> Result<(), OmniCacheProxyError> {
         let p = pkg.take();
         let v = ver.take();
         let m = md5.take();
         if let (Some(p), Some(v)) = (p, v) {
             *count += 1;
             if *count > max_entries {
-                return Err(format!("CRAN PACKAGES exceeded {} entry cap", max_entries));
+                return Err(OmniCacheProxyError::EntryLimit {
+                    resource: "CRAN PACKAGES",
+                    limit: max_entries,
+                });
             }
             if let Some(hex_md5) = m {
                 out.insert((p, v), hex_md5);
@@ -299,11 +302,13 @@ struct IndexFetchOutcome {
 
 pub struct CranAdapter {
     routes: BTreeMap<String, CranRouteConfig>,
-    in_flight_index: Flights<String, Result<IndexFetchOutcome, String>>,
+    in_flight_index: Flights<String, Result<IndexFetchOutcome, OmniCacheProxyError>>,
 }
 
 impl CranAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, CranRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, CranRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_index: Flights::default(),
@@ -318,7 +323,7 @@ impl Upstream<'_, CranAdapter> {
         format!("{}/cran/{route_id}", self.public_base_url())
     }
 
-    fn policy_for(&self, route: &CranRouteConfig) -> Result<TargetPolicy, String> {
+    fn policy_for(&self, route: &CranRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
         build_target_policy(
             &route.upstream_base_url,
             &route.allowed_redirect_hosts,
@@ -514,7 +519,7 @@ impl Upstream<'_, CranAdapter> {
             Err(err) => ResourceRefreshResult {
                 resource: rel_path,
                 outcome: ResourceRefreshOutcome::Failed,
-                detail: Some(err),
+                detail: Some(err.to_string()),
             },
         }
     }
@@ -627,7 +632,7 @@ impl Upstream<'_, CranAdapter> {
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -641,7 +646,7 @@ impl Upstream<'_, CranAdapter> {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -693,12 +698,12 @@ impl Upstream<'_, CranAdapter> {
         filename: &str,
         default_ct: &str,
         force_revalidate: bool,
-    ) -> Result<IndexFetchOutcome, String> {
+    ) -> Result<IndexFetchOutcome, OmniCacheProxyError> {
         let flight_key = format!("{route_id}:{rel_path}:{force_revalidate}");
         let leader = match self.adapter.in_flight_index.join(flight_key).await {
             Flight::Leader(leader) => leader,
             Flight::Follower(Some(result)) => return result,
-            Flight::Follower(None) => return Err("CRAN index singleflight leader aborted".into()),
+            Flight::Follower(None) => return Err(OmniCacheProxyError::ReadCancelled),
         };
         let result = self
             .fetch_or_revalidate_index_inner(
@@ -721,12 +726,9 @@ impl Upstream<'_, CranAdapter> {
         filename: &str,
         default_ct: &str,
         force_revalidate: bool,
-    ) -> Result<IndexFetchOutcome, String> {
+    ) -> Result<IndexFetchOutcome, OmniCacheProxyError> {
         let key = cran_cache_key(route_id, "index", rel_path);
-        let prev_entry = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(e) => Some(e),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let prev_entry = self.lookup_for_forwarding(&key).await;
 
         if !force_revalidate
             && let Some(ref e) = prev_entry
@@ -736,7 +738,7 @@ impl Upstream<'_, CranAdapter> {
                 &HeaderMap::new(),
                 self.ctx.cache.clock().now_secs(),
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, e).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, e).await
         {
             let ct = find_header(&opened.meta.headers, "content-type")
                 .unwrap_or(default_ct)
@@ -795,7 +797,7 @@ impl Upstream<'_, CranAdapter> {
                 .cache
                 .revise_revalidated(&key, &prev, merged_validator.clone())
                 .await;
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &prev).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &prev).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -829,10 +831,7 @@ impl Upstream<'_, CranAdapter> {
             });
         }
 
-        let raw = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading CRAN index body: {e}"))?;
+        let raw = response_body.bytes().await?;
 
         if filename == "PACKAGES" || filename == "PACKAGES.gz" {
             parse_cran_packages_md5(
@@ -846,7 +845,10 @@ impl Upstream<'_, CranAdapter> {
             })?;
         } else if raw.len() > MAX_RDS_BYTES {
             self.ctx.metrics.record_integrity_failure();
-            return Err("CRAN .rds index exceeded 64 MiB cap".into());
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "CRAN .rds",
+                limit: MAX_RDS_BYTES as u64,
+            });
         }
 
         self.ctx.metrics.record_origin_fetch();
@@ -906,7 +908,7 @@ impl Upstream<'_, CranAdapter> {
         contrib_dir: &str,
         package: &str,
         version: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, OmniCacheProxyError> {
         let gz_rel = format!("{contrib_dir}/PACKAGES.gz");
         match self
             .fetch_or_revalidate_index(
@@ -930,10 +932,10 @@ impl Upstream<'_, CranAdapter> {
             }
             Ok(out) if out.status == StatusCode::NOT_FOUND => {}
             Ok(out) => {
-                return Err(format!(
-                    "CRAN {gz_rel} returned HTTP {}",
-                    out.status.as_u16()
-                ));
+                return Err(OmniCacheProxyError::DependencyStatus {
+                    resource: "PACKAGES.gz",
+                    status: out.status,
+                });
             }
             Err(e) => return Err(e),
         }
@@ -960,10 +962,10 @@ impl Upstream<'_, CranAdapter> {
                 Ok(map.get(&(package.to_owned(), version.to_owned())).cloned())
             }
             Ok(out) if out.status == StatusCode::NOT_FOUND => Ok(None),
-            Ok(out) => Err(format!(
-                "CRAN {plain_rel} returned HTTP {}",
-                out.status.as_u16()
-            )),
+            Ok(out) => Err(OmniCacheProxyError::DependencyStatus {
+                resource: "PACKAGES",
+                status: out.status,
+            }),
             Err(e) => Err(e),
         }
     }
@@ -1030,7 +1032,7 @@ impl Upstream<'_, CranAdapter> {
             "application/x-gzip"
         };
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
@@ -1056,7 +1058,7 @@ impl Upstream<'_, CranAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -1107,11 +1109,9 @@ impl Upstream<'_, CranAdapter> {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
-        let mut spool_writer = match self.ctx.spool.begin(content_len_hint) {
+        let spool_writer = match self.ctx.spool.begin(content_len_hint) {
             Ok(w) => w,
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -1152,41 +1152,9 @@ impl Upstream<'_, CranAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("CRAN package stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "CRAN package exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         let actual_sha256 = staged.sha256_hex().to_owned();

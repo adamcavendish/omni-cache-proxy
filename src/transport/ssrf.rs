@@ -3,6 +3,8 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 
+use crate::OmniCacheProxyError;
+
 use aioduct::runtime::Resolve;
 
 /// Returns `true` when `ip` is a loopback, RFC1918 private, link-local (including cloud metadata
@@ -72,35 +74,33 @@ impl SsrfGuardedResolver {
         }
     }
 
-    pub async fn resolve_and_validate(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    pub async fn resolve_and_validate(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, OmniCacheProxyError> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             if !self.allow_private && is_disallowed_public_ip(ip) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("blocked disallowed IP target `{ip}`"),
-                ));
+                return Err(OmniCacheProxyError::SsrfBlocked);
             }
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
 
-        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| OmniCacheProxyError::io("resolve target", e))?
+            .collect();
         if resolved.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                format!("DNS returned no addresses for `{host}:{port}`"),
+            return Err(OmniCacheProxyError::io(
+                "resolve target",
+                io::ErrorKind::AddrNotAvailable.into(),
             ));
         }
 
         if !self.allow_private {
             for addr in &resolved {
                 if is_disallowed_public_ip(addr.ip()) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "blocked disallowed IP `{}` resolved for host `{host}`",
-                            addr.ip()
-                        ),
-                    ));
+                    return Err(OmniCacheProxyError::SsrfBlocked);
                 }
             }
         }
@@ -117,13 +117,11 @@ impl Resolve for SsrfGuardedResolver {
         let this = *self;
         let host = host.to_owned();
         Box::pin(async move {
-            let addrs = this.resolve_and_validate(&host, port).await?;
-            addrs.into_iter().next().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    format!("no usable address for `{host}:{port}`"),
-                )
-            })
+            let addrs = this.resolve_all(&host, port).await?;
+            addrs
+                .into_iter()
+                .next()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no usable address"))
         })
     }
 
@@ -134,7 +132,16 @@ impl Resolve for SsrfGuardedResolver {
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>> {
         let this = *self;
         let host = host.to_owned();
-        Box::pin(async move { this.resolve_and_validate(&host, port).await })
+        Box::pin(async move {
+            this.resolve_and_validate(&host, port).await.map_err(|e| {
+                let kind = match e.root() {
+                    OmniCacheProxyError::SsrfBlocked => io::ErrorKind::PermissionDenied,
+                    OmniCacheProxyError::Io { kind, .. } => *kind,
+                    _ => io::ErrorKind::Other,
+                };
+                io::Error::new(kind, e)
+            })
+        })
     }
 }
 
@@ -187,7 +194,7 @@ mod tests {
             .resolve_and_validate("127.0.0.1", 80)
             .await
             .expect_err("loopback must be blocked");
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err, OmniCacheProxyError::SsrfBlocked);
     }
 
     #[tokio::test]

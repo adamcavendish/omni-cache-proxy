@@ -20,14 +20,14 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::PubRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
@@ -61,7 +61,7 @@ fn is_valid_package_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn decode_version_segment(raw: &str) -> Result<String, String> {
+fn decode_version_segment(raw: &str) -> Result<String, OmniCacheProxyError> {
     let decoded = raw.replace("%2B", "+").replace("%2b", "+");
     if decoded.is_empty()
         || decoded == "."
@@ -73,7 +73,7 @@ fn decode_version_segment(raw: &str) -> Result<String, String> {
         || decoded.contains('#')
         || decoded.bytes().any(|b| b <= 0x20 || b >= 0x7f)
     {
-        return Err(format!("invalid Pub version `{raw}`"));
+        return Err(OmniCacheProxyError::InvalidPath("Dart Pub"));
     }
     Ok(decoded)
 }
@@ -83,13 +83,13 @@ fn encode_version_for_url(version: &str) -> String {
 }
 
 /// Classifies and validates a `/pub/<route>/<remainder>` relative path.
-pub fn parse_pub_path(remainder: &str) -> Result<PubSurface, String> {
+pub fn parse_pub_path(remainder: &str) -> Result<PubSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty Dart Pub path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Dart Pub"));
     }
     if trimmed.contains('\\') || trimmed.contains('?') || trimmed.contains('#') {
-        return Err("invalid characters in Dart Pub path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Dart Pub"));
     }
 
     let segments: Vec<&str> = trimmed.split('/').collect();
@@ -116,9 +116,9 @@ pub fn parse_pub_path(remainder: &str) -> Result<PubSurface, String> {
             let stem = file.strip_suffix(".tar.gz").unwrap();
             let (pkg, ver_raw) = stem
                 .split_once('-')
-                .ok_or_else(|| format!("invalid Pub archive filename `{file}`"))?;
+                .ok_or(OmniCacheProxyError::InvalidPath("Dart Pub"))?;
             if !is_valid_package_name(pkg) {
-                return Err(format!("invalid Pub package name `{pkg}`"));
+                return Err(OmniCacheProxyError::InvalidPath("Dart Pub"));
             }
             let version = decode_version_segment(ver_raw)?;
             Ok(PubSurface::PackageArchive {
@@ -126,7 +126,7 @@ pub fn parse_pub_path(remainder: &str) -> Result<PubSurface, String> {
                 version,
             })
         }
-        _ => Err(format!("unsupported Dart Pub surface `{trimmed}`")),
+        _ => Err(OmniCacheProxyError::InvalidPath("Dart Pub")),
     }
 }
 
@@ -140,12 +140,15 @@ pub struct PubVersionArchiveInfo {
 pub fn parse_pub_versions_index(
     raw: &[u8],
     max_bytes: usize,
-) -> Result<HashMap<String, PubVersionArchiveInfo>, String> {
+) -> Result<HashMap<String, PubVersionArchiveInfo>, OmniCacheProxyError> {
     if raw.len() > max_bytes {
-        return Err(format!("Dart Pub metadata exceeded {} byte cap", max_bytes));
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "Dart Pub",
+            limit: max_bytes as u64,
+        });
     }
-    let val: serde_json::Value =
-        serde_json::from_slice(raw).map_err(|e| format!("invalid Dart Pub metadata JSON: {e}"))?;
+    let val: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|_| OmniCacheProxyError::InvalidMetadata("Dart Pub"))?;
     let mut out = HashMap::new();
 
     let mut insert_entry = |entry: &serde_json::Value| {
@@ -189,12 +192,15 @@ pub fn rewrite_pub_metadata_json(
     route_id: &str,
     package: &str,
     max_bytes: usize,
-) -> Result<Bytes, String> {
+) -> Result<Bytes, OmniCacheProxyError> {
     if raw.len() > max_bytes {
-        return Err(format!("Dart Pub metadata exceeded {} byte cap", max_bytes));
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "Dart Pub",
+            limit: max_bytes as u64,
+        });
     }
-    let mut val: serde_json::Value =
-        serde_json::from_slice(raw).map_err(|e| format!("invalid Dart Pub metadata JSON: {e}"))?;
+    let mut val: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|_| OmniCacheProxyError::InvalidMetadata("Dart Pub"))?;
     let base = public_base_url.trim_end_matches('/');
 
     let rewrite_obj = |obj: &mut serde_json::Map<String, serde_json::Value>| {
@@ -224,8 +230,7 @@ pub fn rewrite_pub_metadata_json(
         }
     }
 
-    let bytes = serde_json::to_vec(&val)
-        .map_err(|e| format!("failed to serialize rewritten Dart Pub JSON: {e}"))?;
+    let bytes = serde_json::to_vec(&val).map_err(|_| OmniCacheProxyError::Encode("Dart Pub"))?;
     Ok(Bytes::from(bytes))
 }
 
@@ -241,11 +246,13 @@ struct MetaFetchOutcome {
 
 pub struct PubAdapter {
     routes: BTreeMap<String, PubRouteConfig>,
-    in_flight_meta: Flights<String, Result<MetaFetchOutcome, String>>,
+    in_flight_meta: Flights<String, Result<MetaFetchOutcome, OmniCacheProxyError>>,
 }
 
 impl PubAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, PubRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, PubRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_meta: Flights::default(),
@@ -260,7 +267,7 @@ impl Upstream<'_, PubAdapter> {
         format!("{}/pub/{route_id}", self.public_base_url())
     }
 
-    fn policy_for(&self, route: &PubRouteConfig) -> Result<TargetPolicy, String> {
+    fn policy_for(&self, route: &PubRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
         build_target_policy(
             &route.upstream_base_url,
             &route.allowed_archive_hosts,
@@ -402,7 +409,7 @@ impl Upstream<'_, PubAdapter> {
             Err(err) => ResourceRefreshResult {
                 resource: pkg.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
-                detail: Some(err),
+                detail: Some(err.to_string()),
             },
         }
     }
@@ -514,7 +521,7 @@ impl Upstream<'_, PubAdapter> {
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -528,7 +535,7 @@ impl Upstream<'_, PubAdapter> {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 match rewrite_pub_metadata_json(
                     &opened.body,
                     self.public_base_url(),
@@ -603,7 +610,7 @@ impl Upstream<'_, PubAdapter> {
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -617,7 +624,7 @@ impl Upstream<'_, PubAdapter> {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(PUB_V2_ACCEPT)
                     .to_owned();
@@ -661,13 +668,13 @@ impl Upstream<'_, PubAdapter> {
         surface_name: &str,
         rel_path: &str,
         force_revalidate: bool,
-    ) -> Result<MetaFetchOutcome, String> {
+    ) -> Result<MetaFetchOutcome, OmniCacheProxyError> {
         let flight_key = format!("{route_id}:{surface_name}:{rel_path}:{force_revalidate}");
         let leader = match self.adapter.in_flight_meta.join(flight_key).await {
             Flight::Leader(leader) => leader,
             Flight::Follower(Some(result)) => return result,
             Flight::Follower(None) => {
-                return Err("Dart Pub metadata singleflight leader aborted".into());
+                return Err(OmniCacheProxyError::ReadCancelled);
             }
         };
         let result = self
@@ -689,12 +696,9 @@ impl Upstream<'_, PubAdapter> {
         surface_name: &str,
         rel_path: &str,
         force_revalidate: bool,
-    ) -> Result<MetaFetchOutcome, String> {
+    ) -> Result<MetaFetchOutcome, OmniCacheProxyError> {
         let key = pub_cache_key(route_id, surface_name, rel_path);
-        let prev_entry = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(e) => Some(e),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let prev_entry = self.lookup_for_forwarding(&key).await;
 
         if !force_revalidate
             && let Some(ref e) = prev_entry
@@ -704,7 +708,7 @@ impl Upstream<'_, PubAdapter> {
                 &HeaderMap::new(),
                 self.ctx.cache.clock().now_secs(),
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, e).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, e).await
         {
             let ct = find_header(&opened.meta.headers, "content-type")
                 .unwrap_or(PUB_V2_ACCEPT)
@@ -768,7 +772,7 @@ impl Upstream<'_, PubAdapter> {
                 .cache
                 .revise_revalidated(&key, &prev, merged_validator.clone())
                 .await;
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &prev).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &prev).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(PUB_V2_ACCEPT)
                     .to_owned();
@@ -802,24 +806,20 @@ impl Upstream<'_, PubAdapter> {
             });
         }
 
-        let raw_wire = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading Dart Pub metadata body: {e}"))?;
+        let raw_wire = response_body.bytes().await?;
         let raw = maybe_gunzip(&resp_headers, &raw_wire)?;
         if raw.len() > route.max_metadata_bytes as usize {
             self.ctx.metrics.record_integrity_failure();
-            return Err(format!(
-                "Dart Pub metadata `{rel_path}` exceeded cap ({} > {})",
-                raw.len(),
-                route.max_metadata_bytes
-            ));
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "Dart Pub",
+                limit: route.max_metadata_bytes,
+            });
         }
 
         // Validate JSON syntax before publishing.
         if serde_json::from_slice::<serde_json::Value>(&raw).is_err() {
             self.ctx.metrics.record_integrity_failure();
-            return Err(format!("Dart Pub `{rel_path}` returned invalid JSON"));
+            return Err(OmniCacheProxyError::InvalidMetadata("Dart Pub"));
         }
 
         self.ctx.metrics.record_origin_fetch();
@@ -884,7 +884,7 @@ impl Upstream<'_, PubAdapter> {
         let key = pub_cache_key(route_id, "archive", &resource_id);
         let default_ct = "application/gzip";
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
@@ -910,7 +910,7 @@ impl Upstream<'_, PubAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -1000,11 +1000,9 @@ impl Upstream<'_, PubAdapter> {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
-        let mut spool_writer = match self.ctx.spool.begin(content_len_hint) {
+        let spool_writer = match self.ctx.spool.begin(content_len_hint) {
             Ok(w) => w,
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -1045,41 +1043,9 @@ impl Upstream<'_, PubAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("Dart Pub archive stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "Dart Pub archive exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         let actual_sha256 = staged.sha256_hex().to_owned();

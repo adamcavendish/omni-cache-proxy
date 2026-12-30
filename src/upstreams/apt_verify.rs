@@ -3,36 +3,13 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::Path;
 
+use crate::OmniCacheProxyError;
+
 use flate2::read::GzDecoder;
 use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, SignedPublicKey};
-use thiserror::Error;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc2822;
 use xz2::read::XzDecoder;
-
-#[derive(Debug, Error)]
-pub enum AptVerifyError {
-    #[error("failed to load APT OpenPGP keyring `{path}`: {detail}")]
-    KeyringLoad { path: String, detail: String },
-    #[error("InRelease is not valid UTF-8")]
-    InvalidUtf8,
-    #[error("failed to parse OpenPGP cleartext signature: {0}")]
-    InvalidCleartext(String),
-    #[error("InRelease signature did not verify against any trusted key in route keyring")]
-    UntrustedSignature,
-    #[error("InRelease Date header missing or invalid: {0}")]
-    InvalidDate(String),
-    #[error("InRelease Date is too far in the future")]
-    FutureDate,
-    #[error("InRelease Valid-Until has expired (valid_until={valid_until}, now={now})")]
-    ExpiredValidUntil { valid_until: i64, now: i64 },
-    #[error("Packages index exceeded decompressed size limit ({limit} bytes)")]
-    DecompressionBomb { limit: u64 },
-    #[error("Packages index exceeded maximum entry limit ({limit})")]
-    EntryLimitExceeded { limit: u64 },
-    #[error("Packages decompression/read error: {0}")]
-    Io(#[from] io::Error),
-}
 
 #[derive(Debug, Clone)]
 pub struct AptKeyring {
@@ -41,15 +18,12 @@ pub struct AptKeyring {
 
 impl AptKeyring {
     /// Loads all OpenPGP public keys from a binary `.gpg` or ASCII-armored `.asc` keyring file.
-    pub fn from_file(path: &Path) -> Result<Self, AptVerifyError> {
-        let raw = fs::read(path).map_err(|e| AptVerifyError::KeyringLoad {
-            path: path.display().to_string(),
-            detail: e.to_string(),
-        })?;
-        Self::from_bytes(&raw, &path.display().to_string())
+    pub fn from_file(path: &Path) -> Result<Self, OmniCacheProxyError> {
+        let raw = fs::read(path).map_err(|e| OmniCacheProxyError::io("read OpenPGP keyring", e))?;
+        Self::from_bytes(&raw)
     }
 
-    pub fn from_bytes(raw: &[u8], label: &str) -> Result<Self, AptVerifyError> {
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, OmniCacheProxyError> {
         let mut keys = Vec::new();
         let trimmed = raw
             .iter()
@@ -58,36 +32,23 @@ impl AptKeyring {
             .unwrap_or(raw);
 
         if trimmed.starts_with(b"-----BEGIN PGP") {
-            let text = std::str::from_utf8(trimmed).map_err(|e| AptVerifyError::KeyringLoad {
-                path: label.to_owned(),
-                detail: e.to_string(),
-            })?;
-            let (iter, _) = SignedPublicKey::from_string_many(text).map_err(|e| {
-                AptVerifyError::KeyringLoad {
-                    path: label.to_owned(),
-                    detail: e.to_string(),
-                }
-            })?;
+            let text =
+                std::str::from_utf8(trimmed).map_err(|_| OmniCacheProxyError::InvalidKeyring)?;
+            let (iter, _) = SignedPublicKey::from_string_many(text)
+                .map_err(|_| OmniCacheProxyError::InvalidKeyring)?;
             for key in iter.flatten() {
                 keys.push(key);
             }
         } else {
-            let iter = SignedPublicKey::from_bytes_many(Cursor::new(raw)).map_err(|e| {
-                AptVerifyError::KeyringLoad {
-                    path: label.to_owned(),
-                    detail: e.to_string(),
-                }
-            })?;
+            let iter = SignedPublicKey::from_bytes_many(Cursor::new(raw))
+                .map_err(|_| OmniCacheProxyError::InvalidKeyring)?;
             for key in iter.flatten() {
                 keys.push(key);
             }
         }
 
         if keys.is_empty() {
-            return Err(AptVerifyError::KeyringLoad {
-                path: label.to_owned(),
-                detail: "keyring contains no valid OpenPGP public keys".into(),
-            });
+            return Err(OmniCacheProxyError::InvalidKeyring);
         }
         Ok(Self { keys })
     }
@@ -167,13 +128,14 @@ pub fn verify_inrelease(
     keyring: &AptKeyring,
     raw_bytes: &[u8],
     now_secs: i64,
-) -> Result<VerifiedRelease, AptVerifyError> {
-    let text = std::str::from_utf8(raw_bytes).map_err(|_| AptVerifyError::InvalidUtf8)?;
+) -> Result<VerifiedRelease, OmniCacheProxyError> {
+    let text = std::str::from_utf8(raw_bytes)
+        .map_err(|_| OmniCacheProxyError::InvalidUtf8("InRelease"))?;
     let (msg, _) = CleartextSignedMessage::from_string(text)
-        .map_err(|e| AptVerifyError::InvalidCleartext(e.to_string()))?;
+        .map_err(|_| OmniCacheProxyError::InvalidCleartext)?;
 
     if !keyring.verify_cleartext(&msg) {
-        return Err(AptVerifyError::UntrustedSignature);
+        return Err(OmniCacheProxyError::UntrustedSignature);
     }
 
     let signed_body = msg.text();
@@ -229,15 +191,15 @@ pub fn verify_inrelease(
         }
     }
 
-    let date_secs = date_secs.ok_or_else(|| AptVerifyError::InvalidDate("missing Date".into()))?;
+    let date_secs = date_secs.ok_or(OmniCacheProxyError::InvalidDate)?;
     // Reject signatures stamped >5 minutes in the future.
     if date_secs > now_secs.saturating_add(300) {
-        return Err(AptVerifyError::FutureDate);
+        return Err(OmniCacheProxyError::FutureDate);
     }
     if let Some(vu) = valid_until_secs
         && now_secs >= vu
     {
-        return Err(AptVerifyError::ExpiredValidUntil {
+        return Err(OmniCacheProxyError::ExpiredValidUntil {
             valid_until: vu,
             now: now_secs,
         });
@@ -251,12 +213,12 @@ pub fn verify_inrelease(
     })
 }
 
-fn parse_apt_date(raw: &str) -> Result<i64, AptVerifyError> {
+fn parse_apt_date(raw: &str) -> Result<i64, OmniCacheProxyError> {
     // Debian/Ubuntu Release files use RFC 2822 dates with `UTC` or `GMT` timezone suffix.
     let normalized = raw.replace(" UTC", " +0000").replace(" GMT", " +0000");
     OffsetDateTime::parse(&normalized, &Rfc2822)
         .map(|dt| dt.unix_timestamp())
-        .map_err(|e| AptVerifyError::InvalidDate(format!("`{raw}`: {e}")))
+        .map_err(|_| OmniCacheProxyError::InvalidDate)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,7 +301,7 @@ pub fn parse_packages_bounded(
     compression: PackagesCompression,
     max_decompressed_bytes: u64,
     max_entries: u64,
-) -> Result<HashMap<String, PackageDigest>, AptVerifyError> {
+) -> Result<HashMap<String, PackageDigest>, OmniCacheProxyError> {
     match compression {
         PackagesCompression::Plain => {
             parse_packages_reader(Cursor::new(raw_bytes), max_decompressed_bytes, max_entries)
@@ -355,7 +317,8 @@ pub fn parse_packages_bounded(
             max_entries,
         ),
         PackagesCompression::Zstd => {
-            let decoder = zstd::stream::read::Decoder::new(raw_bytes)?;
+            let decoder = zstd::stream::read::Decoder::new(raw_bytes)
+                .map_err(|_| OmniCacheProxyError::InvalidEncoding("zstd Packages"))?;
             parse_packages_reader(decoder, max_decompressed_bytes, max_entries)
         }
     }
@@ -365,7 +328,7 @@ fn parse_packages_reader<R: Read>(
     reader: R,
     max_decompressed_bytes: u64,
     max_entries: u64,
-) -> Result<HashMap<String, PackageDigest>, AptVerifyError> {
+) -> Result<HashMap<String, PackageDigest>, OmniCacheProxyError> {
     let mut bounded = BoundedReader::new(reader, max_decompressed_bytes);
     let mut buf_reader = BufReader::new(&mut bounded);
     let mut line = String::new();
@@ -379,10 +342,13 @@ fn parse_packages_reader<R: Read>(
                         filename: &mut Option<String>,
                         sha256: &mut Option<String>,
                         size: &mut Option<u64>|
-     -> Result<(), AptVerifyError> {
+     -> Result<(), OmniCacheProxyError> {
         if let (Some(f), Some(sha), Some(sz)) = (filename.take(), sha256.take(), size.take()) {
             if map.len() as u64 >= max_entries {
-                return Err(AptVerifyError::EntryLimitExceeded { limit: max_entries });
+                return Err(OmniCacheProxyError::EntryLimit {
+                    resource: "Packages",
+                    limit: max_entries,
+                });
             }
             map.insert(
                 f,
@@ -431,11 +397,12 @@ fn parse_packages_reader<R: Read>(
             Err(e) => {
                 drop(buf_reader);
                 if bounded.exceeded {
-                    return Err(AptVerifyError::DecompressionBomb {
+                    return Err(OmniCacheProxyError::ByteLimit {
+                        resource: "Packages",
                         limit: max_decompressed_bytes,
                     });
                 }
-                return Err(AptVerifyError::Io(e));
+                return Err(OmniCacheProxyError::decode("Packages", e));
             }
         }
     }
@@ -480,7 +447,10 @@ mod tests {
         assert!(bomb.len() < 1024);
         assert!(matches!(
             parse_packages_bounded(&bomb, PackagesCompression::Gzip, 4096, 100),
-            Err(AptVerifyError::DecompressionBomb { limit: 4096 })
+            Err(OmniCacheProxyError::ByteLimit {
+                resource: "Packages",
+                limit: 4096
+            })
         ));
     }
 
@@ -509,7 +479,7 @@ mod tests {
             .to_public_key()
             .to_armored_string(ArmorOptions::default())
             .unwrap();
-        let ring = AptKeyring::from_bytes(pub_armored.as_bytes(), "test.asc").unwrap();
+        let ring = AptKeyring::from_bytes(pub_armored.as_bytes()).unwrap();
         assert_eq!(ring.key_count(), 1);
 
         let sha = "a".repeat(64);
@@ -540,14 +510,14 @@ mod tests {
         // Expired clock must fail closed.
         assert!(matches!(
             verify_inrelease(&ring, signed.as_bytes(), 1_800_000_000),
-            Err(AptVerifyError::ExpiredValidUntil { .. })
+            Err(OmniCacheProxyError::ExpiredValidUntil { .. })
         ));
 
         // Tampered body must fail OpenPGP verification.
         let tampered = signed.replace("123", "124");
         assert!(matches!(
             verify_inrelease(&ring, tampered.as_bytes(), 1_797_600_000),
-            Err(AptVerifyError::UntrustedSignature)
+            Err(OmniCacheProxyError::UntrustedSignature)
         ));
     }
 }

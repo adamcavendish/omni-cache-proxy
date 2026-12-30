@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use super::{ConfigError, validate_http_url, validate_route_id};
+use super::{validate_http_url, validate_route_id};
+use crate::OmniCacheProxyError;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -544,25 +545,25 @@ struct Route<'a> {
 }
 
 impl Route<'_> {
-    fn require(&self, valid: bool, reason: &str) -> Result<(), ConfigError> {
+    fn require(&self, valid: bool, reason: &'static str) -> Result<(), OmniCacheProxyError> {
         if valid {
             Ok(())
         } else {
-            Err(ConfigError::Validation(format!(
-                "routes.{}.{} {reason}",
-                self.path, self.id
-            )))
+            Err(OmniCacheProxyError::config(
+                format!("routes.{}.{}", self.path, self.id),
+                reason,
+            ))
         }
     }
 
-    fn url(&self, url: &str) -> Result<(), ConfigError> {
+    fn url(&self, url: &str) -> Result<(), OmniCacheProxyError> {
         validate_http_url(
             url,
             &format!("routes.{}.{} upstream URL", self.path, self.id),
         )
     }
 
-    fn hosts(&self, list: &[String], required: bool) -> Result<(), ConfigError> {
+    fn hosts(&self, list: &[String], required: bool) -> Result<(), OmniCacheProxyError> {
         self.require(
             !required || !list.is_empty(),
             "requires at least one allowed host",
@@ -580,7 +581,7 @@ impl Route<'_> {
 }
 
 impl RoutesConfig {
-    pub(super) fn validate(&self, proxies: &super::Proxies) -> Result<(), ConfigError> {
+    pub(super) fn validate(&self, proxies: &super::Proxies) -> Result<(), OmniCacheProxyError> {
         // Git has no artifact retention policy. Dart's TOML name is "pub".
         macro_rules! check {
             ($field:ident, $name:expr, $ctx:ident, $r:ident, $url:ident, $ttl:expr, $extra:block) => {

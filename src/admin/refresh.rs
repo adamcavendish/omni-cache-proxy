@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
 
+use crate::OmniCacheProxyError;
 use crate::cache::clock::Clock;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -59,12 +60,6 @@ struct StoredJob {
     key: Option<(usize, String)>,
     resources: Vec<String>,
     status: watch::Sender<RefreshJobRecord>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum AdmissionError {
-    Conflict,
-    Busy,
 }
 
 pub(super) struct Admission {
@@ -133,7 +128,7 @@ impl RefreshManager {
         clock: &dyn Clock,
         request: &RefreshRequest,
         key: Option<(usize, String)>,
-    ) -> Result<Admission, AdmissionError> {
+    ) -> Result<Admission, OmniCacheProxyError> {
         let mut jobs = self.jobs.lock().await;
         if key.is_some()
             && let Some(job) = jobs.iter().find(|j| j.key == key)
@@ -143,7 +138,7 @@ impl RefreshManager {
                 || record.route_id != request.route_id
                 || job.resources != request.resources
             {
-                return Err(AdmissionError::Conflict);
+                return Err(OmniCacheProxyError::RefreshConflict);
             }
             return Ok(Admission {
                 worker: None,
@@ -156,13 +151,13 @@ impl RefreshManager {
             .count()
             >= MAX_RUNNING
         {
-            return Err(AdmissionError::Busy);
+            return Err(OmniCacheProxyError::RefreshBusy);
         }
         if jobs.len() == MAX_JOBS {
             let completed = jobs
                 .iter()
                 .position(|j| j.status.borrow().status != RefreshJobStatus::Running)
-                .ok_or(AdmissionError::Busy)?;
+                .ok_or(OmniCacheProxyError::RefreshBusy)?;
             jobs.remove(completed);
         }
 
@@ -261,7 +256,7 @@ mod tests {
         other.resources[0] = "express".into();
         assert!(matches!(
             manager.admit(&clock, &other, Some((0, "k".into()))).await,
-            Err(AdmissionError::Conflict)
+            Err(OmniCacheProxyError::RefreshConflict)
         ));
         assert!(
             manager
@@ -299,7 +294,7 @@ mod tests {
         }
         assert!(matches!(
             m.admit(&clock, &request(), None).await,
-            Err(AdmissionError::Busy)
+            Err(OmniCacheProxyError::RefreshBusy)
         ));
     }
 }

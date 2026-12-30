@@ -20,14 +20,14 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::MavenRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
@@ -110,34 +110,32 @@ pub enum MavenSurface {
 }
 
 /// Classifies and validates a `/maven/<route>/<remainder>` relative path.
-pub fn parse_maven_path(remainder: &str) -> Result<MavenSurface, String> {
+pub fn parse_maven_path(remainder: &str) -> Result<MavenSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty Maven repository path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Maven"));
     }
     if trimmed.contains('\\')
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
-        return Err("invalid characters in Maven repository path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Maven"));
     }
 
     let segments: Vec<&str> = trimmed.split('/').collect();
     if segments.len() < 2 {
-        return Err(format!(
-            "Maven path `{trimmed}` must contain group/artifact segments"
-        ));
+        return Err(OmniCacheProxyError::InvalidPath("Maven"));
     }
     for seg in &segments {
         if seg.is_empty() || *seg == "." || *seg == ".." {
-            return Err(format!("invalid Maven path segment `{seg}`"));
+            return Err(OmniCacheProxyError::InvalidPath("Maven"));
         }
     }
 
     let leaf = *segments.last().unwrap();
     if leaf.starts_with('.') {
-        return Err(format!("invalid Maven filename `{leaf}`"));
+        return Err(OmniCacheProxyError::InvalidPath("Maven"));
     }
 
     let is_snapshot = segments
@@ -154,7 +152,7 @@ pub fn parse_maven_path(remainder: &str) -> Result<MavenSurface, String> {
 
     if let Some((kind, stem)) = MavenSidecarKind::from_leaf(leaf) {
         if stem.is_empty() {
-            return Err(format!("invalid Maven sidecar filename `{leaf}`"));
+            return Err(OmniCacheProxyError::InvalidPath("Maven"));
         }
         if stem == "maven-metadata.xml" || stem == "archetype-catalog.xml" {
             return Ok(MavenSurface::Metadata {
@@ -176,15 +174,21 @@ pub fn parse_maven_path(remainder: &str) -> Result<MavenSurface, String> {
 }
 
 /// Parses a Maven checksum sidecar file (bare hex, `sha*sum` format, or OpenSSL format).
-pub fn parse_maven_checksum(raw: &[u8], expected_hex_len: usize) -> Result<String, String> {
+pub fn parse_maven_checksum(
+    raw: &[u8],
+    expected_hex_len: usize,
+) -> Result<String, OmniCacheProxyError> {
     if raw.len() > MAX_SIDECAR_BYTES {
-        return Err("Maven checksum sidecar exceeded 64 KiB cap".into());
+        return Err(OmniCacheProxyError::ByteLimit {
+            resource: "Maven checksum",
+            limit: 64 * 1024,
+        });
     }
-    let text = std::str::from_utf8(raw)
-        .map_err(|e| format!("Maven checksum sidecar is not valid UTF-8: {e}"))?;
+    let text =
+        std::str::from_utf8(raw).map_err(|_| OmniCacheProxyError::InvalidUtf8("Maven checksum"))?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err("empty Maven checksum sidecar".into());
+        return Err(OmniCacheProxyError::InvalidDigest("Maven"));
     }
 
     // Handle bare hex, `<hex>  <filename>`, or `SHA1(file)= <hex>`.
@@ -195,9 +199,7 @@ pub fn parse_maven_checksum(raw: &[u8], expected_hex_len: usize) -> Result<Strin
         }
     }
 
-    Err(format!(
-        "Maven checksum sidecar did not contain a valid {expected_hex_len}-char hex digest"
-    ))
+    Err(OmniCacheProxyError::InvalidDigest("Maven"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,20 +221,17 @@ struct MetaFetchOutcome {
 pub struct MavenAdapter {
     routes: BTreeMap<String, MavenRouteConfig>,
     keyrings: HashMap<String, AptKeyring>,
-    in_flight_meta: Flights<String, Result<MetaFetchOutcome, String>>,
+    in_flight_meta: Flights<String, Result<MetaFetchOutcome, OmniCacheProxyError>>,
 }
 
 impl MavenAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, MavenRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, MavenRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         let mut keyrings = HashMap::new();
         for (route_id, cfg) in &routes {
             if let Some(ref path) = cfg.keyring_path {
-                let kr = AptKeyring::from_file(path).map_err(|e| {
-                    format!(
-                        "failed to load OpenPGP keyring for Maven route `{route_id}` ({}): {e}",
-                        path.display()
-                    )
-                })?;
+                let kr = AptKeyring::from_file(path)?;
                 keyrings.insert(route_id.clone(), kr);
             }
         }
@@ -433,7 +432,7 @@ impl Upstream<'_, MavenAdapter> {
             Err(err) => ResourceRefreshResult {
                 resource: rel_path,
                 outcome: ResourceRefreshOutcome::Failed,
-                detail: Some(err),
+                detail: Some(err.to_string()),
             },
         }
     }
@@ -458,7 +457,7 @@ impl Upstream<'_, MavenAdapter> {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
-        if !force_revalidate && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if !force_revalidate && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             let reusable = !is_mutable
                 || can_reuse_without_revalidation(
                     &entry,
@@ -473,7 +472,7 @@ impl Upstream<'_, MavenAdapter> {
                     self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                     return build_not_modified(etag, "direct-hit");
                 }
-                if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                     let ct = find_header(&opened.meta.headers, "content-type")
                         .unwrap_or(default_ct)
                         .to_owned();
@@ -531,13 +530,13 @@ impl Upstream<'_, MavenAdapter> {
         sidecar: Option<MavenSidecarKind>,
         is_mutable: bool,
         force_revalidate: bool,
-    ) -> Result<MetaFetchOutcome, String> {
+    ) -> Result<MetaFetchOutcome, OmniCacheProxyError> {
         let flight_key = format!("{route_id}:{surface_name}:{rel_path}");
         let leader = match self.adapter.in_flight_meta.join(flight_key).await {
             Flight::Leader(leader) => leader,
             Flight::Follower(Some(result)) => return result,
             Flight::Follower(None) => {
-                return Err("Maven metadata singleflight leader dropped".into());
+                return Err(OmniCacheProxyError::ReadCancelled);
             }
         };
         let result = self
@@ -566,11 +565,11 @@ impl Upstream<'_, MavenAdapter> {
         sidecar: Option<MavenSidecarKind>,
         is_mutable: bool,
         force_revalidate: bool,
-    ) -> Result<MetaFetchOutcome, String> {
+    ) -> Result<MetaFetchOutcome, OmniCacheProxyError> {
         let key = maven_cache_key(route_id, surface_name, rel_path, "raw");
         let now = self.ctx.cache.clock().now_secs();
         let existing = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => {
+            Ok(Some(entry)) => {
                 let reusable = !force_revalidate
                     && (!is_mutable
                         || can_reuse_without_revalidation(
@@ -579,9 +578,7 @@ impl Upstream<'_, MavenAdapter> {
                             &HeaderMap::new(),
                             now,
                         ));
-                if reusable
-                    && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
-                {
+                if reusable && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                     let ct = find_header(&opened.meta.headers, "content-type")
                         .unwrap_or(default_ct)
                         .to_owned();
@@ -601,7 +598,11 @@ impl Upstream<'_, MavenAdapter> {
                 }
                 Some(entry)
             }
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
+            Ok(None) => None,
+            Err(error) => {
+                tracing::debug!(%error, "cache unavailable, forward to origin");
+                None
+            }
         };
 
         let upstream_url = format!(
@@ -631,7 +632,7 @@ impl Upstream<'_, MavenAdapter> {
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(entry) = existing
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await
         {
             let refreshed = merge_revalidated_validator(&entry.validator, &resp_headers);
             let _ = self
@@ -660,10 +661,7 @@ impl Upstream<'_, MavenAdapter> {
             });
         }
 
-        let raw = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading Maven response body: {e}"))?;
+        let raw = response_body.bytes().await?;
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(raw.len() as u64);
 
@@ -692,20 +690,23 @@ impl Upstream<'_, MavenAdapter> {
                         .is_ok_and(|s| s.contains("-----BEGIN PGP SIGNATURE-----"))
                 {
                     self.ctx.metrics.record_integrity_failure();
-                    return Err("invalid Maven .asc PGP signature sidecar".into());
+                    return Err(OmniCacheProxyError::InvalidSignature);
                 }
             }
         } else {
             // XML metadata sanity check
             if raw.len() > MAX_METADATA_BYTES {
                 self.ctx.metrics.record_integrity_failure();
-                return Err("Maven XML metadata exceeds 16 MiB safety cap".into());
+                return Err(OmniCacheProxyError::ByteLimit {
+                    resource: "Maven XML",
+                    limit: 16 * 1024 * 1024,
+                });
             }
             let text = std::str::from_utf8(&raw)
-                .map_err(|e| format!("Maven XML metadata is not valid UTF-8: {e}"))?;
+                .map_err(|_| OmniCacheProxyError::InvalidUtf8("Maven XML"))?;
             if !text.contains("<metadata") && !text.contains("<archetype-catalog") {
                 self.ctx.metrics.record_integrity_failure();
-                return Err("Maven metadata XML missing expected root element".into());
+                return Err(OmniCacheProxyError::InvalidMetadata("Maven"));
             }
         }
 
@@ -765,7 +766,7 @@ impl Upstream<'_, MavenAdapter> {
         route: &MavenRouteConfig,
         rel_path: &str,
         is_snapshot: bool,
-    ) -> Result<Option<ExpectedDigest>, String> {
+    ) -> Result<Option<ExpectedDigest>, OmniCacheProxyError> {
         // Prefer .sha256 when published upstream; fall back seamlessly to .sha1 (Maven Central / Clojars standard).
         let sha256_path = format!("{rel_path}.sha256");
         match self
@@ -787,10 +788,10 @@ impl Upstream<'_, MavenAdapter> {
             }
             Ok(out) if out.status == StatusCode::NOT_FOUND => {}
             Ok(out) => {
-                return Err(format!(
-                    "upstream .sha256 sidecar returned HTTP {}",
-                    out.status.as_u16()
-                ));
+                return Err(OmniCacheProxyError::DependencyStatus {
+                    resource: "Maven SHA-256",
+                    status: out.status,
+                });
             }
             Err(e) => return Err(e),
         }
@@ -814,10 +815,10 @@ impl Upstream<'_, MavenAdapter> {
                 Ok(Some(ExpectedDigest::Sha1(hex)))
             }
             Ok(out) if out.status == StatusCode::NOT_FOUND => Ok(None),
-            Ok(out) => Err(format!(
-                "upstream .sha1 sidecar returned HTTP {}",
-                out.status.as_u16()
-            )),
+            Ok(out) => Err(OmniCacheProxyError::DependencyStatus {
+                resource: "Maven SHA-1",
+                status: out.status,
+            }),
             Err(e) => Err(e),
         }
     }
@@ -835,7 +836,7 @@ impl Upstream<'_, MavenAdapter> {
         let default_ct = guess_maven_content_type(rel_path);
 
         // Fast path: check shared RustFS cache first.
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             let reusable = !is_snapshot
                 || can_reuse_without_revalidation(
                     &entry,
@@ -869,7 +870,7 @@ impl Upstream<'_, MavenAdapter> {
                         .fetch_add(served, Ordering::Relaxed);
                     return range_resp;
                 }
-                if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                     let ct = find_header(&opened.meta.headers, "content-type")
                         .unwrap_or(default_ct)
                         .to_owned();
@@ -966,11 +967,9 @@ impl Upstream<'_, MavenAdapter> {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
+        let spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -1019,41 +1018,9 @@ impl Upstream<'_, MavenAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("upstream Maven artifact stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream Maven artifact exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         let actual_sha256 = staged.sha256_hex().to_owned();
@@ -1122,7 +1089,7 @@ impl Upstream<'_, MavenAdapter> {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
                 &self.ctx.cache,
                 &key,
@@ -1181,7 +1148,10 @@ impl Upstream<'_, MavenAdapter> {
         };
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+        };
         self.ctx
             .metrics
             .pass_through
@@ -1221,7 +1191,7 @@ impl Upstream<'_, MavenAdapter> {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,
@@ -1259,7 +1229,7 @@ fn maven_cache_key(
     }
 }
 
-fn build_maven_policy(route: &MavenRouteConfig) -> Result<TargetPolicy, String> {
+fn build_maven_policy(route: &MavenRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
     build_target_policy(
         &route.upstream_base_url,
         &route.allowed_redirect_hosts,

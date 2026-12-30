@@ -18,16 +18,16 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
-use http_body_util::BodyExt;
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
 use super::Upstream;
+use super::common::{stage_body, staging_status};
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::CondaRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
@@ -61,21 +61,21 @@ pub enum CondaSurface {
 }
 
 /// Parses and validates a `/conda/<route>/<remainder>` relative path.
-pub fn parse_conda_path(remainder: &str) -> Result<CondaSurface, String> {
+pub fn parse_conda_path(remainder: &str) -> Result<CondaSurface, OmniCacheProxyError> {
     let trimmed = remainder.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("empty Conda channel path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Conda"));
     }
     if trimmed.contains('\\')
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
-        return Err("invalid characters in Conda channel path".into());
+        return Err(OmniCacheProxyError::InvalidPath("Conda"));
     }
     for seg in trimmed.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(format!("invalid Conda path segment `{seg}`"));
+            return Err(OmniCacheProxyError::InvalidPath("Conda"));
         }
     }
 
@@ -91,9 +91,7 @@ pub fn parse_conda_path(remainder: &str) -> Result<CondaSurface, String> {
     }
 
     if prefix.is_empty() {
-        return Err(format!(
-            "missing Conda subdir prefix before `{leaf}` (expected <subdir>/repodata.json or <subdir>/<pkg>)"
-        ));
+        return Err(OmniCacheProxyError::InvalidPath("Conda"));
     }
 
     match leaf {
@@ -115,7 +113,7 @@ pub fn parse_conda_path(remainder: &str) -> Result<CondaSurface, String> {
                 filename: leaf.to_owned(),
             })
         }
-        _ => Err(format!("unsupported Conda channel path `{trimmed}`")),
+        _ => Err(OmniCacheProxyError::InvalidPath("Conda")),
     }
 }
 
@@ -148,41 +146,44 @@ pub fn parse_conda_repodata(
     is_zst: bool,
     max_decompressed_bytes: u64,
     max_entries: u64,
-) -> Result<HashMap<String, CondaPackageAnchor>, String> {
+) -> Result<HashMap<String, CondaPackageAnchor>, OmniCacheProxyError> {
     let json_bytes: Vec<u8> = if is_zst {
         let decoder = zstd::stream::read::Decoder::new(raw)
-            .map_err(|e| format!("invalid zstd repodata stream: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::decode("zstd", e))?;
         let mut limited = decoder.take(max_decompressed_bytes.saturating_add(1));
         let mut out = Vec::new();
         limited
             .read_to_end(&mut out)
-            .map_err(|e| format!("zstd repodata decompression failed: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::decode("zstd", e))?;
         if (out.len() as u64) > max_decompressed_bytes {
-            return Err(format!(
-                "decompressed repodata exceeded max_repodata_decompressed_bytes ({max_decompressed_bytes})"
-            ));
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "Conda repodata",
+                limit: max_decompressed_bytes,
+            });
         }
         out
     } else {
         if (raw.len() as u64) > max_decompressed_bytes {
-            return Err(format!(
-                "repodata.json exceeded max_repodata_decompressed_bytes ({max_decompressed_bytes})"
-            ));
+            return Err(OmniCacheProxyError::ByteLimit {
+                resource: "Conda repodata",
+                limit: max_decompressed_bytes,
+            });
         }
         raw.to_vec()
     };
 
     let parsed: RawRepodata = serde_json::from_slice(&json_bytes)
-        .map_err(|e| format!("invalid Conda repodata JSON: {e}"))?;
+        .map_err(|_| OmniCacheProxyError::InvalidMetadata("Conda repodata"))?;
 
     let total_entries = parsed
         .packages
         .len()
         .saturating_add(parsed.packages_conda.len()) as u64;
     if total_entries > max_entries {
-        return Err(format!(
-            "repodata entry count {total_entries} exceeded max_repodata_entries ({max_entries})"
-        ));
+        return Err(OmniCacheProxyError::EntryLimit {
+            resource: "Conda repodata",
+            limit: max_entries,
+        });
     }
 
     let mut anchors = HashMap::with_capacity(total_entries as usize);
@@ -221,12 +222,14 @@ struct ParsedRepodataCacheEntry {
 
 pub struct CondaAdapter {
     routes: BTreeMap<String, CondaRouteConfig>,
-    in_flight_meta: Flights<String, Result<MetaFetchOutcome, String>>,
+    in_flight_meta: Flights<String, Result<MetaFetchOutcome, OmniCacheProxyError>>,
     parsed_repodata: RwLock<HashMap<String, ParsedRepodataCacheEntry>>,
 }
 
 impl CondaAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, CondaRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, CondaRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_meta: Flights::default(),
@@ -447,7 +450,7 @@ impl Upstream<'_, CondaAdapter> {
             Err(err) => ResourceRefreshResult {
                 resource: subdir.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
-                detail: Some(err),
+                detail: Some(err.to_string()),
             },
         }
     }
@@ -477,7 +480,7 @@ impl Upstream<'_, CondaAdapter> {
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -491,7 +494,7 @@ impl Upstream<'_, CondaAdapter> {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
@@ -548,13 +551,13 @@ impl Upstream<'_, CondaAdapter> {
         is_repodata: bool,
         is_zst: bool,
         force_revalidate: bool,
-    ) -> Result<MetaFetchOutcome, String> {
+    ) -> Result<MetaFetchOutcome, OmniCacheProxyError> {
         let flight_key = format!("{route_id}:{rel_path}:{representation}");
         let leader = match self.adapter.in_flight_meta.join(flight_key).await {
             Flight::Leader(leader) => leader,
             Flight::Follower(Some(result)) => return result,
             Flight::Follower(None) => {
-                return Err("Conda metadata singleflight leader dropped".into());
+                return Err(OmniCacheProxyError::ReadCancelled);
             }
         };
         let result = self
@@ -583,7 +586,7 @@ impl Upstream<'_, CondaAdapter> {
         is_repodata: bool,
         is_zst: bool,
         force_revalidate: bool,
-    ) -> Result<MetaFetchOutcome, String> {
+    ) -> Result<MetaFetchOutcome, OmniCacheProxyError> {
         let surface_name = if is_repodata {
             "repodata"
         } else {
@@ -592,7 +595,7 @@ impl Upstream<'_, CondaAdapter> {
         let key = conda_cache_key(route_id, surface_name, rel_path, representation);
         let now = self.ctx.cache.clock().now_secs();
         let existing = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => {
+            Ok(Some(entry)) => {
                 if !force_revalidate
                     && can_reuse_without_revalidation(
                         &entry,
@@ -600,7 +603,7 @@ impl Upstream<'_, CondaAdapter> {
                         &HeaderMap::new(),
                         now,
                     )
-                    && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
+                    && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await
                 {
                     let ct = find_header(&opened.meta.headers, "content-type")
                         .unwrap_or(default_ct)
@@ -622,7 +625,11 @@ impl Upstream<'_, CondaAdapter> {
                 }
                 Some(entry)
             }
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
+            Ok(None) => None,
+            Err(error) => {
+                tracing::debug!(%error, "cache unavailable, forward to origin");
+                None
+            }
         };
 
         let upstream_url = format!(
@@ -652,7 +659,7 @@ impl Upstream<'_, CondaAdapter> {
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(entry) = existing
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await
         {
             let refreshed_validator = merge_revalidated_validator(&entry.validator, &resp_headers);
             let _ = self
@@ -682,10 +689,7 @@ impl Upstream<'_, CondaAdapter> {
             });
         }
 
-        let raw = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading Conda metadata body: {e}"))?;
+        let raw = response_body.bytes().await?;
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(raw.len() as u64);
 
@@ -712,13 +716,13 @@ impl Upstream<'_, CondaAdapter> {
                 Ok(map) => Some(map),
                 Err(err) => {
                     self.ctx.metrics.record_integrity_failure();
-                    return Err(format!("Conda repodata validation failed: {err}"));
+                    return Err(err);
                 }
             }
         } else {
             if serde_json::from_slice::<serde_json::Value>(&raw).is_err() {
                 self.ctx.metrics.record_integrity_failure();
-                return Err("Conda channeldata.json is not valid JSON".into());
+                return Err(OmniCacheProxyError::InvalidMetadata("Conda repodata"));
             }
             None
         };
@@ -799,7 +803,7 @@ impl Upstream<'_, CondaAdapter> {
         route: &CondaRouteConfig,
         subdir_prefix: &str,
         filename: &str,
-    ) -> Result<Option<CondaPackageAnchor>, String> {
+    ) -> Result<Option<CondaPackageAnchor>, OmniCacheProxyError> {
         // Prefer repodata.json.zst (dramatically smaller on wire); fall back to repodata.json on 404.
         let zst_path = format!("{subdir_prefix}/repodata.json.zst");
         let (is_zst, outcome) = match self
@@ -831,18 +835,18 @@ impl Upstream<'_, CondaAdapter> {
                     )
                     .await?;
                 if !out.status.is_success() {
-                    return Err(format!(
-                        "upstream repodata.json returned HTTP {}",
-                        out.status.as_u16()
-                    ));
+                    return Err(OmniCacheProxyError::DependencyStatus {
+                        resource: "repodata.json",
+                        status: out.status,
+                    });
                 }
                 (false, out)
             }
             Ok(out) => {
-                return Err(format!(
-                    "upstream repodata.json.zst returned HTTP {}",
-                    out.status.as_u16()
-                ));
+                return Err(OmniCacheProxyError::DependencyStatus {
+                    resource: "repodata.json.zst",
+                    status: out.status,
+                });
             }
             Err(e) => return Err(e),
         };
@@ -890,7 +894,7 @@ impl Upstream<'_, CondaAdapter> {
         let key = conda_cache_key(route_id, "package", &rel_path, "pkg");
 
         // Fast path: already verified & published in shared RustFS cache.
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
@@ -916,7 +920,7 @@ impl Upstream<'_, CondaAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 self.ctx
                     .metrics
@@ -980,11 +984,9 @@ impl Upstream<'_, CondaAdapter> {
             .and_then(|s| s.parse::<u64>().ok())
             .or(anchor.size);
 
-        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
+        let spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => {
+            Err(e) if e.is_spool_limit() => {
                 let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -1019,41 +1021,9 @@ impl Upstream<'_, CondaAdapter> {
             }
         };
 
-        let mut body_stream = response_body;
-        let mut raw_bytes = Vec::new();
-        while let Some(frame_res) = body_stream.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        &format!("upstream Conda package stream failed: {e}"),
-                    );
-                }
-            };
-            if let Some(chunk) = frame.data_ref() {
-                if let Err(
-                    SpoolError::ObjectTooLarge { .. }
-                    | SpoolError::ConcurrentBudgetExhausted { .. },
-                ) = spool_writer.write_chunk(chunk)
-                {
-                    return text_error(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream Conda package exceeded single-object limit mid-stream",
-                    );
-                }
-                raw_bytes.extend_from_slice(chunk);
-            }
-        }
-
-        let staged = match spool_writer.finish() {
-            Ok(s) => s,
-            Err(e) => {
-                return text_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("spool finalize failed: {e}"),
-                );
-            }
+        let (raw_bytes, staged) = match stage_body(response_body, spool_writer).await {
+            Ok(data) => data,
+            Err(e) => return text_error(staging_status(&e), &e),
         };
         let actual_len = staged.size();
         let actual_sha256 = staged.sha256_hex().to_owned();
@@ -1107,7 +1077,7 @@ impl Upstream<'_, CondaAdapter> {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
                 &self.ctx.cache,
                 &key,
@@ -1162,7 +1132,10 @@ impl Upstream<'_, CondaAdapter> {
         };
         let status = resp.status();
         let (resp_headers, response_body) = resp.into_parts();
-        let body = response_body.bytes().await.unwrap_or_default();
+        let body = match response_body.bytes().await {
+            Ok(body) => body,
+            Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+        };
         self.ctx
             .metrics
             .pass_through
@@ -1194,7 +1167,7 @@ impl Upstream<'_, CondaAdapter> {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,
@@ -1225,7 +1198,7 @@ fn conda_cache_key(
     }
 }
 
-fn build_conda_policy(route: &CondaRouteConfig) -> Result<TargetPolicy, String> {
+fn build_conda_policy(route: &CondaRouteConfig) -> Result<TargetPolicy, OmniCacheProxyError> {
     build_target_policy(
         &route.upstream_base_url,
         &route.allowed_redirect_hosts,

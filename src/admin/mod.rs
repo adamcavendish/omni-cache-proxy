@@ -79,7 +79,7 @@ pub(crate) fn build_admin_router(state: AdminState) -> Router {
 async fn inventory(State(state): State<Arc<AdminState>>, Query(query): Query<Search>) -> Response {
     match state.replica.cache().inventory(query).await {
         Ok(page) => Json(page).into_response(),
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
+        Err(message) => error(StatusCode::BAD_REQUEST, &message.to_string()),
     }
 }
 
@@ -95,7 +95,7 @@ async fn versions(
     {
         Ok(Some(list)) => Json(list).into_response(),
         Ok(None) => error(StatusCode::NOT_FOUND, "index no longer available"),
-        Err(reason) => error(StatusCode::SERVICE_UNAVAILABLE, reason),
+        Err(reason) => error(StatusCode::SERVICE_UNAVAILABLE, &reason.to_string()),
     }
 }
 

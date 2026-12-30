@@ -11,11 +11,11 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use super::Upstream;
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::CratesIoRouteConfig;
 use crate::singleflight::{Flight, Flights};
 use crate::upstreams::common::{
@@ -45,7 +45,7 @@ impl ProxyHttpResponse {
         builder.body(self.body).expect("valid HTTP response")
     }
 
-    fn text_error(status: StatusCode, msg: &str) -> Self {
+    fn text_error(status: StatusCode, msg: &(impl std::fmt::Display + ?Sized)) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::CONTENT_TYPE,
@@ -54,7 +54,7 @@ impl ProxyHttpResponse {
         Self {
             status,
             headers,
-            body: Bytes::from(msg.to_owned()),
+            body: Bytes::from(msg.to_string()),
         }
     }
 }
@@ -76,11 +76,13 @@ struct IndexFetchOutcome {
 pub struct CratesIoAdapter {
     routes: BTreeMap<String, CratesIoRouteConfig>,
     /// In-process singleflight coalescing for concurrent sparse index refreshes.
-    in_flight_indexes: Flights<String, Result<IndexFetchOutcome, String>>,
+    in_flight_indexes: Flights<String, Result<IndexFetchOutcome, OmniCacheProxyError>>,
 }
 
 impl CratesIoAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, CratesIoRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, CratesIoRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self {
             routes,
             in_flight_indexes: Flights::default(),
@@ -167,10 +169,7 @@ impl Upstream<'_, CratesIoAdapter> {
         };
 
         let now = self.ctx.cache.clock().now_secs();
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         if let Some(ref entry) = cached
             && can_reuse_without_revalidation(
@@ -179,7 +178,7 @@ impl Upstream<'_, CratesIoAdapter> {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
             && let Ok((rewritten, downstream_etag)) =
                 self.rewrite_config_json(route_id, &opened.body)
         {
@@ -235,7 +234,7 @@ impl Upstream<'_, CratesIoAdapter> {
                 .revise_revalidated(&key, entry, validator)
                 .await;
 
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
                 && let Ok((rewritten, downstream_etag)) =
                     self.rewrite_config_json(route_id, &opened.body)
             {
@@ -318,11 +317,11 @@ impl Upstream<'_, CratesIoAdapter> {
         &self,
         route_id: &str,
         raw_json: &[u8],
-    ) -> Result<(Bytes, String), String> {
+    ) -> Result<(Bytes, String), OmniCacheProxyError> {
         let mut json_val: serde_json::Value = serde_json::from_slice(raw_json)
-            .map_err(|e| format!("invalid upstream config.json: {e}"))?;
+            .map_err(|_| OmniCacheProxyError::InvalidMetadata("config.json"))?;
         let Some(obj) = json_val.as_object_mut() else {
-            return Err("upstream config.json must be a JSON object".into());
+            return Err(OmniCacheProxyError::InvalidMetadata("config.json"));
         };
         let dl_template = format!(
             "{}/cargo/{route_id}/crates/{{crate}}/{{version}}/download",
@@ -353,10 +352,7 @@ impl Upstream<'_, CratesIoAdapter> {
 
         let key = sparse_index_cache_key(route_id, &sparse_path);
         let now = self.ctx.cache.clock().now_secs();
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         // Fast hot-window path: direct hit with ZERO origin calls and ZERO shard CAS writes!
         if let Some(ref entry) = cached
@@ -366,7 +362,7 @@ impl Upstream<'_, CratesIoAdapter> {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
             self.ctx
@@ -408,7 +404,7 @@ impl Upstream<'_, CratesIoAdapter> {
         route: &CratesIoRouteConfig,
         sparse_path: &str,
         force_bypass_window: bool,
-    ) -> Result<IndexFetchOutcome, String> {
+    ) -> Result<IndexFetchOutcome, OmniCacheProxyError> {
         if force_bypass_window {
             return self
                 .revalidate_sparse_index_from_origin(route_id, route, sparse_path)
@@ -435,12 +431,9 @@ impl Upstream<'_, CratesIoAdapter> {
         route_id: &str,
         route: &CratesIoRouteConfig,
         sparse_path: &str,
-    ) -> Result<IndexFetchOutcome, String> {
+    ) -> Result<IndexFetchOutcome, OmniCacheProxyError> {
         let key = sparse_index_cache_key(route_id, sparse_path);
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         let upstream_url = format!(
             "{}/{}",
@@ -491,7 +484,7 @@ impl Upstream<'_, CratesIoAdapter> {
                 .revise_revalidated(&key, entry, validator.clone())
                 .await;
 
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await {
                 self.ctx
                     .metrics
                     .revalidated_hits
@@ -521,7 +514,7 @@ impl Upstream<'_, CratesIoAdapter> {
                     .retire_generation(&key, entry.generation)
                     .await;
             }
-            let body = response_body.bytes().await.unwrap_or_default();
+            let body = response_body.bytes().await?;
             return Ok(IndexFetchOutcome {
                 status,
                 etag: None,
@@ -531,23 +524,23 @@ impl Upstream<'_, CratesIoAdapter> {
         }
 
         if status != StatusCode::OK {
-            return Err(format!("upstream sparse index returned HTTP {status}"));
+            return Err(OmniCacheProxyError::DependencyStatus {
+                resource: "sparse index",
+                status,
+            });
         }
 
-        let raw_bytes = response_body
-            .bytes()
-            .await
-            .map_err(|e| format!("failed reading sparse index body: {e}"))?;
+        let raw_bytes = response_body.bytes().await?;
         self.ctx.metrics.record_origin_fetch();
         self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
         let decoded = maybe_gunzip(&resp_headers, &raw_bytes)?;
         // Validate UTF-8 JSON-lines integrity before publishing.
         let text = std::str::from_utf8(&decoded)
-            .map_err(|_| "upstream sparse index is not valid UTF-8".to_owned())?;
+            .map_err(|_| OmniCacheProxyError::InvalidUtf8("sparse index"))?;
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let _: serde_json::Value = serde_json::from_str(line)
-                .map_err(|e| format!("invalid JSON line in sparse index: {e}"))?;
+                .map_err(|_| OmniCacheProxyError::InvalidMetadata("sparse index"))?;
         }
 
         let body_bytes = Bytes::from(decoded);
@@ -613,8 +606,14 @@ impl Upstream<'_, CratesIoAdapter> {
 
         let key = sparse_index_cache_key(route_id, &sparse_path);
         let prev_generation = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(e) => Some(e.generation),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
+            Ok(entry) => entry.map(|e| e.generation),
+            Err(error) => {
+                return ResourceRefreshResult {
+                    resource: crate_name.to_owned(),
+                    outcome: ResourceRefreshOutcome::Failed,
+                    detail: Some(error.to_string()),
+                };
+            }
         };
 
         match self
@@ -631,16 +630,14 @@ impl Upstream<'_, CratesIoAdapter> {
                 } else {
                     // Confirm new authoritative generation is actually visible in shared ledger!
                     match self.ctx.cache.lookup(&key).await {
-                        LookupResult::Hit(now_entry)
-                            if prev_generation != Some(now_entry.generation) =>
-                        {
+                        Ok(Some(now_entry)) if prev_generation != Some(now_entry.generation) => {
                             ResourceRefreshResult {
                                 resource: crate_name.to_owned(),
                                 outcome: ResourceRefreshOutcome::Updated,
                                 detail: Some(format!("generation {}", now_entry.generation)),
                             }
                         }
-                        LookupResult::Hit(_) => ResourceRefreshResult {
+                        Ok(Some(_)) => ResourceRefreshResult {
                             resource: crate_name.to_owned(),
                             outcome: ResourceRefreshOutcome::Unchanged,
                             detail: None,
@@ -664,7 +661,7 @@ impl Upstream<'_, CratesIoAdapter> {
             Err(err) => ResourceRefreshResult {
                 resource: crate_name.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
-                detail: Some(err),
+                detail: Some(err.to_string()),
             },
         }
     }
@@ -718,7 +715,7 @@ impl Upstream<'_, CratesIoAdapter> {
         });
 
         if let Some(ref key) = archive_key
-            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(key).await
+            && let Ok(Some(entry)) = self.ctx.cache.lookup(key).await
         {
             if *method == Method::HEAD {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
@@ -743,7 +740,7 @@ impl Upstream<'_, CratesIoAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(key, &entry).await {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 self.ctx
                     .metrics
@@ -792,7 +789,10 @@ impl Upstream<'_, CratesIoAdapter> {
         }
         if upstream_resp.status() != StatusCode::OK {
             let status = upstream_resp.status();
-            let body = upstream_resp.bytes().await.unwrap_or_default();
+            let body = match upstream_resp.bytes().await {
+                Ok(body) => body,
+                Err(e) => return ProxyHttpResponse::text_error(StatusCode::BAD_GATEWAY, &e),
+            };
             return ProxyHttpResponse {
                 status,
                 headers: HeaderMap::new(),
@@ -807,10 +807,10 @@ impl Upstream<'_, CratesIoAdapter> {
         // publishing or releasing completion to the client.
         let mut spool_writer = match self.ctx.spool.begin(content_len) {
             Ok(w) => Some(w),
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => None,
-            Err(_) => None,
+            Err(e) => {
+                tracing::debug!(%e, "forward without staging");
+                None
+            }
         };
 
         let mut hasher = Sha256::new();
@@ -944,13 +944,14 @@ impl Upstream<'_, CratesIoAdapter> {
         initial_url: &str,
         route: &'a CratesIoRouteConfig,
         method: &Method,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         let mut policy = build_target_policy(
             &route.upstream_download_url,
             &route.allowed_redirect_hosts,
             route.allow_private_upstream,
         )?;
-        let index = Url::parse(&route.upstream_index_url).map_err(|e| e.to_string())?;
+        let index =
+            Url::parse(&route.upstream_index_url).map_err(|_| OmniCacheProxyError::InvalidUrl)?;
         if let Some(host) = index.host_str() {
             policy.allowed_hosts.push(host.to_owned());
         }
@@ -976,11 +977,11 @@ impl Upstream<'_, CratesIoAdapter> {
         route: &CratesIoRouteConfig,
         sparse_path: &str,
         version: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, OmniCacheProxyError> {
         let key = sparse_index_cache_key(route_id, sparse_path);
         // Prefer cached index if readable; otherwise fetch from upstream sparse index.
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await
             && let Some(cksum) = parse_cksum_from_index(&opened.body, version)
         {
             return Ok(Some(cksum));
@@ -1051,7 +1052,7 @@ fn parse_cksum_from_index(body: &[u8], version: &str) -> Option<String> {
     None
 }
 
-fn maybe_gunzip(headers: &HeaderMap, raw: &[u8]) -> Result<Vec<u8>, String> {
+fn maybe_gunzip(headers: &HeaderMap, raw: &[u8]) -> Result<Vec<u8>, OmniCacheProxyError> {
     let is_gzip = headers
         .get(http::header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -1063,7 +1064,7 @@ fn maybe_gunzip(headers: &HeaderMap, raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     decoder
         .read_to_end(&mut out)
-        .map_err(|e| format!("gzip decode failed: {e}"))?;
+        .map_err(|e| OmniCacheProxyError::decode("gzip", e))?;
     Ok(out)
 }
 

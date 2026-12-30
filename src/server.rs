@@ -23,6 +23,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tower::ServiceExt;
 
+use crate::OmniCacheProxyError;
 use crate::admin::refresh::RefreshManager;
 use crate::admin::{AdminState, build_admin_router};
 use crate::cache::backend::ObjectStore;
@@ -187,7 +188,7 @@ pub async fn spawn_replica(
     store: Arc<dyn ObjectStore>,
     clock: impl Clock + 'static,
     admin_tokens: Vec<AdminTokenEntry>,
-) -> Result<RunningReplica, String> {
+) -> Result<RunningReplica, OmniCacheProxyError> {
     let mut keys = BTreeMap::new();
     keys.insert(
         "default".to_owned(),
@@ -213,7 +214,7 @@ pub async fn spawn_replica_with_keys(
     clock: impl Clock + 'static,
     admin_tokens: Vec<AdminTokenEntry>,
     signing_keys: SigningKeyRing,
-) -> Result<RunningReplica, String> {
+) -> Result<RunningReplica, OmniCacheProxyError> {
     let outbound = crate::transport::Outbound::load(&cfg)?;
     let cache = SharedCache::new(
         SharedCacheConfig {
@@ -233,8 +234,7 @@ pub async fn spawn_replica_with_keys(
         cfg.storage.cache_dir,
         cfg.storage.max_single_object_bytes,
         cfg.storage.max_concurrent_fill_bytes,
-    )
-    .map_err(|e| format!("failed to initialize cache_dir spool: {e}"))?;
+    )?;
 
     let context = crate::upstreams::Context {
         public_base_url: cfg.public_base_url,
@@ -250,36 +250,28 @@ pub async fn spawn_replica_with_keys(
         .fallback(handle_data_plane)
         .with_state(Arc::clone(&state));
 
-    let mtls_acceptor = if cfg.listeners.data_plane.auth_mode == DataPlaneAuthMode::Mtls {
-        let cert = cfg
-            .listeners
-            .data_plane
-            .tls_cert_path
-            .as_deref()
-            .ok_or_else(|| "mtls mode requires tls_cert_path".to_owned())?;
-        let key = cfg
-            .listeners
-            .data_plane
-            .tls_key_path
-            .as_deref()
-            .ok_or_else(|| "mtls mode requires tls_key_path".to_owned())?;
-        let ca = cfg
-            .listeners
-            .data_plane
-            .client_ca_path
-            .as_deref()
-            .ok_or_else(|| "mtls mode requires client_ca_path".to_owned())?;
-        Some(load_mtls_acceptor(cert, key, ca)?)
-    } else {
-        None
-    };
+    let mtls_acceptor =
+        if cfg.listeners.data_plane.auth_mode == DataPlaneAuthMode::Mtls {
+            let cert = cfg.listeners.data_plane.tls_cert_path.as_deref().ok_or(
+                OmniCacheProxyError::config("listeners", "mtls mode requires tls_cert_path"),
+            )?;
+            let key = cfg.listeners.data_plane.tls_key_path.as_deref().ok_or(
+                OmniCacheProxyError::config("listeners", "mtls mode requires tls_key_path"),
+            )?;
+            let ca = cfg.listeners.data_plane.client_ca_path.as_deref().ok_or(
+                OmniCacheProxyError::config("listeners", "mtls mode requires client_ca_path"),
+            )?;
+            Some(load_mtls_acceptor(cert, key, ca)?)
+        } else {
+            None
+        };
 
     let data_listener = TcpListener::bind(cfg.listeners.data_plane.bind)
         .await
-        .map_err(|e| format!("failed to bind data_plane listener: {e}"))?;
+        .map_err(|e| OmniCacheProxyError::io("bind data_plane listener", e))?;
     let data_plane_addr = data_listener
         .local_addr()
-        .map_err(|e| format!("data_plane local_addr failed: {e}"))?;
+        .map_err(|e| OmniCacheProxyError::io("data_plane local_addr", e))?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -289,13 +281,16 @@ pub async fn spawn_replica_with_keys(
             .listeners
             .apt_forward
             .bind
-            .ok_or_else(|| "apt_forward.bind is required when enabled".to_owned())?;
+            .ok_or(OmniCacheProxyError::config(
+                "listeners",
+                "apt_forward.bind is required when enabled",
+            ))?;
         let listener = TcpListener::bind(bind)
             .await
-            .map_err(|e| format!("failed to bind apt_forward listener: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::io("bind apt_forward listener", e))?;
         let bound_addr = listener
             .local_addr()
-            .map_err(|e| format!("apt_forward local_addr failed: {e}"))?;
+            .map_err(|e| OmniCacheProxyError::io("apt_forward local_addr", e))?;
 
         let proxy_auth_required = cfg.listeners.apt_forward.proxy_auth_required;
         let expected_proxy_auth = std::env::var("OCP_APT_PROXY_AUTH").ok();
@@ -362,10 +357,10 @@ pub async fn spawn_replica_with_keys(
 
     let admin_listener = TcpListener::bind(cfg.listeners.admin.bind)
         .await
-        .map_err(|e| format!("failed to bind admin listener: {e}"))?;
+        .map_err(|e| OmniCacheProxyError::io("bind admin listener", e))?;
     let admin_addr = admin_listener
         .local_addr()
-        .map_err(|e| format!("admin local_addr failed: {e}"))?;
+        .map_err(|e| OmniCacheProxyError::io("admin local_addr", e))?;
 
     let mut data_shutdown_rx = shutdown_rx.clone();
     let data_task = if let Some(acceptor) = mtls_acceptor {
@@ -557,17 +552,11 @@ impl ProxyHttpResponse {
     }
 }
 
-async fn read_post_body(method: &Method, body: Body) -> Result<Bytes, Response> {
+async fn read_post_body(method: &Method, body: Body) -> Result<Bytes, OmniCacheProxyError> {
     if *method == Method::POST {
         axum::body::to_bytes(body, 16 * 1024 * 1024)
             .await
-            .map_err(|_| {
-                (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body exceeds 16 MiB limit",
-                )
-                    .into_response()
-            })
+            .map_err(|_| OmniCacheProxyError::RequestTooLarge)
     } else {
         Ok(Bytes::new())
     }
@@ -610,7 +599,9 @@ async fn handle_data_plane(State(state): State<Arc<ReplicaState>>, req: Request<
         Ok(ReverseRoute::GitHub { route_id, surface }) => {
             let req_body = match read_post_body(&method, body).await {
                 Ok(b) => b,
-                Err(resp) => return resp,
+                Err(err) => {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, err.to_string()).into_response();
+                }
             };
             state
                 .github()
@@ -668,7 +659,9 @@ async fn handle_data_plane(State(state): State<Arc<ReplicaState>>, req: Request<
         }) => {
             let req_body = match read_post_body(&method, body).await {
                 Ok(b) => b,
-                Err(resp) => return resp,
+                Err(err) => {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, err.to_string()).into_response();
+                }
             };
             state
                 .git()

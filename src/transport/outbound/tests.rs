@@ -1,4 +1,5 @@
 use super::*;
+use crate::OmniCacheProxyError;
 use crate::transport::TargetPolicy;
 use crate::upstreams::common::send_get_following_redirects;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -53,7 +54,7 @@ async fn internal_proxy_permission_applies_only_to_that_endpoint() {
     };
     assert!(matches!(
         ApprovedTarget::approve("http://localhost:3128/", &policy).await,
-        Err(TransportError::SsrfBlocked(_))
+        Err(OmniCacheProxyError::SsrfBlocked)
     ));
 }
 
@@ -199,13 +200,20 @@ async fn proxied_body_timeout_and_truncation_fail_without_counting_missing_bytes
         url: "http://origin.test/".parse().unwrap(),
         peer_addr: "127.0.0.1:80".parse().unwrap(),
     };
-    for _ in 0..2 {
+    for timeout in [false, true] {
         let res = pool
             .route(ReadTimeout::Short, Some("first"), true, &metrics)
             .send(&target, Method::GET, HeaderMap::new(), None)
             .await
             .unwrap();
-        assert!(res.bytes().await.is_err());
+        assert_eq!(
+            res.bytes().await.unwrap_err(),
+            OmniCacheProxyError::Http {
+                proxied: true,
+                phase: HttpPhase::Body,
+                timeout
+            }
+        );
     }
     assert_eq!(metrics.snapshot().outbound_proxy_body_bytes, 6);
     assert_eq!(metrics.snapshot().outbound_proxy_errors, 2);

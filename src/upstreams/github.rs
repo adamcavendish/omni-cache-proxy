@@ -10,10 +10,10 @@ use url::Url;
 
 use super::Upstream;
 use super::git_mirror::Mirror;
+use crate::OmniCacheProxyError;
 use crate::cache::CacheKey;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
+use crate::cache::engine::FillOutcome;
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolError;
 use crate::config::GitHubRouteConfig;
 use crate::ingress::GitHubSurface;
 use crate::transport::{ApprovedTarget, TargetPolicy};
@@ -32,7 +32,9 @@ pub struct GitHubAdapter {
 }
 
 impl GitHubAdapter {
-    pub(crate) fn new(routes: BTreeMap<String, GitHubRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(
+        routes: BTreeMap<String, GitHubRouteConfig>,
+    ) -> Result<Self, OmniCacheProxyError> {
         Ok(Self { routes })
     }
 }
@@ -535,7 +537,7 @@ impl Upstream<'_, GitHubAdapter> {
             representation: "raw".into(),
         };
 
-        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+        if let Ok(Some(entry)) = self.ctx.cache.lookup(&key).await {
             if *method == Method::GET
                 && let Some((resp, served)) = try_serve_cached_range(
                     &self.ctx.cache,
@@ -556,7 +558,7 @@ impl Upstream<'_, GitHubAdapter> {
                     .fetch_add(served, Ordering::Relaxed);
                 return resp;
             }
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(&key, &entry).await {
                 self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 self.ctx
                     .metrics
@@ -598,7 +600,10 @@ impl Upstream<'_, GitHubAdapter> {
         };
         if resp.status() != StatusCode::OK {
             let status = resp.status();
-            let body = resp.bytes().await.unwrap_or_default();
+            let body = match resp.bytes().await {
+                Ok(body) => body,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+            };
             return ProxyHttpResponse {
                 status,
                 headers: HeaderMap::new(),
@@ -609,7 +614,7 @@ impl Upstream<'_, GitHubAdapter> {
         let (body_bytes, actual_sha, resp_headers, staged_ok) =
             match self.stream_and_verify_to_spool(resp).await {
                 Ok(v) => v,
-                Err(err_resp) => return err_resp,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
             };
 
         if actual_sha != action.oid || body_bytes.len() as u64 != action.size {
@@ -750,10 +755,7 @@ impl Upstream<'_, GitHubAdapter> {
             representation: format!("accept={accept};ver={api_version}"),
         };
 
-        let cached = match self.ctx.cache.lookup(&key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(&key).await;
 
         let mut req_headers = HeaderMap::new();
         req_headers.insert(
@@ -802,7 +804,7 @@ impl Upstream<'_, GitHubAdapter> {
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(ref entry) = cached
-            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
+            && let Ok(Some(opened)) = self.ctx.cache.open_full(&key, entry).await
         {
             let mut validator = entry.validator.clone();
             let fresh = extract_validator_summary(&resp_headers);
@@ -1102,7 +1104,9 @@ impl Upstream<'_, GitHubAdapter> {
         for hop in 0..=MAX_REDIRECT_HOPS {
             let cur_parsed = match Url::parse(&current_url) {
                 Ok(u) => u,
-                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &format!("invalid URL: {e}")),
+                Err(_) => {
+                    return text_error(StatusCode::BAD_GATEWAY, &OmniCacheProxyError::InvalidUrl);
+                }
             };
             let cur_host = cur_parsed
                 .host_str()
@@ -1121,10 +1125,7 @@ impl Upstream<'_, GitHubAdapter> {
                 representation: "raw".into(),
             };
 
-            let cached = match self.ctx.cache.lookup(&candidate_key).await {
-                LookupResult::Hit(entry) => Some(entry),
-                LookupResult::Miss | LookupResult::Unavailable(_) => None,
-            };
+            let cached = self.lookup_for_forwarding(&candidate_key).await;
 
             let mut hop_headers = HeaderMap::new();
             hop_headers.insert(
@@ -1171,10 +1172,10 @@ impl Upstream<'_, GitHubAdapter> {
             {
                 let next = match cur_parsed.join(loc) {
                     Ok(u) => u,
-                    Err(e) => {
+                    Err(_) => {
                         return text_error(
                             StatusCode::BAD_GATEWAY,
-                            &format!("invalid GitHub redirect: {e}"),
+                            &OmniCacheProxyError::InvalidRedirect,
                         );
                     }
                 };
@@ -1219,10 +1220,7 @@ impl Upstream<'_, GitHubAdapter> {
         client_headers: &HeaderMap,
         retention_ttl_secs: i64,
     ) -> ProxyHttpResponse {
-        let cached = match self.ctx.cache.lookup(key).await {
-            LookupResult::Hit(entry) => Some(entry),
-            LookupResult::Miss | LookupResult::Unavailable(_) => None,
-        };
+        let cached = self.lookup_for_forwarding(key).await;
 
         let mut req_headers = HeaderMap::new();
         req_headers.insert(
@@ -1337,7 +1335,7 @@ impl Upstream<'_, GitHubAdapter> {
                 return resp;
             }
 
-            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+            if let Ok(Some(opened)) = self.ctx.cache.open_full(key, entry).await {
                 self.ctx
                     .metrics
                     .revalidated_hits
@@ -1375,7 +1373,10 @@ impl Upstream<'_, GitHubAdapter> {
 
         if status != StatusCode::OK {
             let (resp_headers, response_body) = resp.into_parts();
-            let body = response_body.bytes().await.unwrap_or_default();
+            let body = match response_body.bytes().await {
+                Ok(body) => body,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
+            };
             self.ctx.metrics.record_origin_bytes(body.len() as u64);
             let mut headers = HeaderMap::new();
             if let Some(ct) = resp_headers.get(http::header::CONTENT_TYPE) {
@@ -1399,7 +1400,7 @@ impl Upstream<'_, GitHubAdapter> {
         let (body_bytes, actual_sha, resp_headers, staged_ok) =
             match self.stream_and_verify_to_spool(resp).await {
                 Ok(v) => v,
-                Err(err_resp) => return err_resp,
+                Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e),
             };
 
         self.ctx.metrics.record_origin_fetch();
@@ -1495,15 +1496,13 @@ impl Upstream<'_, GitHubAdapter> {
         url: &str,
         headers: &HeaderMap,
         body: Bytes,
-    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, OmniCacheProxyError> {
         let policy = self.build_target_policy(route, url);
-        let target = ApprovedTarget::approve(url, &policy)
-            .await
-            .map_err(|e| format!("GitHub upstream target denied: {e}"))?;
+        let target = ApprovedTarget::approve(url, &policy).await?;
         let client = self.client_for(route);
 
         if !matches!(*method, Method::GET | Method::HEAD | Method::POST) {
-            return Err(format!("unsupported HTTP method {method}"));
+            return Err(OmniCacheProxyError::UnsupportedMethod);
         }
         let mut outbound = HeaderMap::new();
         for (name, val) in headers {
@@ -1520,7 +1519,6 @@ impl Upstream<'_, GitHubAdapter> {
                 (!body.is_empty()).then_some(body),
             )
             .await
-            .map_err(|e| format!("GitHub upstream request failed: {e}"))
     }
 
     async fn fetch_following_allowed_redirects<'a>(
@@ -1530,7 +1528,7 @@ impl Upstream<'_, GitHubAdapter> {
         start_url: &str,
         headers: &HeaderMap,
         allow_auth_on_first_origin: bool,
-    ) -> Result<(crate::transport::UpstreamResponse<'a>, String), String> {
+    ) -> Result<(crate::transport::UpstreamResponse<'a>, String), OmniCacheProxyError> {
         let mut current_url = start_url.to_owned();
         let mut hop_headers = headers.clone();
         hop_headers.remove(http::header::PROXY_AUTHORIZATION);
@@ -1544,7 +1542,7 @@ impl Upstream<'_, GitHubAdapter> {
 
         for _ in 0..=MAX_REDIRECT_HOPS {
             let cur_parsed =
-                Url::parse(&current_url).map_err(|e| format!("invalid redirect URL: {e}"))?;
+                Url::parse(&current_url).map_err(|_| OmniCacheProxyError::InvalidRedirect)?;
             let resp = self
                 .send_single_hop(route, method, &current_url, &hop_headers, Bytes::new())
                 .await?;
@@ -1556,7 +1554,7 @@ impl Upstream<'_, GitHubAdapter> {
             {
                 let next = cur_parsed
                     .join(loc)
-                    .map_err(|e| format!("invalid redirect Location: {e}"))?;
+                    .map_err(|_| OmniCacheProxyError::InvalidRedirect)?;
                 // Strip credentials permanently once any hop changes scheme, host or port.
                 if cur_parsed.origin() != next.origin() {
                     hop_headers.remove(http::header::AUTHORIZATION);
@@ -1567,7 +1565,7 @@ impl Upstream<'_, GitHubAdapter> {
             }
             return Ok((resp, current_url));
         }
-        Err("exceeded maximum GitHub redirect hops".into())
+        Err(OmniCacheProxyError::RedirectLimit)
     }
 
     async fn fetch_following_allowed_redirects_raw(
@@ -1681,15 +1679,15 @@ impl Upstream<'_, GitHubAdapter> {
     async fn stream_and_verify_to_spool(
         &self,
         resp: crate::transport::UpstreamResponse<'_>,
-    ) -> Result<(Bytes, String, HeaderMap, bool), ProxyHttpResponse> {
+    ) -> Result<(Bytes, String, HeaderMap, bool), OmniCacheProxyError> {
         let content_len = resp.content_length();
         let (resp_headers, mut body_stream) = resp.into_parts();
         let mut spool_writer = match self.ctx.spool.begin(content_len) {
             Ok(w) => Some(w),
-            Err(
-                SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
-            ) => None,
-            Err(_) => None,
+            Err(e) => {
+                tracing::debug!(%e, "forward without staging");
+                None
+            }
         };
 
         let mut hasher = Sha256::new();
@@ -1697,12 +1695,7 @@ impl Upstream<'_, GitHubAdapter> {
         let mut total_bytes = 0u64;
 
         while let Some(frame_res) = body_stream.frame().await {
-            let frame = frame_res.map_err(|e| {
-                text_error(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("upstream GitHub body stream interrupted: {e}"),
-                )
-            })?;
+            let frame = frame_res?;
             if let Ok(chunk) = frame.into_data() {
                 total_bytes += chunk.len() as u64;
                 buf.extend_from_slice(&chunk);
@@ -1721,14 +1714,11 @@ impl Upstream<'_, GitHubAdapter> {
             && total_bytes != expected_len
         {
             self.ctx.metrics.record_integrity_failure();
-            return Err(text_error(
-                StatusCode::BAD_GATEWAY,
-                "upstream GitHub payload truncated",
-            ));
+            return Err(OmniCacheProxyError::Truncated("GitHub"));
         }
 
         let sha_hex = hex::encode(hasher.finalize());
-        let staged_ok = spool_writer.and_then(|w| w.finish().ok()).is_some();
+        let staged_ok = spool_writer.is_some_and(|w| w.finish().is_ok());
         Ok((Bytes::from(buf), sha_hex, resp_headers, staged_ok))
     }
 }
@@ -1936,7 +1926,7 @@ fn build_binary_response(
     }
 }
 
-fn text_error(status: StatusCode, msg: &str) -> ProxyHttpResponse {
+fn text_error(status: StatusCode, msg: &(impl std::fmt::Display + ?Sized)) -> ProxyHttpResponse {
     let mut headers = HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
@@ -1945,7 +1935,7 @@ fn text_error(status: StatusCode, msg: &str) -> ProxyHttpResponse {
     ProxyHttpResponse {
         status,
         headers,
-        body: Bytes::from(msg.to_owned()),
+        body: Bytes::from(msg.to_string()),
     }
 }
 

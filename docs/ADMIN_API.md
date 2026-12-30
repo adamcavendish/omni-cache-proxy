@@ -32,6 +32,21 @@ The following paths are relative to `/admin/api`.
 | `GET /refresh/{id}` | Status and per-resource results on the replica that accepted the job. Use the returned `refresh_id`. |
 | `POST /gc` | Retire expired entries and collect eligible objects. Check `failed_shards` even on HTTP 200. |
 
+## Partial failures
+
+HTTP 200 can include incomplete results. Check `unreadable_shards` before
+using inventory totals and inspect each refresh result before starting a
+build. For refresh retries, keep the same request and idempotency key on
+the accepting replica. Resolve a conflicting key (409) before retrying.
+Wait for capacity when the queue is full (429).
+
+For GC, `failed_shards` counts shards with at least one failure. Each
+`shards[].error` is `null` on success or a diagnostic string on failure.
+A shard can reclaim some objects and report a failure in the same sweep.
+Failed deletions stay charged until a later sweep confirms removal. Use
+the counts for automation. Diagnostic text can change and excludes raw
+storage response bodies.
+
 ## Inspect a shared entry
 
 Set `OCP_ADMIN_READ_TOKEN` in your shell to a read token. To inspect the

@@ -1,24 +1,15 @@
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::OmniCacheProxyError;
+
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 const REPO_PREFIX: &str = ".ocp-git-";
 const SPOOL_FILE_PREFIX: &str = ".ocp-spool-";
-
-#[derive(Debug, Error)]
-pub enum SpoolError {
-    #[error("object exceeds max_single_object_bytes ({limit} bytes)")]
-    ObjectTooLarge { limit: u64 },
-    #[error("concurrent fill budget exhausted ({limit} bytes)")]
-    ConcurrentBudgetExhausted { limit: u64 },
-    #[error("spool I/O error: {0}")]
-    Io(#[from] io::Error),
-}
 
 /// Manages stateless in-flight write staging files inside the configured `cache-dir`.
 ///
@@ -38,8 +29,9 @@ impl SpoolManager {
         cache_dir: PathBuf,
         max_single_object_bytes: u64,
         max_concurrent_fill_bytes: u64,
-    ) -> io::Result<Self> {
-        fs::create_dir_all(&cache_dir)?;
+    ) -> Result<Self, OmniCacheProxyError> {
+        fs::create_dir_all(&cache_dir)
+            .map_err(|e| OmniCacheProxyError::io("create cache directory", e))?;
         cleanup_stale_spool_files(&cache_dir)?;
         Ok(Self {
             cache_dir,
@@ -64,10 +56,11 @@ impl SpoolManager {
     }
 
     /// Charge native Git's scratch files to the same budget as HTTP staging.
-    pub(crate) fn git_workspace(&self, bytes: u64) -> Result<GitWorkspace, SpoolError> {
+    pub(crate) fn git_workspace(&self, bytes: u64) -> Result<GitWorkspace, OmniCacheProxyError> {
         let dir = tempfile::Builder::new()
             .prefix(REPO_PREFIX)
-            .tempdir_in(&self.cache_dir)?;
+            .tempdir_in(&self.cache_dir)
+            .map_err(|e| OmniCacheProxyError::io("create Git workspace", e))?;
         reserve(&self.in_flight_bytes, self.max_concurrent_fill_bytes, bytes)?;
         Ok(GitWorkspace {
             dir,
@@ -80,7 +73,7 @@ impl SpoolManager {
 
     /// Starts a new staging file. If `expected_len` is already known to exceed the single-object
     /// cap, fails immediately without creating a file on disk.
-    pub fn begin(&self, expected_len: Option<u64>) -> Result<SpoolWriter, SpoolError> {
+    pub fn begin(&self, expected_len: Option<u64>) -> Result<SpoolWriter, OmniCacheProxyError> {
         self.prepare(expected_len)()
     }
 
@@ -89,7 +82,7 @@ impl SpoolManager {
     pub(crate) fn prepare(
         &self,
         expected_len: Option<u64>,
-    ) -> impl FnOnce() -> Result<SpoolWriter, SpoolError> + use<> {
+    ) -> impl FnOnce() -> Result<SpoolWriter, OmniCacheProxyError> + use<> {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path = self
@@ -102,12 +95,13 @@ impl SpoolManager {
             if let Some(len) = expected_len
                 && len > max_single_object_bytes
             {
-                return Err(SpoolError::ObjectTooLarge {
+                return Err(OmniCacheProxyError::ObjectTooLarge {
                     limit: max_single_object_bytes,
                 });
             }
 
-            let file = File::create(&path)?;
+            let file =
+                File::create(&path).map_err(|e| OmniCacheProxyError::io("create spool file", e))?;
 
             Ok(SpoolWriter {
                 file,
@@ -124,12 +118,12 @@ impl SpoolManager {
     }
 }
 
-fn reserve(counter: &AtomicU64, limit: u64, len: u64) -> Result<(), SpoolError> {
+fn reserve(counter: &AtomicU64, limit: u64, len: u64) -> Result<(), OmniCacheProxyError> {
     // Reserve process-wide concurrent fill budget atomically.
     let mut current = counter.load(Ordering::Acquire);
     loop {
         if len > limit.saturating_sub(current) {
-            return Err(SpoolError::ConcurrentBudgetExhausted { limit });
+            return Err(OmniCacheProxyError::ConcurrentBudgetExhausted { limit });
         }
         match counter.compare_exchange_weak(
             current,
@@ -193,11 +187,16 @@ pub struct SpoolWriter {
 }
 
 impl SpoolWriter {
+    #[cfg(test)]
+    pub(crate) fn fail_writes(&mut self) {
+        self.file = File::open(self.spool.path()).unwrap();
+    }
+
     pub(crate) fn reader(&self) -> Arc<SpoolFile> {
         self.spool.clone()
     }
 
-    pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), SpoolError> {
+    pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), OmniCacheProxyError> {
         let len = chunk.len() as u64;
         let next = self
             .spool
@@ -205,7 +204,7 @@ impl SpoolWriter {
             .load(Ordering::Relaxed)
             .saturating_add(len);
         if next > self.max_single_object_bytes {
-            return Err(SpoolError::ObjectTooLarge {
+            return Err(OmniCacheProxyError::ObjectTooLarge {
                 limit: self.max_single_object_bytes,
             });
         }
@@ -216,15 +215,17 @@ impl SpoolWriter {
         )?;
         if let Err(err) = self.file.write_all(chunk) {
             self.spool.in_flight_bytes.fetch_sub(len, Ordering::AcqRel);
-            return Err(SpoolError::Io(err));
+            return Err(OmniCacheProxyError::io("write spool file", err));
         }
         self.hasher.update(chunk);
         self.spool.written.store(next, Ordering::Relaxed);
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<StagedObject, SpoolError> {
-        self.file.flush()?;
+    pub fn finish(mut self) -> Result<StagedObject, OmniCacheProxyError> {
+        self.file
+            .flush()
+            .map_err(|e| OmniCacheProxyError::io("flush spool file", e))?;
         Ok(StagedObject {
             spool: self.spool,
             sha256_hex: hex::encode(self.hasher.finalize()),
@@ -252,17 +253,24 @@ impl StagedObject {
     }
 }
 
-fn cleanup_stale_spool_files(dir: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+fn cleanup_stale_spool_files(dir: &Path) -> Result<(), OmniCacheProxyError> {
+    for entry in
+        fs::read_dir(dir).map_err(|e| OmniCacheProxyError::io("scan spool directory", e))?
+    {
+        let entry = entry.map_err(|e| OmniCacheProxyError::io("read spool entry", e))?;
         if let Some(name) = entry.file_name().to_str()
             && name.starts_with(SPOOL_FILE_PREFIX)
         {
-            let _ = fs::remove_file(entry.path());
+            fs::remove_file(entry.path())
+                .map_err(|e| OmniCacheProxyError::io("remove stale spool", e))?;
         } else if entry.file_name().to_string_lossy().starts_with(REPO_PREFIX)
-            && entry.file_type()?.is_dir()
+            && entry
+                .file_type()
+                .map_err(|e| OmniCacheProxyError::io("inspect spool entry", e))?
+                .is_dir()
         {
-            fs::remove_dir_all(entry.path())?;
+            fs::remove_dir_all(entry.path())
+                .map_err(|e| OmniCacheProxyError::io("remove Git workspace", e))?;
         }
     }
     Ok(())
@@ -329,7 +337,7 @@ mod tests {
 
         assert!(matches!(
             manager.begin(Some(11)),
-            Err(SpoolError::ObjectTooLarge { limit: 10 })
+            Err(OmniCacheProxyError::ObjectTooLarge { limit: 10 })
         ));
 
         let mut w1 = manager.begin(None).unwrap();
@@ -337,7 +345,7 @@ mod tests {
         let mut w2 = manager.begin(None).unwrap();
         assert!(matches!(
             w2.write_chunk(b"12345"),
-            Err(SpoolError::ConcurrentBudgetExhausted { limit: 12 })
+            Err(OmniCacheProxyError::ConcurrentBudgetExhausted { limit: 12 })
         ));
 
         drop(w2);

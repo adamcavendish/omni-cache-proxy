@@ -56,6 +56,18 @@ shards. Conditional writes (`If-None-Match` and `If-Match`) protect concurrent
 updates. Each shard accounts for reserved, published, retiring and quarantined
 bytes against its budget. Adding a replica leaves the total budget unchanged.
 
+On a conditional index write conflict (409 or 412), Omni rereads the shard
+and retries within a fixed limit. If an immutable object already exists or
+a write may have succeeded without a usable reply, Omni retains the charge
+and quarantines any outstanding ticket. A lost publication reply alone
+never authorizes deletion of the object.
+
+An unreadable shard cannot initialize an empty index. Routes that allow
+forwarding can still serve requests while storage is degraded. A failed
+upstream body read before a buffered response is sent returns 502. If
+streaming has already started, the reader receives an interrupted body.
+Neither path publishes the incomplete object.
+
 Give the process write access to `storage.cache_dir` for temporary files
 during verification, upload and Git negotiation. Give each replica its own
 directory. Persistent reads come from object storage.
