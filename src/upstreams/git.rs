@@ -1,24 +1,19 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 
+use super::Upstream;
 use super::git_mirror::{Mirror, shareable};
-use crate::admin::metrics::ProxyMetrics;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolManager;
 use crate::config::GitRouteConfig;
-use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
+use crate::transport::{ApprovedTarget, TargetPolicy};
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, RedirectMode, build_target_policy, find_header, maybe_gunzip,
     send_get_following_redirects, send_read_following_redirects, text_error,
@@ -139,72 +134,24 @@ struct RefsFetchOutcome {
 }
 
 pub struct GitAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, GitRouteConfig>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_refs: Mutex<HashMap<String, RefsFlightRx>>,
 }
 
 impl GitAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, GitRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
+    pub(crate) fn new(routes: HashMap<String, GitRouteConfig>) -> Result<Self, String> {
+        Ok(Self {
             routes,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_refs: Mutex::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(GitAdapter, GitRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&GitRouteConfig> {
-        self.routes.get(route_id)
-    }
-
+impl Upstream<'_, GitAdapter> {
     pub fn git_prefix_url(&self, route_id: &str) -> String {
-        format!("{}/git/{route_id}/", self.public_base_url)
-    }
-
-    fn client_for(&self, route: &GitRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
+        format!("{}/git/{route_id}/", self.ctx.public_base_url)
     }
 
     /// Main HTTP handler for `/git/<route_id>/<remainder>`.
@@ -217,7 +164,7 @@ impl GitAdapter {
         client_headers: &HeaderMap,
         req_body: Bytes,
     ) -> ProxyHttpResponse {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(StatusCode::NOT_FOUND, "unknown Git Smart HTTP route");
         };
 
@@ -262,7 +209,8 @@ impl GitAdapter {
                         "only service=git-upload-pack is supported on Git Smart HTTP routes",
                     );
                 }
-                self.metrics
+                self.ctx
+                    .metrics
                     .git_info_refs_requests
                     .fetch_add(1, Ordering::Relaxed);
                 let mut resp = if is_private {
@@ -296,7 +244,8 @@ impl GitAdapter {
                         "only POST is permitted on /git-upload-pack",
                     );
                 }
-                self.metrics
+                self.ctx
+                    .metrics
                     .git_upload_pack_requests
                     .fetch_add(1, Ordering::Relaxed);
                 let policy = match build_git_policy(route) {
@@ -304,16 +253,16 @@ impl GitAdapter {
                     Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
                 };
                 let mirror = Mirror {
-                    cache: &self.cache,
-                    spool: &self.spool,
-                    metrics: &self.metrics,
+                    cache: &self.ctx.cache,
+                    spool: &self.ctx.spool,
+                    metrics: &self.ctx.metrics,
                     client: self.client_for(route),
                     policy: &policy,
                     ecosystem: "git",
                     route_id,
                     repo: &repo_path,
                     base: &route.upstream_base_url,
-                    revision: self.config_revision,
+                    revision: self.ctx.config_revision,
                     ttl: route.metadata_retention_ttl_secs,
                 };
                 let mut response = mirror
@@ -342,7 +291,7 @@ impl GitAdapter {
         route_id: &str,
         raw_repo: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: raw_repo.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -422,13 +371,13 @@ impl GitAdapter {
             representation: format!(
                 "{}:{}:{}",
                 proto.representation(),
-                self.config_revision,
+                self.ctx.config_revision,
                 route.upstream_base_url.trim_end_matches('/')
             ),
         };
 
-        let now = self.clock.now_secs();
-        let cached = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -441,10 +390,11 @@ impl GitAdapter {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
-            self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             let ct = find_header(&opened.meta.headers, "content-type")
@@ -462,7 +412,7 @@ impl GitAdapter {
 
         let flight_key = format!("{route_id}:{}:{repo_path}", proto.representation());
         let (is_leader, mut rx, tx_opt) = {
-            let mut guard = self.in_flight_refs.lock().await;
+            let mut guard = self.adapter.in_flight_refs.lock().await;
             if let Some(existing) = guard.get(&flight_key) {
                 (false, existing.clone(), None)
             } else {
@@ -484,7 +434,8 @@ impl GitAdapter {
                             body: outcome.body,
                         };
                     }
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .cache_served_bytes
                         .fetch_add(outcome.body.len() as u64, Ordering::Relaxed);
                     build_refs_response(
@@ -509,7 +460,7 @@ impl GitAdapter {
             .await;
 
         {
-            let mut guard = self.in_flight_refs.lock().await;
+            let mut guard = self.adapter.in_flight_refs.lock().await;
             guard.remove(&flight_key);
         }
         if let Some(tx) = tx_opt {
@@ -604,10 +555,15 @@ impl GitAdapter {
             }
             validator.upstream_max_age_secs = updated.upstream_max_age_secs;
             validator.upstream_age_secs = updated.upstream_age_secs;
-            let _ = self.cache.revise_revalidated(key, entry, validator).await;
+            let _ = self
+                .ctx
+                .cache
+                .revise_revalidated(key, entry, validator)
+                .await;
 
-            if let OpenResult::Hit(opened) = self.cache.open_full(key, entry).await {
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
                 let ct = find_header(&opened.meta.headers, "content-type")
@@ -628,10 +584,12 @@ impl GitAdapter {
             .bytes()
             .await
             .map_err(|e| format!("failed reading Git info/refs: {e}"))?;
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
 
@@ -654,7 +612,8 @@ impl GitAdapter {
         }
 
         if !is_valid_upload_pack_refs(&body) {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err("upstream Git info/refs payload is not a valid Smart HTTP pkt-line".into());
@@ -674,9 +633,10 @@ impl GitAdapter {
                 headers: vec![("content-type".into(), content_type.clone())],
                 sha256_hex: sha,
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let _ = self
+                .ctx
                 .cache
                 .fill_bytes(
                     key,
@@ -724,21 +684,12 @@ impl GitAdapter {
             }
         };
 
-        let mut req = match self.client_for(route).post(target.url.as_str()) {
-            Ok(r) => r.force_addr(target.peer_addr),
-            Err(e) => {
-                return text_error(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("Git upload-pack request build failed: {e}"),
-                );
-            }
-        };
-
+        let mut headers = HeaderMap::new();
         let ua = client_headers
             .get(http::header::USER_AGENT)
             .cloned()
             .unwrap_or_else(|| HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT));
-        req = req.header(http::header::USER_AGENT, ua);
+        headers.insert(http::header::USER_AGENT, ua);
 
         for hdr_name in [
             http::header::CONTENT_TYPE,
@@ -747,19 +698,23 @@ impl GitAdapter {
             HeaderName::from_static("git-protocol"),
         ] {
             if let Some(val) = client_headers.get(&hdr_name) {
-                req = req.header(hdr_name, val.clone());
+                headers.insert(hdr_name, val.clone());
             }
         }
         if is_private {
             if let Some(auth) = client_headers.get(http::header::AUTHORIZATION) {
-                req = req.header(http::header::AUTHORIZATION, auth.clone());
+                headers.insert(http::header::AUTHORIZATION, auth.clone());
             }
             if let Some(cookie) = client_headers.get(http::header::COOKIE) {
-                req = req.header(http::header::COOKIE, cookie.clone());
+                headers.insert(http::header::COOKIE, cookie.clone());
             }
         }
 
-        let resp = match req.body(req_body).send().await {
+        let resp = match self
+            .client_for(route)
+            .send(&target, Method::POST, headers, Some(req_body))
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 return text_error(
@@ -777,8 +732,12 @@ impl GitAdapter {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -845,8 +804,12 @@ impl GitAdapter {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -875,7 +838,7 @@ impl GitAdapter {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,

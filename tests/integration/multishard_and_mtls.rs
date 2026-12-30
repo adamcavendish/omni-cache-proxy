@@ -224,11 +224,14 @@ async fn data_plane_mtls_enforces_client_cert_and_allows_valid_client() {
             metadata_retention_ttl_secs: 3600,
             artifact_retention_ttl_secs: 3600,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
     let cfg = Config {
         schema_version: 1,
+        proxies: Default::default(),
+        transport: Default::default(),
         storage_epoch: 1,
         config_revision: 1,
         public_base_url: "https://localhost".into(),

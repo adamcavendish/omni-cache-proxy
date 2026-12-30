@@ -208,7 +208,8 @@ async fn run_admin_gc_scenario(store: Arc<dyn ObjectStore>) {
         config_revision: 1,
     };
     let fill = replica
-        .cache
+        .state
+        .cache()
         .fill_bytes(&key, &meta, payload, ValidatorSummary::default(), 60)
         .await;
     assert!(matches!(fill, FillOutcome::Published(_)));

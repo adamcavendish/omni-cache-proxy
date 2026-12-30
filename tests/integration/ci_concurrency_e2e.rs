@@ -247,6 +247,7 @@ async fn spawn_ci_replica(
             metadata_retention_ttl_secs: 3600,
             artifact_retention_ttl_secs: 86400,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
     let mut apt = BTreeMap::new();
@@ -262,11 +263,14 @@ async fn spawn_ci_replica(
             max_packages_decompressed_bytes: 1024 * 1024,
             max_packages_entries: 10_000,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
     let cfg = Config {
         schema_version: 1,
+        proxies: Default::default(),
+        transport: Default::default(),
         storage_epoch: 1,
         config_revision: 1,
         public_base_url: "http://127.0.0.1:0".into(),

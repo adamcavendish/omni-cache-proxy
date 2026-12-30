@@ -231,6 +231,7 @@ fn make_config(upstream_addr: SocketAddr, spool_dir: &Path, public_base: &str) -
             metadata_retention_ttl_secs: 86400,
             artifact_retention_ttl_secs: 2_592_000,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
     base_test_config(
@@ -382,7 +383,7 @@ async fn run_nuget_scenario(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(evil.status(), StatusCode::BAD_GATEWAY);
-    assert!(replica_a.metrics.snapshot().integrity_failures >= 1);
+    assert!(replica_a.state.metrics().snapshot().integrity_failures >= 1);
 
     // 5. FlatContainer versions index 304 revalidation + scoped refresh picks up v2.
     let ver1 = client
@@ -411,8 +412,8 @@ async fn run_nuget_scenario(store: Arc<dyn ObjectStore>) {
 
     upstream.version_two.store(true, Ordering::Relaxed);
     let refresh = replica_a
-        .adapters
-        .nuget
+        .state
+        .nuget()
         .force_refresh_resource("default", "Newtonsoft.Json")
         .await;
     assert_eq!(refresh.outcome, ResourceRefreshOutcome::Updated);

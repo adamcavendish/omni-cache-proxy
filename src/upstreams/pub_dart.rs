@@ -15,26 +15,22 @@
 //!   and strict `private-pass-through` for `Authorization`/`Cookie`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use tokio::sync::{Mutex, watch};
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::PubRouteConfig;
-use crate::transport::{TargetPolicy, build_upstream_client};
+use crate::transport::TargetPolicy;
 use crate::upstreams::Ecosystem;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, RedirectMode, build_not_modified, build_target_policy, find_header,
@@ -246,80 +242,24 @@ struct MetaFetchOutcome {
 }
 
 pub struct PubAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, PubRouteConfig>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_meta: Mutex<HashMap<String, MetaFlightRx>>,
 }
 
 impl PubAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, PubRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| format!("failed to build public Pub client: {e}"))?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| format!("failed to build private Pub client: {e}"))?;
-
-        Ok(Arc::new(Self {
-            public_base_url,
-            config_revision,
+    pub(crate) fn new(routes: HashMap<String, PubRouteConfig>) -> Result<Self, String> {
+        Ok(Self {
             routes,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_meta: Mutex::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn public_base_url(&self) -> &str {
-        &self.public_base_url
-    }
+upstream_routes!(PubAdapter, PubRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&PubRouteConfig> {
-        self.routes.get(route_id)
-    }
-
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
-
+impl Upstream<'_, PubAdapter> {
     pub fn hosted_url(&self, route_id: &str) -> String {
-        format!(
-            "{}/pub/{route_id}",
-            self.public_base_url.trim_end_matches('/')
-        )
-    }
-
-    fn client_for(&self, route: &PubRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
+        format!("{}/pub/{route_id}", self.ctx.public_base_url)
     }
 
     fn policy_for(&self, route: &PubRouteConfig) -> Result<TargetPolicy, String> {
@@ -337,7 +277,7 @@ impl PubAdapter {
         remainder: &str,
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(
                 StatusCode::NOT_FOUND,
                 &format!("unknown Dart Pub route `{route_id}`"),
@@ -360,7 +300,8 @@ impl PubAdapter {
         if client_headers.contains_key(http::header::AUTHORIZATION)
             || client_headers.contains_key(http::header::COOKIE)
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .pub_private_pass_through
                 .fetch_add(1, Ordering::Relaxed);
             let mut resp = self
@@ -379,14 +320,16 @@ impl PubAdapter {
 
         let mut resp = match surface {
             PubSurface::PackageMetadata { package } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .pub_metadata_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_package_metadata(route_id, route, &package, client_headers)
                     .await
             }
             PubSurface::PackageAdvisories { package } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .pub_metadata_requests
                     .fetch_add(1, Ordering::Relaxed);
                 let rel = format!("api/packages/{package}/advisories");
@@ -394,7 +337,8 @@ impl PubAdapter {
                     .await
             }
             PubSurface::PackageArchive { package, version } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .pub_archive_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_package_archive(route_id, route, &package, &version, client_headers)
@@ -414,7 +358,7 @@ impl PubAdapter {
         route_id: &str,
         resource_raw: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: resource_raw.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -531,8 +475,12 @@ impl PubAdapter {
                 );
             }
         };
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -564,14 +512,14 @@ impl PubAdapter {
     ) -> ProxyHttpResponse {
         let rel = format!("api/packages/{package}");
         let key = pub_cache_key(route_id, "metadata", &rel);
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         let force_revalidate = client_headers
             .get(http::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -582,20 +530,21 @@ impl PubAdapter {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 match rewrite_pub_metadata_json(
                     &opened.body,
-                    &self.public_base_url,
+                    &self.ctx.public_base_url,
                     route_id,
                     package,
                     route.max_metadata_bytes as usize,
                 ) {
                     Ok(rewritten) => {
-                        self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                        self.metrics
+                        self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                        self.ctx
+                            .metrics
                             .cache_served_bytes
                             .fetch_add(rewritten.len() as u64, Ordering::Relaxed);
                         return build_simple_response(
@@ -621,7 +570,7 @@ impl PubAdapter {
                 }
                 match rewrite_pub_metadata_json(
                     &out.body,
-                    &self.public_base_url,
+                    &self.ctx.public_base_url,
                     route_id,
                     package,
                     route.max_metadata_bytes as usize,
@@ -652,14 +601,14 @@ impl PubAdapter {
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
         let key = pub_cache_key(route_id, "advisories", rel_path);
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         let force_revalidate = client_headers
             .get(http::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -670,15 +619,16 @@ impl PubAdapter {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(PUB_V2_ACCEPT)
                     .to_owned();
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_simple_response(&ct, opened.body, etag, last_mod, "direct-hit");
@@ -719,7 +669,7 @@ impl PubAdapter {
     ) -> Result<MetaFetchOutcome, String> {
         let flight_key = format!("{route_id}:{surface_name}:{rel_path}:{force_revalidate}");
         let (tx, is_leader) = {
-            let mut guard = self.in_flight_meta.lock().await;
+            let mut guard = self.adapter.in_flight_meta.lock().await;
             if let Some(existing) = guard.get(&flight_key) {
                 let mut rx = existing.clone();
                 drop(guard);
@@ -749,7 +699,7 @@ impl PubAdapter {
             .await;
 
         if is_leader {
-            let mut guard = self.in_flight_meta.lock().await;
+            let mut guard = self.adapter.in_flight_meta.lock().await;
             guard.remove(&flight_key);
             let _ = tx.send(Some(result.clone()));
         }
@@ -765,7 +715,7 @@ impl PubAdapter {
         force_revalidate: bool,
     ) -> Result<MetaFetchOutcome, String> {
         let key = pub_cache_key(route_id, surface_name, rel_path);
-        let prev_entry = match self.cache.lookup(&key).await {
+        let prev_entry = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(e) => Some(e),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -776,9 +726,9 @@ impl PubAdapter {
                 e,
                 route.revalidate_after_secs,
                 &HeaderMap::new(),
-                self.clock.now_secs(),
+                self.ctx.clock.now_secs(),
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, e).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, e).await
         {
             let ct = find_header(&opened.meta.headers, "content-type")
                 .unwrap_or(PUB_V2_ACCEPT)
@@ -838,17 +788,20 @@ impl PubAdapter {
         {
             let merged_validator = merge_revalidated_validator(&prev.validator, &resp_headers);
             let _ = self
+                .ctx
                 .cache
                 .revise_revalidated(&key, &prev, merged_validator.clone())
                 .await;
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &prev).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &prev).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(PUB_V2_ACCEPT)
                     .to_owned();
-                self.metrics
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return Ok(MetaFetchOutcome {
@@ -879,7 +832,8 @@ impl PubAdapter {
             .map_err(|e| format!("failed reading Dart Pub metadata body: {e}"))?;
         let raw = maybe_gunzip(&resp_headers, &raw_wire)?;
         if raw.len() > route.max_metadata_bytes as usize {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err(format!(
@@ -891,16 +845,19 @@ impl PubAdapter {
 
         // Validate JSON syntax before publishing.
         if serde_json::from_slice::<serde_json::Value>(&raw).is_err() {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err(format!("Dart Pub `{rel_path}` returned invalid JSON"));
         }
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw.len() as u64, Ordering::Relaxed);
 
@@ -919,9 +876,10 @@ impl PubAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 content_length: raw.len() as u64,
                 sha256_hex: sha256_hex(&raw),
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -962,15 +920,15 @@ impl PubAdapter {
         let key = pub_cache_key(route_id, "archive", &resource_id);
         let default_ct = "application/gzip";
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
             if let Some((range_resp, served)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -981,18 +939,20 @@ impl PubAdapter {
             )
             .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_simple_response(&ct, opened.body, etag, last_mod, "direct-hit");
@@ -1032,7 +992,8 @@ impl PubAdapter {
         };
 
         if route.require_sha256 && ver_info.archive_sha256.is_none() {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1078,7 +1039,7 @@ impl PubAdapter {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
-        let mut spool_writer = match self.spool.begin(content_len_hint) {
+        let mut spool_writer = match self.ctx.spool.begin(content_len_hint) {
             Ok(w) => w,
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -1092,16 +1053,19 @@ impl PubAdapter {
                         );
                     }
                 };
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_full_fetches
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 if let Some(ref expected) = ver_info.archive_sha256
                     && sha256_hex(&body) != *expected
                 {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return text_error(
@@ -1109,7 +1073,10 @@ impl PubAdapter {
                         "oversize Dart Pub archive failed archive_sha256 verification",
                     );
                 }
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
+                    .pass_through
+                    .fetch_add(1, Ordering::Relaxed);
                 return build_simple_response(
                     default_ct,
                     body,
@@ -1166,17 +1133,20 @@ impl PubAdapter {
         let actual_sha256 = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
         if let Some(ref expected) = ver_info.archive_sha256
             && actual_sha256 != *expected
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1201,9 +1171,10 @@ impl PubAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 content_length: body.len() as u64,
                 sha256_hex: actual_sha256,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,

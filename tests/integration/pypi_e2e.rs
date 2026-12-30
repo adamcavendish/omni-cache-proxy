@@ -245,11 +245,14 @@ async fn spawn_pypi_replica(
             metadata_retention_ttl_secs: 3600,
             artifact_retention_ttl_secs: 86_400,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
     let cfg = Config {
         schema_version: 1,
+        proxies: Default::default(),
+        transport: Default::default(),
         storage_epoch: 1,
         config_revision: 1,
         public_base_url: format!("http://{dp_addr}"),
@@ -494,7 +497,11 @@ async fn run_pypi_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
         file_bytes_after_a
     );
     assert_eq!(
-        replica_b.metrics.pypi_file_requests.load(Ordering::Relaxed),
+        replica_b
+            .state
+            .metrics()
+            .pypi_file_requests
+            .load(Ordering::Relaxed),
         1,
         "Replica B's rewritten Simple index must direct pip to Replica B itself"
     );

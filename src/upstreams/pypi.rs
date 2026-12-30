@@ -1,10 +1,8 @@
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use axum::body::Body;
 use axum::response::Response;
 use bytes::Bytes;
@@ -16,16 +14,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 use url::Url;
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::SpoolManager;
 use crate::config::PypiRouteConfig;
-use crate::config::secrets::SigningKeyRing;
-use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
+use crate::transport::{ApprovedTarget, TargetPolicy};
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, cached_archive_head, find_header, forwarded_archive_head,
     send_index_get, sidecar_url,
@@ -55,78 +50,26 @@ type IndexFlightKey = (String, String, Accept);
 type IndexFlightRx = watch::Receiver<Option<IndexResult>>;
 
 pub struct PypiAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, PypiRouteConfig>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    signing_keys: Arc<SigningKeyRing>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_indexes: Mutex<HashMap<IndexFlightKey, IndexFlightRx>>,
     downloads: Downloads,
 }
 
 impl PypiAdapter {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, PypiRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-        signing_keys: Arc<SigningKeyRing>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(30))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(30))
-                .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
+    pub(crate) fn new(routes: HashMap<String, PypiRouteConfig>) -> Result<Self, String> {
+        Ok(Self {
             routes,
-            cache,
-            spool,
-            clock,
-            metrics,
-            signing_keys,
-            public_client,
-            private_client,
             in_flight_indexes: Mutex::new(HashMap::new()),
             downloads: Downloads::default(),
-        }))
+        })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(PypiAdapter, PypiRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&PypiRouteConfig> {
-        self.routes.get(route_id)
-    }
-
+impl Upstream<'_, PypiAdapter> {
     pub fn simple_index_url(&self, route_id: &str) -> String {
-        format!("{}/pypi/{route_id}/simple/", self.public_base_url)
-    }
-
-    fn client_for(&self, route: &PypiRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
+        format!("{}/pypi/{route_id}/simple/", self.ctx.public_base_url)
     }
 
     fn sealed_token_ttl_secs(&self, route: &PypiRouteConfig) -> i64 {
@@ -169,16 +112,20 @@ impl PypiAdapter {
             ));
         }
 
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return buffered(text_error(StatusCode::NOT_FOUND, "unknown PyPI route"));
         };
 
         let is_head = *method == Method::HEAD;
 
         let mut resp = if remainder == "simple" {
-            redirect_permanent(&format!("{}/pypi/{route_id}/simple/", self.public_base_url))
+            redirect_permanent(&format!(
+                "{}/pypi/{route_id}/simple/",
+                self.ctx.public_base_url
+            ))
         } else if remainder == "simple/" {
-            self.metrics
+            self.ctx
+                .metrics
                 .pypi_index_requests
                 .fetch_add(1, Ordering::Relaxed);
             self.handle_root_simple_index(route, client_headers).await
@@ -191,10 +138,11 @@ impl PypiAdapter {
                 if !project_rest.ends_with('/') || trimmed != normalized {
                     redirect_permanent(&format!(
                         "{}/pypi/{route_id}/simple/{normalized}/",
-                        self.public_base_url
+                        self.ctx.public_base_url
                     ))
                 } else {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .pypi_index_requests
                         .fetch_add(1, Ordering::Relaxed);
                     self.handle_project_simple_index(route_id, route, &normalized, client_headers)
@@ -256,13 +204,17 @@ impl PypiAdapter {
         };
         let oversized = resp
             .content_length()
-            .is_some_and(|len| len > self.cache.config().max_single_object_bytes);
+            .is_some_and(|len| len > self.ctx.cache.config().max_single_object_bytes);
         let raw = match resp.bytes().await {
             Ok(b) => b,
             Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e.to_string()),
         };
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw.len() as u64, Ordering::Relaxed);
         let mut headers = HeaderMap::new();
@@ -341,18 +293,18 @@ impl PypiAdapter {
         let preferred = accept.preferred();
         for format in std::iter::once(preferred).chain(accept.fallback()) {
             let key = project_index_cache_key(route_id, project, format);
-            let LookupResult::Hit(entry) = self.cache.lookup(&key).await else {
+            let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await else {
                 continue;
             };
             if !can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
                 client_headers,
-                self.clock.now_secs(),
+                self.ctx.clock.now_secs(),
             ) {
                 continue;
             }
-            let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await else {
+            let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await else {
                 return None;
             };
             // A previously requested HTML-only page is not evidence that a
@@ -373,8 +325,9 @@ impl PypiAdapter {
             let content_type =
                 accept.content_type(format, find_header(&opened.meta.headers, "content-type"))?;
             return Some(result.map(|(body, etag)| {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 build_simple_response(content_type, body, &etag, "direct-hit")
@@ -392,7 +345,7 @@ impl PypiAdapter {
     ) -> IndexResult {
         // A JSON-only request cannot share an HTML fallback with pip.
         let flight_key = (route_id.to_owned(), project.to_owned(), accept.clone());
-        let mut guard = self.in_flight_indexes.lock().await;
+        let mut guard = self.adapter.in_flight_indexes.lock().await;
         if let Some(rx) = guard.get(&flight_key).filter(|rx| rx.has_changed().is_ok()) {
             let mut rx = rx.clone();
             drop(guard);
@@ -407,7 +360,11 @@ impl PypiAdapter {
                 .revalidate_project_index_from_origin(route_id, route, project, accept)
                 .await;
             let _ = tx.send(Some(res.clone()));
-            self.in_flight_indexes.lock().await.remove(&flight_key);
+            self.adapter
+                .in_flight_indexes
+                .lock()
+                .await
+                .remove(&flight_key);
             return res;
         }
         self.revalidate_project_index_from_origin(route_id, route, project, accept)
@@ -423,7 +380,7 @@ impl PypiAdapter {
     ) -> IndexResult {
         let preferred = accept.preferred();
         let key = project_index_cache_key(route_id, project, preferred);
-        let cached = match self.cache.lookup(&key).await {
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -465,7 +422,7 @@ impl PypiAdapter {
             && (headers.contains_key(http::header::IF_NONE_MATCH)
                 || headers.contains_key(http::header::IF_MODIFIED_SINCE))
             && (media.is_none() || actual == Some(preferred))
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
             let (body, etag) = self.rewrite_project_index(
                 route_id,
@@ -485,11 +442,17 @@ impl PypiAdapter {
             }
             validator.upstream_max_age_secs = fresh.upstream_max_age_secs;
             validator.upstream_age_secs = fresh.upstream_age_secs;
-            let _ = self.cache.revise_revalidated(&key, entry, validator).await;
-            self.metrics
+            let _ = self
+                .ctx
+                .cache
+                .revise_revalidated(&key, entry, validator)
+                .await;
+            self.ctx
+                .metrics
                 .revalidated_hits
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(body.len() as u64, Ordering::Relaxed);
             return Ok(build_simple_response(
@@ -504,7 +467,11 @@ impl PypiAdapter {
 
         if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
             if let Some(ref entry) = cached {
-                let _ = self.cache.retire_generation(&key, entry.generation).await;
+                let _ = self
+                    .ctx
+                    .cache
+                    .retire_generation(&key, entry.generation)
+                    .await;
             }
             let mut headers = HeaderMap::new();
             if let Some(ty) = media {
@@ -533,10 +500,12 @@ impl PypiAdapter {
             .bytes()
             .await
             .map_err(|e| format!("failed reading PyPI project index: {e}"))?;
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
         let decoded = maybe_gunzip(&resp_headers, raw_bytes)?;
@@ -569,11 +538,12 @@ impl PypiAdapter {
                 headers,
                 sha256_hex: hex::encode(Sha256::digest(&decoded)),
                 content_length: decoded.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let actual_key = project_index_cache_key(route_id, project, format);
             if matches!(
-                self.cache
+                self.ctx
+                    .cache
                     .fill_bytes(
                         &actual_key,
                         &meta,
@@ -608,6 +578,7 @@ impl PypiAdapter {
             base_url.set_path(path);
         }
         let exp = self
+            .ctx
             .clock
             .now_secs()
             .saturating_add(self.sealed_token_ttl_secs(route));
@@ -624,7 +595,7 @@ impl PypiAdapter {
         let sha_hex = hex::encode(Sha256::digest(&rewritten));
         let etag = format!(
             "\"ocp-pypi-r{}-{}-{}\"",
-            self.config_revision,
+            self.ctx.config_revision,
             format.repr_key(),
             &sha_hex[..16]
         );
@@ -684,7 +655,7 @@ impl PypiAdapter {
                 .or_else(|| extract_json_metadata_sha256(obj, "dist-info-metadata"));
 
             let sealed = seal_pypi_file_ref(
-                &self.signing_keys,
+                &self.ctx.signing_keys,
                 &SealedPypiFileRef {
                     route_id: route_id.to_owned(),
                     upstream_url: resolved.to_string(),
@@ -698,7 +669,7 @@ impl PypiAdapter {
 
             let proxy_url = format!(
                 "{}/pypi/{route_id}/files/{sealed}/{filename}",
-                self.public_base_url
+                self.ctx.public_base_url
             );
             obj.insert("url".into(), serde_json::Value::String(proxy_url));
         }
@@ -791,7 +762,7 @@ impl PypiAdapter {
                 });
 
             let Ok(sealed) = seal_pypi_file_ref(
-                &self.signing_keys,
+                &self.ctx.signing_keys,
                 &SealedPypiFileRef {
                     route_id: route_id.to_owned(),
                     upstream_url: resolved.to_string(),
@@ -807,7 +778,7 @@ impl PypiAdapter {
 
             let mut proxy_href = format!(
                 "{}/pypi/{route_id}/files/{sealed}/{filename}",
-                self.public_base_url
+                self.ctx.public_base_url
             );
             if let Some(frag) = fragment_raw {
                 proxy_href.push('#');
@@ -846,8 +817,9 @@ impl PypiAdapter {
             return file_error(StatusCode::BAD_REQUEST, "invalid PyPI filename");
         }
 
-        let now = self.clock.now_secs();
-        let file_ref = match verify_pypi_file_ref(&self.signing_keys, token_str, route_id, now) {
+        let now = self.ctx.clock.now_secs();
+        let file_ref = match verify_pypi_file_ref(&self.ctx.signing_keys, token_str, route_id, now)
+        {
             Ok(r) => r,
             Err(e) => {
                 return file_error(
@@ -866,11 +838,13 @@ impl PypiAdapter {
         }
 
         if is_metadata {
-            self.metrics
+            self.ctx
+                .metrics
                 .pypi_metadata_requests
                 .fetch_add(1, Ordering::Relaxed);
         } else {
-            self.metrics
+            self.ctx
+                .metrics
                 .pypi_file_requests
                 .fetch_add(1, Ordering::Relaxed);
         }
@@ -912,14 +886,14 @@ impl PypiAdapter {
         let allow_cache = shareable_request(client_headers);
         if allow_cache
             && let Some(ref key) = cache_key
-            && let LookupResult::Hit(entry) = self.cache.lookup(key).await
+            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(key).await
         {
             if method == Method::HEAD {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return cached_archive_head(&entry, content_type).into_axum_response(method);
             }
             if let Some((resp, served)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 key,
                 &entry,
                 client_headers,
@@ -930,15 +904,17 @@ impl PypiAdapter {
             )
             .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return buffered(resp);
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(key, &entry).await {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, &entry).await {
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 let mut headers = HeaderMap::new();
@@ -969,7 +945,7 @@ impl PypiAdapter {
             && full_get
             && let Some(ref key) = cache_key
         {
-            match self.downloads.claim(key, &upstream_url).await {
+            match self.adapter.downloads.claim(key, &upstream_url).await {
                 Claim::Joined(response) => return response,
                 Claim::Lead(leader) => Some(leader),
                 Claim::Bypass => None,
@@ -986,7 +962,10 @@ impl PypiAdapter {
             Err(msg) => return file_error(StatusCode::BAD_GATEWAY, &msg),
         };
         if method == Method::HEAD {
-            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
+                .pass_through
+                .fetch_add(1, Ordering::Relaxed);
             return forwarded_archive_head(&upstream).into_axum_response(method);
         }
         let status = upstream.status();
@@ -1008,12 +987,15 @@ impl PypiAdapter {
             }
         }
         if status != StatusCode::OK {
-            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
+                .pass_through
+                .fetch_add(1, Ordering::Relaxed);
             return download::response(
                 status,
                 headers,
                 Body::new(upstream.into_body().map_frame({
-                    let metrics = self.metrics.clone();
+                    let metrics = self.ctx.metrics.clone();
                     move |frame| {
                         if let Some(data) = frame.data_ref() {
                             metrics
@@ -1033,7 +1015,8 @@ impl PypiAdapter {
             && let Some(sha) = &expected_sha
             && !sha.eq_ignore_ascii_case(&hex::encode(Sha256::digest([])))
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return file_error(StatusCode::BAD_GATEWAY, "invalid empty PyPI download");
@@ -1045,24 +1028,27 @@ impl PypiAdapter {
         } else {
             route.artifact_retention_ttl_secs
         };
-        let stream = download::verified(upstream, expected_sha.clone(), self.metrics.clone());
+        let stream = download::verified(upstream, expected_sha.clone(), self.ctx.metrics.clone());
 
         if let (Some(leader), Some(key), Some(sha)) = (leader, cache_key, expected_sha.as_ref())
             && cacheable
-            && let Some(writer) = download::begin(self.spool.clone(), length).await
+            && let Some(writer) = download::begin(self.ctx.spool.clone(), length).await
         {
             let publication = download::Publication {
-                cache: self.cache.clone(),
+                cache: self.ctx.cache.clone(),
                 key,
                 validator,
                 ttl: ttl as i64,
                 content_type,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
                 sha: sha.clone(),
             };
             return leader.start(headers, stream, writer, publication);
         }
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
         let label = if expected_sha.is_some() {
             "origin-pass-through"
         } else {
@@ -1077,7 +1063,7 @@ impl PypiAdapter {
         route: &PypiRouteConfig,
         method: &Method,
         client_headers: &HeaderMap,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         let mut current_url = initial_url.to_owned();
         let mut allowed_hosts = route.allowed_file_hosts.clone();
         if let Ok(u) = Url::parse(&route.upstream_simple_url)
@@ -1101,19 +1087,15 @@ impl PypiAdapter {
                 .await
                 .map_err(|e| format!("PyPI file hop rejected: {e}"))?;
 
-            let mut request = self
-                .client_for(route)
-                .request(method.clone(), target.url.as_str())
-                .map_err(|e| e.to_string())?
-                .force_addr(target.peer_addr)
-                .header(
-                    header::ACCEPT_ENCODING,
-                    HeaderValue::from_static("identity"),
-                )
-                .header(
-                    http::header::USER_AGENT,
-                    HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
-                );
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+            headers.insert(
+                header::USER_AGENT,
+                HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
+            );
             for name in [
                 header::RANGE,
                 header::IF_RANGE,
@@ -1129,11 +1111,12 @@ impl PypiAdapter {
                     continue;
                 }
                 if let Some(value) = client_headers.get(&name) {
-                    request = request.header(name, value.clone());
+                    headers.insert(name, value.clone());
                 }
             }
-            let resp = request
-                .send()
+            let resp = self
+                .client_for(route)
+                .send(&target, method.clone(), headers, None)
                 .await
                 .map_err(|e| format!("PyPI upstream file fetch failed: {e}"))?;
 
@@ -1167,7 +1150,7 @@ impl PypiAdapter {
         route_id: &str,
         project_name: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: project_name.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -1187,7 +1170,7 @@ impl PypiAdapter {
         let mut supported = false;
         for fmt in [SimpleFormat::Json, SimpleFormat::Html] {
             let key = project_index_cache_key(route_id, &normalized, fmt);
-            let prev_gen = match self.cache.lookup(&key).await {
+            let prev_gen = match self.ctx.cache.lookup(&key).await {
                 LookupResult::Hit(e) => Some(e.generation),
                 _ => None,
             };
@@ -1202,7 +1185,7 @@ impl PypiAdapter {
             {
                 Ok(out) if out.status == StatusCode::OK => {
                     supported = true;
-                    if let LookupResult::Hit(now_entry) = self.cache.lookup(&key).await
+                    if let LookupResult::Hit(now_entry) = self.ctx.cache.lookup(&key).await
                         && prev_gen != Some(now_entry.generation)
                     {
                         any_updated = true;

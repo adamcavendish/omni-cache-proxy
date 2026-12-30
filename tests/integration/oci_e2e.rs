@@ -350,6 +350,7 @@ fn make_config(upstream_addr: SocketAddr, spool_dir: &Path) -> Config {
             artifact_retention_ttl_secs: 2_592_000,
             max_manifest_bytes: 10 * 1024 * 1024,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
@@ -578,7 +579,7 @@ async fn run_oci_scenario(store: Arc<dyn ObjectStore>) {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get("x-ocp-cache").unwrap(), "direct-hit");
 
-    let b_snap = rep_b.metrics.snapshot();
+    let b_snap = rep_b.state.metrics().snapshot();
     assert_eq!(b_snap.origin_full_fetches, 0);
     assert_eq!(b_snap.origin_body_bytes, 0);
     assert_eq!(b_snap.direct_hits, 7);
@@ -605,7 +606,7 @@ async fn run_oci_scenario(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(rep_a.metrics.snapshot().integrity_failures, 2);
+    assert_eq!(rep_a.state.metrics().snapshot().integrity_failures, 2);
 
     // 5. Write operations (push / blob upload) blocked unconditionally 403.
     let resp = client
@@ -650,16 +651,16 @@ async fn run_oci_scenario(store: Arc<dyn ObjectStore>) {
 
     // 7. Scoped tag manifest refresh: unchanged on 304, then updated after upstream updates v1.
     let unchanged = rep_a
-        .adapters
-        .oci
+        .state
+        .oci()
         .force_refresh_manifest("ghcr", "demo/app:v1")
         .await;
     assert_eq!(unchanged.outcome, ResourceRefreshOutcome::Unchanged);
 
     upstream.version_two.store(true, Ordering::Relaxed);
     let updated = rep_a
-        .adapters
-        .oci
+        .state
+        .oci()
         .force_refresh_manifest("ghcr", "demo/app:v1")
         .await;
     assert_eq!(updated.outcome, ResourceRefreshOutcome::Updated);

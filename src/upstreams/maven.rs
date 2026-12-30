@@ -15,26 +15,22 @@
 //!   and strict `private-pass-through` for `Authorization`/`Cookie`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use tokio::sync::{Mutex, watch};
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::MavenRouteConfig;
-use crate::transport::{TargetPolicy, build_upstream_client};
+use crate::transport::TargetPolicy;
 use crate::upstreams::Ecosystem;
 use crate::upstreams::apt_verify::AptKeyring;
 use crate::upstreams::common::{
@@ -223,36 +219,13 @@ struct MetaFetchOutcome {
 }
 
 pub struct MavenAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, MavenRouteConfig>,
     keyrings: HashMap<String, AptKeyring>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_meta: Mutex<HashMap<String, MetaFlightRx>>,
 }
 
 impl MavenAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, MavenRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| e.to_string())?;
-
+    pub(crate) fn new(routes: HashMap<String, MavenRouteConfig>) -> Result<Self, String> {
         let mut keyrings = HashMap::new();
         for (route_id, cfg) in &routes {
             if let Some(ref path) = cfg.keyring_path {
@@ -266,49 +239,23 @@ impl MavenAdapter {
             }
         }
 
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
+        Ok(Self {
             routes,
             keyrings,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_meta: Mutex::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(MavenAdapter, MavenRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&MavenRouteConfig> {
-        self.routes.get(route_id)
-    }
-
+impl Upstream<'_, MavenAdapter> {
     pub fn has_loaded_keyring(&self, route_id: &str) -> bool {
-        self.keyrings.contains_key(route_id)
+        self.adapter.keyrings.contains_key(route_id)
     }
 
     pub fn repo_base_url(&self, route_id: &str) -> String {
-        format!("{}/maven/{route_id}", self.public_base_url)
-    }
-
-    fn client_for(&self, route: &MavenRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
+        format!("{}/maven/{route_id}", self.ctx.public_base_url)
     }
 
     /// Main HTTP handler for `/maven/<route_id>/<remainder>`.
@@ -326,7 +273,7 @@ impl MavenAdapter {
             );
         }
 
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(StatusCode::NOT_FOUND, "unknown Maven route");
         };
 
@@ -356,7 +303,8 @@ impl MavenAdapter {
 
         let mut resp = match surface {
             MavenSurface::Metadata { rel_path, sidecar } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .maven_metadata_requests
                     .fetch_add(1, Ordering::Relaxed);
                 let ct = sidecar
@@ -379,7 +327,8 @@ impl MavenAdapter {
                 kind,
                 is_snapshot,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .maven_artifact_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_mutable_or_sidecar(
@@ -398,7 +347,8 @@ impl MavenAdapter {
                 rel_path,
                 is_snapshot,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .maven_artifact_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_artifact(route_id, route, &rel_path, is_snapshot, client_headers)
@@ -425,7 +375,7 @@ impl MavenAdapter {
         route_id: &str,
         resource_raw: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: resource_raw.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -503,14 +453,14 @@ impl MavenAdapter {
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
         let key = maven_cache_key(route_id, surface_name, rel_path, "raw");
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         let force_revalidate = is_mutable
             && client_headers
                 .get(http::header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
-        if !force_revalidate && let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
+        if !force_revalidate && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
             let reusable = !is_mutable
                 || can_reuse_without_revalidation(
                     &entry,
@@ -522,15 +472,16 @@ impl MavenAdapter {
                 let etag = entry.validator.etag.as_deref();
                 let last_mod = entry.validator.last_modified.as_deref();
                 if client_if_none_match_matches(client_headers, etag) {
-                    self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                    self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                     return build_not_modified(etag, "direct-hit");
                 }
-                if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+                if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                     let ct = find_header(&opened.meta.headers, "content-type")
                         .unwrap_or(default_ct)
                         .to_owned();
-                    self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
+                    self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                    self.ctx
+                        .metrics
                         .cache_served_bytes
                         .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                     return build_simple_response(&ct, opened.body, etag, last_mod, "direct-hit");
@@ -585,7 +536,7 @@ impl MavenAdapter {
     ) -> Result<MetaFetchOutcome, String> {
         let flight_key = format!("{route_id}:{surface_name}:{rel_path}");
         let (tx, existing_rx) = {
-            let mut map = self.in_flight_meta.lock().await;
+            let mut map = self.adapter.in_flight_meta.lock().await;
             if let Some(rx) = map.get(&flight_key) {
                 (None, Some(rx.clone()))
             } else {
@@ -620,7 +571,7 @@ impl MavenAdapter {
             .await;
 
         {
-            let mut map = self.in_flight_meta.lock().await;
+            let mut map = self.adapter.in_flight_meta.lock().await;
             map.remove(&flight_key);
         }
         if let Some(tx) = tx {
@@ -642,8 +593,8 @@ impl MavenAdapter {
         force_revalidate: bool,
     ) -> Result<MetaFetchOutcome, String> {
         let key = maven_cache_key(route_id, surface_name, rel_path, "raw");
-        let now = self.clock.now_secs();
-        let existing = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let existing = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => {
                 let reusable = !force_revalidate
                     && (!is_mutable
@@ -654,13 +605,14 @@ impl MavenAdapter {
                             now,
                         ));
                 if reusable
-                    && let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await
+                    && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
                 {
                     let ct = find_header(&opened.meta.headers, "content-type")
                         .unwrap_or(default_ct)
                         .to_owned();
-                    self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
+                    self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                    self.ctx
+                        .metrics
                         .cache_served_bytes
                         .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                     return Ok(MetaFetchOutcome {
@@ -704,20 +656,23 @@ impl MavenAdapter {
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(entry) = existing
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
         {
             let refreshed = merge_revalidated_validator(&entry.validator, &resp_headers);
             let _ = self
+                .ctx
                 .cache
                 .revise_revalidated(&key, &entry, refreshed.clone())
                 .await;
             let ct = find_header(&opened.meta.headers, "content-type")
                 .unwrap_or(default_ct)
                 .to_owned();
-            self.metrics
+            self.ctx
+                .metrics
                 .revalidated_hits
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             return Ok(MetaFetchOutcome {
@@ -734,10 +689,12 @@ impl MavenAdapter {
             .bytes()
             .await
             .map_err(|e| format!("failed reading Maven response body: {e}"))?;
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw.len() as u64, Ordering::Relaxed);
 
@@ -756,7 +713,8 @@ impl MavenAdapter {
         if let Some(kind) = sidecar {
             if let Some(hex_len) = kind.expected_hex_len() {
                 if let Err(err) = parse_maven_checksum(&raw, hex_len) {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return Err(err);
@@ -767,7 +725,8 @@ impl MavenAdapter {
                     || !std::str::from_utf8(&raw)
                         .is_ok_and(|s| s.contains("-----BEGIN PGP SIGNATURE-----"))
                 {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return Err("invalid Maven .asc PGP signature sidecar".into());
@@ -776,7 +735,8 @@ impl MavenAdapter {
         } else {
             // XML metadata sanity check
             if raw.len() > MAX_METADATA_BYTES {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return Err("Maven XML metadata exceeds 16 MiB safety cap".into());
@@ -784,7 +744,8 @@ impl MavenAdapter {
             let text = std::str::from_utf8(&raw)
                 .map_err(|e| format!("Maven XML metadata is not valid UTF-8: {e}"))?;
             if !text.contains("<metadata") && !text.contains("<archetype-catalog") {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return Err("Maven metadata XML missing expected root element".into());
@@ -815,9 +776,10 @@ impl MavenAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 sha256_hex: digest_hex,
                 content_length: raw.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(&key, &meta, &raw, validator.clone(), retention_ttl)
                 .await
@@ -912,11 +874,11 @@ impl MavenAdapter {
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
         let key = maven_cache_key(route_id, "artifact", rel_path, "raw");
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         let default_ct = guess_maven_content_type(rel_path);
 
         // Fast path: check shared RustFS cache first.
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
             let reusable = !is_snapshot
                 || can_reuse_without_revalidation(
                     &entry,
@@ -928,11 +890,11 @@ impl MavenAdapter {
                 let etag = entry.validator.etag.as_deref();
                 let last_mod = entry.validator.last_modified.as_deref();
                 if client_if_none_match_matches(client_headers, etag) {
-                    self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                    self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                     return build_not_modified(etag, "direct-hit");
                 }
                 if let Some((range_resp, served)) = try_serve_cached_range(
-                    &self.cache,
+                    &self.ctx.cache,
                     &key,
                     &entry,
                     client_headers,
@@ -943,18 +905,20 @@ impl MavenAdapter {
                 )
                 .await
                 {
-                    self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
+                    self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                    self.ctx
+                        .metrics
                         .cache_served_bytes
                         .fetch_add(served, Ordering::Relaxed);
                     return range_resp;
                 }
-                if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+                if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                     let ct = find_header(&opened.meta.headers, "content-type")
                         .unwrap_or(default_ct)
                         .to_owned();
-                    self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
+                    self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                    self.ctx
+                        .metrics
                         .cache_served_bytes
                         .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                     return build_artifact_response(&ct, etag, last_mod, opened.body, "direct-hit");
@@ -970,7 +934,8 @@ impl MavenAdapter {
             Ok(Some(d)) => d,
             Ok(None) => {
                 if route.require_checksum {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return text_error(
@@ -986,7 +951,7 @@ impl MavenAdapter {
         };
 
         // Optional OpenPGP .asc sidecar when keyring_path is configured.
-        let asc_bytes = if self.keyrings.contains_key(route_id) {
+        let asc_bytes = if self.adapter.keyrings.contains_key(route_id) {
             let asc_path = format!("{rel_path}.asc");
             match self
                 .fetch_or_revalidate_meta(
@@ -1003,7 +968,8 @@ impl MavenAdapter {
             {
                 Ok(out) if out.status.is_success() => Some(out.body),
                 Ok(out) => {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return text_error(
@@ -1049,7 +1015,7 @@ impl MavenAdapter {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.spool.begin(declared_len) {
+        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -1063,14 +1029,17 @@ impl MavenAdapter {
                         );
                     }
                 };
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_full_fetches
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 if !verify_digest(&body, &sha256_hex(&body), &expected_digest) {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return text_error(
@@ -1078,10 +1047,12 @@ impl MavenAdapter {
                         "oversize Maven artifact failed sidecar checksum verification",
                     );
                 }
-                if let (Some(kr), Some(sig)) = (self.keyrings.get(route_id), asc_bytes.as_deref())
+                if let (Some(kr), Some(sig)) =
+                    (self.adapter.keyrings.get(route_id), asc_bytes.as_deref())
                     && !kr.verify_detached(&body, sig)
                 {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return text_error(
@@ -1089,7 +1060,10 @@ impl MavenAdapter {
                         "Maven artifact OpenPGP .asc verification failed",
                     );
                 }
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
+                    .pass_through
+                    .fetch_add(1, Ordering::Relaxed);
                 return build_artifact_response(
                     default_ct,
                     None,
@@ -1146,16 +1120,19 @@ impl MavenAdapter {
         let actual_sha256 = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
         let body = Bytes::from(raw_bytes);
         if !verify_digest(&body, &actual_sha256, &expected_digest) {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1164,10 +1141,11 @@ impl MavenAdapter {
             );
         }
 
-        if let (Some(kr), Some(sig)) = (self.keyrings.get(route_id), asc_bytes.as_deref())
+        if let (Some(kr), Some(sig)) = (self.adapter.keyrings.get(route_id), asc_bytes.as_deref())
             && !kr.verify_detached(&body, sig)
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1201,9 +1179,10 @@ impl MavenAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 sha256_hex: actual_sha256,
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(&key, &meta, &body, validator.clone(), retention_ttl)
                 .await
@@ -1216,9 +1195,9 @@ impl MavenAdapter {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1276,8 +1255,12 @@ impl MavenAdapter {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -1314,7 +1297,7 @@ impl MavenAdapter {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,

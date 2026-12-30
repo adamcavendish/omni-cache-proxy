@@ -2,9 +2,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use base64::Engine as _;
 use bytes::Bytes;
 use flate2::bufread::{GzDecoder, MultiGzDecoder};
@@ -13,15 +11,14 @@ use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock, watch};
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::ApkRouteConfig;
-use crate::transport::{TargetPolicy, build_upstream_client};
+use crate::transport::TargetPolicy;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, build_not_modified, build_target_policy,
     send_get_following_redirects, text_error,
@@ -370,74 +367,26 @@ struct ParsedIndexCacheEntry {
 }
 
 pub struct ApkAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, ApkRouteConfig>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_indexes: Mutex<HashMap<String, IndexFlightRx>>,
     parsed_indexes: RwLock<HashMap<String, ParsedIndexCacheEntry>>,
 }
 
 impl ApkAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, ApkRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
+    pub(crate) fn new(routes: HashMap<String, ApkRouteConfig>) -> Result<Self, String> {
+        Ok(Self {
             routes,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_indexes: Mutex::new(HashMap::new()),
             parsed_indexes: RwLock::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(ApkAdapter, ApkRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&ApkRouteConfig> {
-        self.routes.get(route_id)
-    }
-
+impl Upstream<'_, ApkAdapter> {
     pub fn repo_base_url(&self, route_id: &str) -> String {
-        format!("{}/apk/{route_id}", self.public_base_url)
-    }
-
-    fn client_for(&self, route: &ApkRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
+        format!("{}/apk/{route_id}", self.ctx.public_base_url)
     }
 
     /// Main HTTP handler for `/apk/<route_id>/<remainder>`.
@@ -455,7 +404,7 @@ impl ApkAdapter {
             );
         }
 
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(StatusCode::NOT_FOUND, "unknown Alpine APK route");
         };
 
@@ -480,7 +429,8 @@ impl ApkAdapter {
 
         let mut resp = match surface {
             ApkSurface::Index { repo_prefix } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .apk_index_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_apkindex(route_id, route, &repo_prefix, client_headers, false)
@@ -490,7 +440,8 @@ impl ApkAdapter {
                 repo_prefix,
                 filename,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .apk_package_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_apk_package(route_id, route, &repo_prefix, &filename, client_headers)
@@ -510,7 +461,7 @@ impl ApkAdapter {
         route_id: &str,
         raw_repo_prefix: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: raw_repo_prefix.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -567,8 +518,8 @@ impl ApkAdapter {
         force_origin: bool,
     ) -> ProxyHttpResponse {
         let key = apkindex_cache_key(route_id, repo_prefix);
-        let now = self.clock.now_secs();
-        let cached = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -581,10 +532,11 @@ impl ApkAdapter {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
-            self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             return build_apkindex_response(
@@ -598,7 +550,7 @@ impl ApkAdapter {
 
         let flight_key = format!("{route_id}:{repo_prefix}");
         let (is_leader, mut rx, tx_opt) = {
-            let mut guard = self.in_flight_indexes.lock().await;
+            let mut guard = self.adapter.in_flight_indexes.lock().await;
             if let Some(existing) = guard.get(&flight_key) {
                 (false, existing.clone(), None)
             } else {
@@ -620,7 +572,8 @@ impl ApkAdapter {
                             body: outcome.body,
                         };
                     }
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .cache_served_bytes
                         .fetch_add(outcome.body.len() as u64, Ordering::Relaxed);
                     build_apkindex_response(
@@ -641,7 +594,7 @@ impl ApkAdapter {
             .await;
 
         {
-            let mut guard = self.in_flight_indexes.lock().await;
+            let mut guard = self.adapter.in_flight_indexes.lock().await;
             guard.remove(&flight_key);
         }
         if let Some(tx) = tx_opt {
@@ -721,10 +674,15 @@ impl ApkAdapter {
             }
             validator.upstream_max_age_secs = updated.upstream_max_age_secs;
             validator.upstream_age_secs = updated.upstream_age_secs;
-            let _ = self.cache.revise_revalidated(key, entry, validator).await;
+            let _ = self
+                .ctx
+                .cache
+                .revise_revalidated(key, entry, validator)
+                .await;
 
-            if let OpenResult::Hit(opened) = self.cache.open_full(key, entry).await {
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
                 return Ok(IndexFetchOutcome {
@@ -741,10 +699,12 @@ impl ApkAdapter {
             .bytes()
             .await
             .map_err(|e| format!("failed reading upstream APKINDEX.tar.gz: {e}"))?;
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
 
@@ -766,7 +726,8 @@ impl ApkAdapter {
         ) {
             Ok(p) => p,
             Err(msg) => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(msg);
@@ -776,7 +737,7 @@ impl ApkAdapter {
         let sha_hex = hex::encode(Sha256::digest(&raw_bytes));
         {
             let cache_key_str = format!("{route_id}:{repo_prefix}");
-            self.parsed_indexes.write().await.insert(
+            self.adapter.parsed_indexes.write().await.insert(
                 cache_key_str,
                 ParsedIndexCacheEntry {
                     index_sha256: sha_hex.clone(),
@@ -793,9 +754,10 @@ impl ApkAdapter {
                 headers: vec![("content-type".into(), "application/gzip".into())],
                 sha256_hex: sha_hex,
                 content_length: raw_bytes.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let _ = self
+                .ctx
                 .cache
                 .fill_bytes(
                     key,
@@ -827,22 +789,28 @@ impl ApkAdapter {
         let mem_key = format!("{route_id}:{repo_prefix}");
 
         // 1. Check shared cache for current APKINDEX generation and reuse parsed map if SHA matches.
-        if let LookupResult::Hit(entry) = self.cache.lookup(&index_key).await {
-            if let Some(cached_parsed) = self.parsed_indexes.read().await.get(&mem_key).cloned()
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&index_key).await {
+            if let Some(cached_parsed) = self
+                .adapter
+                .parsed_indexes
+                .read()
+                .await
+                .get(&mem_key)
+                .cloned()
                 && cached_parsed.index_sha256 == entry.sha256_hex
                 && let Some(spec) = cached_parsed.packages.get(filename)
             {
                 return Ok(spec.clone());
             }
 
-            if let OpenResult::Hit(opened) = self.cache.open_full(&index_key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&index_key, &entry).await {
                 let parsed = parse_apkindex_tar_gz(
                     &opened.body,
                     route.max_index_decompressed_bytes,
                     route.max_index_entries,
                 )?;
                 let spec_opt = parsed.get(filename).cloned();
-                self.parsed_indexes.write().await.insert(
+                self.adapter.parsed_indexes.write().await.insert(
                     mem_key.clone(),
                     ParsedIndexCacheEntry {
                         index_sha256: entry.sha256_hex.clone(),
@@ -865,7 +833,7 @@ impl ApkAdapter {
                 outcome.status
             ));
         }
-        let guard = self.parsed_indexes.read().await;
+        let guard = self.adapter.parsed_indexes.read().await;
         guard
             .get(&mem_key)
             .and_then(|e| e.packages.get(filename))
@@ -901,18 +869,18 @@ impl ApkAdapter {
             representation: "apk".into(),
         };
 
-        let now = self.clock.now_secs();
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        let now = self.ctx.clock.now_secs();
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
             let last_modified = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
             if let Some((range_resp, served)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -923,15 +891,17 @@ impl ApkAdapter {
             )
             .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_package_response(etag, last_modified, opened.body, "direct-hit");
@@ -959,10 +929,12 @@ impl ApkAdapter {
         let resp_headers = resp.headers().clone();
         if status != StatusCode::OK {
             let body = resp.bytes().await.unwrap_or_default();
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_full_fetches
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_body_bytes
                 .fetch_add(body.len() as u64, Ordering::Relaxed);
             return ProxyHttpResponse {
@@ -977,7 +949,7 @@ impl ApkAdapter {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.spool.begin(declared_len) {
+        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
             Err(SpoolError::ObjectTooLarge { .. })
             | Err(SpoolError::ConcurrentBudgetExhausted { .. }) => {
@@ -990,8 +962,12 @@ impl ApkAdapter {
                         );
                     }
                 };
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
+                    .pass_through
+                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 return build_package_response(None, None, body, "oversize-pass-through");
@@ -1044,15 +1020,18 @@ impl ApkAdapter {
         let sha256_hex = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
         if let Err(msg) = verify_apk_package(&raw_bytes, &spec) {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(StatusCode::BAD_GATEWAY, &msg);
@@ -1073,9 +1052,10 @@ impl ApkAdapter {
                 headers: vec![("content-type".into(), "application/octet-stream".into())],
                 sha256_hex,
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -1094,9 +1074,9 @@ impl ApkAdapter {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1151,8 +1131,12 @@ impl ApkAdapter {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -1181,7 +1165,7 @@ impl ApkAdapter {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,

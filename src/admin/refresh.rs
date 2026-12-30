@@ -96,12 +96,12 @@ pub struct RefreshManager {
 }
 
 impl RefreshManager {
-    pub fn new(clock: Arc<dyn Clock>) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
             clock,
             next_id: AtomicU64::new(1),
             jobs: Mutex::default(),
-        })
+        }
     }
 
     pub async fn get_job(&self, id: &str) -> Option<RefreshJobRecord> {
@@ -216,7 +216,7 @@ mod tests {
 
     #[tokio::test]
     async fn simultaneous_replays_share_one_worker_and_keep_completion() {
-        let manager = RefreshManager::new(Arc::new(MockClock::new(9)));
+        let manager = Arc::new(RefreshManager::new(Arc::new(MockClock::new(9))));
         let mut calls = tokio::task::JoinSet::new();
         for _ in 0..32 {
             let m = manager.clone();

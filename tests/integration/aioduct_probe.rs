@@ -667,3 +667,5 @@ impl tokio::io::AsyncWrite for HyperUpgradedIo {
         hyper::rt::Write::poll_shutdown(std::pin::Pin::new(&mut self.0), cx)
     }
 }
+
+mod outbound;

@@ -20,6 +20,8 @@ static BUCKET_SEQ: AtomicU64 = AtomicU64::new(0);
 pub fn base_test_config(spool_dir: &Path, public_base_url: &str, routes: RoutesConfig) -> Config {
     Config {
         schema_version: 1,
+        proxies: Default::default(),
+        transport: Default::default(),
         storage_epoch: 1,
         config_revision: 1,
         public_base_url: public_base_url.to_owned(),

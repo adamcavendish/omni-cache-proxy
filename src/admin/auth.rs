@@ -7,6 +7,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(super) struct Principal(pub usize);
@@ -18,7 +19,7 @@ impl AdminScope {
 }
 
 pub(super) async fn authenticate(
-    State(state): State<AdminState>,
+    State(state): State<Arc<AdminState>>,
     mut request: Request,
     next: Next,
 ) -> Response {

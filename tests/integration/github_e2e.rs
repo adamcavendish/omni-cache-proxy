@@ -410,6 +410,12 @@ async fn origin_lfs_batch(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if headers
+        .get(http::header::ACCEPT_ENCODING)
+        .is_none_or(|v| v != "identity")
+    {
+        return (StatusCode::NOT_ACCEPTABLE, "expected identity").into_response();
+    }
     let authed = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -429,6 +435,14 @@ async fn origin_lfs_batch(
                         "expires_in": 600
                     }
                 }
+            }));
+        } else if oid == "a".repeat(64) {
+            out_objs.push(serde_json::json!({
+                "oid": oid, "size": size,
+                "actions": {"download": {
+                    "href": "https://blocked.test/object?sig=private",
+                    "header": {"Authorization": "Bearer private"}
+                }}
             }));
         } else if oid == st.lfs_private_oid && authed {
             out_objs.push(serde_json::json!({
@@ -515,6 +529,7 @@ async fn spawn_github_replica(
             metadata_retention_ttl_secs: 3600,
             artifact_retention_ttl_secs: 86400,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
@@ -541,6 +556,19 @@ async fn spawn_github_replica(
 
     let cfg = Config {
         schema_version: 1,
+        // Select a proxy for a disallowed LFS host only. The domain rule
+        // must neither authorize that host nor send the action to the client.
+        proxies: BTreeMap::from([(
+            "corp".to_owned(),
+            omni_cache_proxy::config::ProxyConfig {
+                url: "http://127.0.0.1:1".into(),
+                basic_auth_env: None,
+            },
+        )]),
+        transport: omni_cache_proxy::config::TransportConfig {
+            default_proxy: None,
+            domains: BTreeMap::from([("blocked.test".into(), "corp".into())]),
+        },
         storage_epoch: 1,
         config_revision: 1,
         public_base_url: format!("http://127.0.0.1:{bound_port}"),
@@ -656,12 +684,12 @@ async fn archive_prefix_preserves_head_and_isolates_private_redirects() {
     assert_eq!(private.status(), StatusCode::OK);
     assert_eq!(private.headers()["x-ocp-cache"], "private-pass-through");
     assert_eq!(private.bytes().await.unwrap(), "private");
-    let bytes = replica.metrics.snapshot().origin_body_bytes;
+    let bytes = replica.state.metrics().snapshot().origin_body_bytes;
     let head = client.head(&url).unwrap().send().await.unwrap();
     assert_eq!(head.status(), StatusCode::OK);
     assert_eq!(head.headers()["content-length"], "6");
     assert!(head.bytes().await.unwrap().is_empty());
-    assert_eq!(replica.metrics.snapshot().origin_body_bytes, bytes);
+    assert_eq!(replica.state.metrics().snapshot().origin_body_bytes, bytes);
     assert_eq!(
         (
             store.conditional_get_count(),
@@ -1059,7 +1087,8 @@ async fn run_github_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
         "transfers": ["basic"],
         "objects": [
             { "oid": origin.lfs_public_oid, "size": origin.lfs_public_bytes.len() },
-            { "oid": missing_oid, "size": 42 }
+            { "oid": missing_oid, "size": 42 },
+            { "oid": "a".repeat(64), "size": 1 }
         ]
     }))
     .unwrap();
@@ -1072,6 +1101,10 @@ async fn run_github_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
         .header(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/vnd.git-lfs+json"),
+        )
+        .header(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip"),
         )
         .body(Bytes::from(batch_req.clone()))
         .send()
@@ -1086,6 +1119,12 @@ async fn run_github_dual_replica_scenario(store: Arc<dyn ObjectStore>) {
         .to_owned();
     // Per-object 404 error preserved verbatim inside HTTP 200!
     assert_eq!(batch_json["objects"][1]["error"]["code"], 404);
+    assert_eq!(batch_json["objects"][2]["error"]["code"], 403);
+    assert!(batch_json["objects"][2].get("actions").is_none());
+    assert_eq!(
+        replica_a.state.metrics().snapshot().outbound_proxy_requests,
+        0
+    );
     // Callback token lives on Replica A URL -> swap host to Replica B to prove cross-replica k1->k2 rotation!
     let sealed_href_on_b = sealed_href_on_a.replace(
         &replica_a.data_plane_addr.to_string(),

@@ -6,6 +6,18 @@ config_revision = 1
 # Explicit public base URL for link rewriting (never inferred from X-Forwarded-* headers)
 public_base_url = "https://cache.internal.example.com"
 
+# Optional outbound CONNECT proxy. A route can select it with proxy = "corp".
+# [proxies.corp]
+# url = "http://proxy.internal:3128"
+# basic_auth_env = "OCP_PROXY_CORP" # Supply user:password via OCP_PROXY_CORP_FILE
+#
+# Optional per-hop defaults for routes without an explicit proxy.
+# [transport]
+# default_proxy = "direct"
+# [transport.domains]
+# "github.com" = "corp"
+# "*.githubusercontent.com" = "corp"
+
 [listeners.data_plane]
 bind = "127.0.0.1:8080"
 # Data-plane authentication mode: "open" (network-controlled) or "mtls"
@@ -78,6 +90,7 @@ allow_private_upstream = false
 allowed_redirect_hosts = [
   "objects.githubusercontent.com",
   "release-assets.githubusercontent.com",
+  "github-cloud.githubusercontent.com", # GitHub LFS download actions
   "codeload.github.com",
 ]
 allow_url_shortcut = true
@@ -134,6 +147,7 @@ max_db_entries = 200000
 allow_private_upstream = false
 
 [routes.git.tuna]
+# proxy = "corp" # Or "direct" to override all domain and default rules
 upstream_base_url = "https://mirrors.tuna.tsinghua.edu.cn/git"
 revalidate_after_secs = 30
 metadata_retention_ttl_secs = 3600

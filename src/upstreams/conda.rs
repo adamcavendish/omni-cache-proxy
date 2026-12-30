@@ -15,9 +15,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -25,15 +23,14 @@ use http_body_util::BodyExt;
 use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock, watch};
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::CondaRouteConfig;
-use crate::transport::{TargetPolicy, build_upstream_client};
+use crate::transport::TargetPolicy;
 use crate::upstreams::Ecosystem;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, build_not_modified, build_target_policy, find_header,
@@ -225,74 +222,26 @@ struct ParsedRepodataCacheEntry {
 }
 
 pub struct CondaAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, CondaRouteConfig>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_meta: Mutex<HashMap<String, MetaFlightRx>>,
     parsed_repodata: RwLock<HashMap<String, ParsedRepodataCacheEntry>>,
 }
 
 impl CondaAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, CondaRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(120))
-                .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
+    pub(crate) fn new(routes: HashMap<String, CondaRouteConfig>) -> Result<Self, String> {
+        Ok(Self {
             routes,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_meta: Mutex::new(HashMap::new()),
             parsed_repodata: RwLock::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(CondaAdapter, CondaRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&CondaRouteConfig> {
-        self.routes.get(route_id)
-    }
-
+impl Upstream<'_, CondaAdapter> {
     pub fn channel_base_url(&self, route_id: &str) -> String {
-        format!("{}/conda/{route_id}", self.public_base_url)
-    }
-
-    fn client_for(&self, route: &CondaRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
+        format!("{}/conda/{route_id}", self.ctx.public_base_url)
     }
 
     /// Main HTTP handler for `/conda/<route_id>/<remainder>`.
@@ -310,7 +259,7 @@ impl CondaAdapter {
             );
         }
 
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(StatusCode::NOT_FOUND, "unknown Conda route");
         };
 
@@ -347,7 +296,8 @@ impl CondaAdapter {
 
         let mut resp = match surface {
             CondaSurface::ChannelData { rel_path } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .conda_repodata_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_metadata(
@@ -367,7 +317,8 @@ impl CondaAdapter {
                 filename,
                 is_zst,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .conda_repodata_requests
                     .fetch_add(1, Ordering::Relaxed);
                 let rel_path = format!("{subdir_prefix}/{filename}");
@@ -397,7 +348,8 @@ impl CondaAdapter {
                 subdir_prefix,
                 filename,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .conda_package_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_package(route_id, route, &subdir_prefix, &filename, client_headers)
@@ -424,7 +376,7 @@ impl CondaAdapter {
         subdir_raw: &str,
     ) -> ResourceRefreshResult {
         let subdir = subdir_raw.trim().trim_matches('/');
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: subdir_raw.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -520,14 +472,14 @@ impl CondaAdapter {
             "channeldata"
         };
         let key = conda_cache_key(route_id, surface_name, rel_path, representation);
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         let force_revalidate = client_headers
             .get(http::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.to_ascii_lowercase().contains("no-cache"));
 
         if !force_revalidate
-            && let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+            && let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && can_reuse_without_revalidation(
                 &entry,
                 route.revalidate_after_secs,
@@ -538,15 +490,16 @@ impl CondaAdapter {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 let ct = find_header(&opened.meta.headers, "content-type")
                     .unwrap_or(default_ct)
                     .to_owned();
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_meta_response(&ct, opened.body, etag, last_mod, "direct-hit");
@@ -600,7 +553,7 @@ impl CondaAdapter {
     ) -> Result<MetaFetchOutcome, String> {
         let flight_key = format!("{route_id}:{rel_path}:{representation}");
         let (tx, existing_rx) = {
-            let mut map = self.in_flight_meta.lock().await;
+            let mut map = self.adapter.in_flight_meta.lock().await;
             if let Some(rx) = map.get(&flight_key) {
                 (None, Some(rx.clone()))
             } else {
@@ -635,7 +588,7 @@ impl CondaAdapter {
             .await;
 
         {
-            let mut map = self.in_flight_meta.lock().await;
+            let mut map = self.adapter.in_flight_meta.lock().await;
             map.remove(&flight_key);
         }
         if let Some(tx) = tx {
@@ -662,8 +615,8 @@ impl CondaAdapter {
             "channeldata"
         };
         let key = conda_cache_key(route_id, surface_name, rel_path, representation);
-        let now = self.clock.now_secs();
-        let existing = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let existing = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => {
                 if !force_revalidate
                     && can_reuse_without_revalidation(
@@ -672,13 +625,14 @@ impl CondaAdapter {
                         &HeaderMap::new(),
                         now,
                     )
-                    && let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await
+                    && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
                 {
                     let ct = find_header(&opened.meta.headers, "content-type")
                         .unwrap_or(default_ct)
                         .to_owned();
-                    self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
+                    self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                    self.ctx
+                        .metrics
                         .cache_served_bytes
                         .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                     return Ok(MetaFetchOutcome {
@@ -723,20 +677,23 @@ impl CondaAdapter {
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(entry) = existing
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
         {
             let refreshed_validator = merge_revalidated_validator(&entry.validator, &resp_headers);
             let _ = self
+                .ctx
                 .cache
                 .revise_revalidated(&key, &entry, refreshed_validator.clone())
                 .await;
             let ct = find_header(&opened.meta.headers, "content-type")
                 .unwrap_or(default_ct)
                 .to_owned();
-            self.metrics
+            self.ctx
+                .metrics
                 .revalidated_hits
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             return Ok(MetaFetchOutcome {
@@ -754,10 +711,12 @@ impl CondaAdapter {
             .bytes()
             .await
             .map_err(|e| format!("failed reading Conda metadata body: {e}"))?;
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw.len() as u64, Ordering::Relaxed);
 
@@ -783,7 +742,8 @@ impl CondaAdapter {
             ) {
                 Ok(map) => Some(Arc::new(map)),
                 Err(err) => {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return Err(format!("Conda repodata validation failed: {err}"));
@@ -791,7 +751,8 @@ impl CondaAdapter {
             }
         } else {
             if serde_json::from_slice::<serde_json::Value>(&raw).is_err() {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return Err("Conda channeldata.json is not valid JSON".into());
@@ -817,9 +778,10 @@ impl CondaAdapter {
                 headers: vec![("content-type".into(), ct.clone())],
                 sha256_hex: sha256_hex.clone(),
                 content_length: raw.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -844,7 +806,7 @@ impl CondaAdapter {
             && (fname == "repodata.json.zst" || fname == "repodata.json")
         {
             let cache_k = format!("{route_id}:{subdir}");
-            let mut guard = self.parsed_repodata.write().await;
+            let mut guard = self.adapter.parsed_repodata.write().await;
             if guard.len() > 256 {
                 guard.clear();
             }
@@ -924,7 +886,7 @@ impl CondaAdapter {
 
         let cache_k = format!("{route_id}:{subdir_prefix}");
         {
-            let guard = self.parsed_repodata.read().await;
+            let guard = self.adapter.parsed_repodata.read().await;
             if let Some(cached) = guard.get(&cache_k)
                 && cached.repodata_sha256 == outcome.sha256_hex
             {
@@ -939,7 +901,7 @@ impl CondaAdapter {
             route.max_repodata_entries,
         )?);
         let anchor = parsed.get(filename).cloned();
-        let mut guard = self.parsed_repodata.write().await;
+        let mut guard = self.adapter.parsed_repodata.write().await;
         if guard.len() > 256 {
             guard.clear();
         }
@@ -965,15 +927,15 @@ impl CondaAdapter {
         let key = conda_cache_key(route_id, "package", &rel_path, "pkg");
 
         // Fast path: already verified & published in shared RustFS cache.
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
             let etag = entry.validator.etag.as_deref();
             let last_mod = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
             if let Some((range_resp, served)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -984,15 +946,17 @@ impl CondaAdapter {
             )
             .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_artifact_response(etag, last_mod, opened.body, "direct-hit");
@@ -1015,7 +979,8 @@ impl CondaAdapter {
         };
 
         let Some(expected_sha256) = anchor.sha256 else {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1055,7 +1020,7 @@ impl CondaAdapter {
             .and_then(|s| s.parse::<u64>().ok())
             .or(anchor.size);
 
-        let mut spool_writer = match self.spool.begin(declared_len) {
+        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -1069,16 +1034,19 @@ impl CondaAdapter {
                         );
                     }
                 };
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_full_fetches
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 if sha256_hex(&body) != expected_sha256
                     || anchor.size.is_some_and(|sz| sz != body.len() as u64)
                 {
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .integrity_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return text_error(
@@ -1086,7 +1054,10 @@ impl CondaAdapter {
                         "oversize Conda package failed repodata SHA-256/size verification",
                     );
                 }
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
+                    .pass_through
+                    .fetch_add(1, Ordering::Relaxed);
                 return build_artifact_response(None, None, body, "oversize-pass-through");
             }
             Err(e) => {
@@ -1137,15 +1108,18 @@ impl CondaAdapter {
         let actual_sha256 = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
         if actual_sha256 != expected_sha256 || anchor.size.is_some_and(|sz| sz != actual_len) {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1169,9 +1143,10 @@ impl CondaAdapter {
                 headers: vec![("content-type".into(), "application/octet-stream".into())],
                 sha256_hex: actual_sha256,
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -1190,9 +1165,9 @@ impl CondaAdapter {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1246,8 +1221,12 @@ impl CondaAdapter {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -1276,7 +1255,7 @@ impl CondaAdapter {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,

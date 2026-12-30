@@ -3,7 +3,6 @@
 mod protocol;
 mod repo;
 
-use aioduct::TokioClient;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use sha2::{Digest, Sha256};
@@ -15,21 +14,21 @@ use tokio::time::Instant;
 use super::common::DEFAULT_PROXY_USER_AGENT;
 use super::crates_io::ProxyHttpResponse;
 use super::http_cache::{CacheControl, has_vary_star};
-use crate::admin::metrics::ProxyMetrics;
 use crate::cache::CacheKey;
 use crate::cache::engine::{
     FillOutcome, LookupResult, OpenResult, ReserveOutcome, SharedCache, SkipReason,
 };
 use crate::cache::ledger::{ObjectEnvelopeMeta, PublicationTicket, ValidatorSummary};
 use crate::cache::spool::SpoolManager;
-use crate::transport::{ApprovedTarget, TargetPolicy};
+use crate::metrics::ProxyMetrics;
+use crate::transport::{ApprovedTarget, RouteClient, TargetPolicy};
 use repo::Repository;
 
 pub(super) struct Mirror<'a> {
     pub cache: &'a Arc<SharedCache>,
     pub spool: &'a SpoolManager,
     pub metrics: &'a ProxyMetrics,
-    pub client: &'a TokioClient,
+    pub client: RouteClient<'a>,
     pub policy: &'a TargetPolicy,
     pub ecosystem: &'static str,
     pub route_id: &'a str,
@@ -150,35 +149,40 @@ impl Mirror<'_> {
     }
 
     /// Never use the cached info/refs representation as an authorization signal.
-    async fn visible(&self) -> bool {
+    async fn require_visibility(&self) -> Result<(), Prepared> {
         let url = format!(
             "{}/{}/info/refs?service=git-upload-pack",
             self.base.trim_end_matches('/'),
             self.repo
         );
-        let Ok(target) = ApprovedTarget::approve(&url, self.policy).await else {
-            return false;
-        };
-        let Ok(req) = self.client.get(target.url.as_str()) else {
-            return false;
-        };
-        self.metrics.git_visibility_checks.fetch_add(1, Relaxed);
-        let Ok(response) = req
-            .force_addr(target.peer_addr)
-            .header(
-                header::HeaderName::from_static("git-protocol"),
-                HeaderValue::from_static("version=2"),
-            )
-            .header(
-                header::USER_AGENT,
-                HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
-            )
-            .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
-            .send()
+        let target = ApprovedTarget::approve(&url, self.policy)
             .await
-        else {
-            return false;
+            .map_err(|_| Prepared::Bypass)?;
+        // Direct routes retain the existing pass-through behavior. A failed
+        // proxy hop must not trigger another upstream request for the fetch.
+        let on_failure = || {
+            if self.client.uses_proxy(&target.url) {
+                Prepared::Unavailable
+            } else {
+                Prepared::Bypass
+            }
         };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::HeaderName::from_static("git-protocol"),
+            HeaderValue::from_static("version=2"),
+        );
+        headers.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        self.metrics.git_visibility_checks.fetch_add(1, Relaxed);
+        let response = self
+            .client
+            .send(&target, http::Method::GET, headers, None)
+            .await
+            .map_err(|_| on_failure())?;
         if response.status() != StatusCode::OK
             || !shareable(response.headers())
             || !response
@@ -186,15 +190,15 @@ impl Mirror<'_> {
                 .get(header::CONTENT_TYPE)
                 .is_some_and(|v| v == "application/x-git-upload-pack-advertisement")
         {
-            return false;
+            return Err(Prepared::Bypass);
         }
-        let Ok(body) = response.bytes().await else {
-            return false;
-        };
+        let body = response.bytes().await.map_err(|_| on_failure())?;
         self.metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Relaxed);
         protocol::advertisement(&body)
+            .then_some(())
+            .ok_or(Prepared::Bypass)
     }
 
     fn hit(&self, result: Vec<u8>, pack_bytes: u64) -> ProxyHttpResponse {
@@ -299,6 +303,13 @@ impl Mirror<'_> {
                     state = Some((repo, snapshot));
                 }
                 Prepared::Bypass => pending.cancel().await,
+                Prepared::Unavailable => {
+                    pending.cancel().await;
+                    return super::common::text_error(
+                        StatusCode::BAD_GATEWAY,
+                        "Git visibility check failed",
+                    );
+                }
             }
         }
 
@@ -370,8 +381,8 @@ impl Mirror<'_> {
                     {
                         drop(local);
                         pending.cancel().await;
-                        if !self.visible().await {
-                            return Prepared::Bypass;
+                        if let Err(outcome) = self.require_visibility().await {
+                            return outcome;
                         }
                         return Prepared::Hit(self.hit(result, size));
                     }
@@ -384,8 +395,8 @@ impl Mirror<'_> {
                 let Some(repo) = local else {
                     return Prepared::Bypass;
                 };
-                if !self.visible().await {
-                    return Prepared::Bypass;
+                if let Err(outcome) = self.require_visibility().await {
+                    return outcome;
                 }
                 return Prepared::Fill(repo, snapshot);
             }
@@ -408,6 +419,7 @@ enum Prepared {
     Hit(ProxyHttpResponse),
     Fill(Repository, Bytes),
     Bypass,
+    Unavailable,
 }
 
 #[cfg(test)]

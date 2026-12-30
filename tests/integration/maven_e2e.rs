@@ -289,6 +289,7 @@ fn make_config(upstream_addr: SocketAddr, spool_dir: &Path, keyring_path: &Path)
             metadata_retention_ttl_secs: 86400,
             artifact_retention_ttl_secs: 2_592_000,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
     maven.insert(
@@ -302,6 +303,7 @@ fn make_config(upstream_addr: SocketAddr, spool_dir: &Path, keyring_path: &Path)
             metadata_retention_ttl_secs: 86400,
             artifact_retention_ttl_secs: 2_592_000,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
@@ -458,7 +460,7 @@ async fn run_maven_scenario(store: Arc<dyn ObjectStore>) {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
 
-    let b_snap = rep_b.metrics.snapshot();
+    let b_snap = rep_b.state.metrics().snapshot();
     assert_eq!(b_snap.origin_full_fetches, 0);
     assert_eq!(b_snap.origin_body_bytes, 0);
     assert_eq!(b_snap.direct_hits, 6);
@@ -495,7 +497,7 @@ async fn run_maven_scenario(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(rep_a.metrics.snapshot().integrity_failures, 3);
+    assert_eq!(rep_a.state.metrics().snapshot().integrity_failures, 3);
 
     // 6. Write method (mvn deploy / PUT) blocked unconditionally 403.
     let resp = client
@@ -536,16 +538,16 @@ async fn run_maven_scenario(store: Arc<dyn ObjectStore>) {
 
     // 8. Scoped refresh: unchanged on 304, updated after upstream rotates metadata.
     let unchanged = rep_a
-        .adapters
-        .maven
+        .state
+        .maven()
         .force_refresh_metadata("central", "org/slf4j/slf4j-api")
         .await;
     assert_eq!(unchanged.outcome, ResourceRefreshOutcome::Unchanged);
 
     upstream.version_two.store(true, Ordering::Relaxed);
     let updated = rep_a
-        .adapters
-        .maven
+        .state
+        .maven()
         .force_refresh_metadata("central", "org/slf4j/slf4j-api")
         .await;
     assert_eq!(updated.outcome, ResourceRefreshOutcome::Updated);

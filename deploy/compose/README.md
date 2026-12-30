@@ -58,6 +58,28 @@ write `is-number-7.0.0.tgz`.
 npm pack is-number@7.0.0 --ignore-scripts --registry http://127.0.0.1:8081/npm/default/
 ```
 
+### Outbound proxy
+
+Use an image that supports [outbound proxies](../../docs/PRODUCTION_RUNBOOK.md#outbound-proxies).
+Add the same proxy and route settings to `replica-a.toml` and
+`replica-b.toml`. For Basic authentication, use an HTTPS proxy, set
+`basic_auth_env = "OCP_PROXY_CORP"` in its table, and save this override
+as `docker-compose.override.yml`. Set `OCP_PROXY_AUTH_PATH` to a dedicated
+file outside the repository containing `user:password`, readable by UID
+10001. Run `docker compose config --quiet` before restarting both replicas.
+
+```yaml
+services:
+  proxy-a: &egress
+    environment:
+      OCP_PROXY_CORP_FILE: /run/secrets/proxy-corp
+    secrets: [proxy-corp]
+  proxy-b: *egress
+secrets:
+  proxy-corp:
+    file: ${OCP_PROXY_AUTH_PATH:?set OCP_PROXY_AUTH_PATH}
+```
+
 ### Run a local build
 
 On Ubuntu, build the release binary for the local Linux architecture first.

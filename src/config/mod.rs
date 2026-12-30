@@ -1,5 +1,9 @@
 pub mod secrets;
 
+mod proxy;
+pub(crate) use proxy::ProxyRules;
+pub use proxy::{Proxies, ProxyConfig, TransportConfig};
+
 mod routes;
 pub use routes::*;
 use std::net::SocketAddr;
@@ -39,6 +43,10 @@ pub struct Config {
     pub storage: StorageConfig,
     #[serde(default)]
     pub routes: RoutesConfig,
+    #[serde(default)]
+    pub proxies: Proxies,
+    #[serde(default)]
+    pub transport: TransportConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -148,7 +156,8 @@ impl Config {
         validate_http_url(&self.public_base_url, "public_base_url")?;
         self.validate_listeners()?;
         self.validate_storage()?;
-        self.routes.validate()?;
+        self.transport.rules(&self.proxies)?;
+        self.routes.validate(&self.proxies)?;
         if self.listeners.apt_forward.enabled {
             let mut roots = std::collections::HashMap::new();
             for (id, route) in &self.routes.apt {

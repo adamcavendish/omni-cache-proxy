@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
@@ -21,7 +22,7 @@ pub(super) struct RefreshQuery {
 }
 
 pub(super) async fn submit(
-    State(state): State<AdminState>,
+    State(state): State<Arc<AdminState>>,
     Extension(Principal(index)): Extension<Principal>,
     headers: HeaderMap,
     Query(query): Query<RefreshQuery>,
@@ -99,7 +100,10 @@ pub(super) async fn submit(
     (status, Json(admission.observe(wait).await)).into_response()
 }
 
-pub(super) async fn status(State(state): State<AdminState>, Path(id): Path<String>) -> Response {
+pub(super) async fn status(
+    State(state): State<Arc<AdminState>>,
+    Path(id): Path<String>,
+) -> Response {
     match state.refresh_manager.get_job(&id).await {
         Some(record) => Json(record).into_response(),
         None => error(StatusCode::NOT_FOUND, "refresh job not found"),
@@ -107,11 +111,11 @@ pub(super) async fn status(State(state): State<AdminState>, Path(id): Path<Strin
 }
 
 pub(super) async fn gc(
-    State(state): State<AdminState>,
+    State(state): State<Arc<AdminState>>,
     Extension(Principal(index)): Extension<Principal>,
 ) -> Response {
     if !state.tokens[index].scope.permits("gc:*") {
         return error(StatusCode::FORBIDDEN, "missing GC permission");
     }
-    Json(state.cache.gc_all_shards().await).into_response()
+    Json(state.replica.cache().gc_all_shards().await).into_response()
 }

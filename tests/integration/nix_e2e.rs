@@ -288,6 +288,7 @@ fn make_config(upstream_addr: SocketAddr, spool_dir: &Path, trusted_key: &str) -
             metadata_retention_ttl_secs: 86400,
             artifact_retention_ttl_secs: 2_592_000,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
     base_test_config(
@@ -373,7 +374,7 @@ async fn run_nix_scenario(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(bad_ni.status(), StatusCode::BAD_GATEWAY);
-    assert!(replica_a.metrics.snapshot().integrity_failures >= 1);
+    assert!(replica_a.state.metrics().snapshot().integrity_failures >= 1);
 
     // 4. Content-addressed NAR verified via Nix base32 SHA-256, cached on Replica A,
     //    served directly + Range-sliced on cold Replica B with 0 additional origin fetches.
@@ -413,7 +414,7 @@ async fn run_nix_scenario(store: Arc<dyn ObjectStore>) {
     assert_eq!(upstream.nar_fetches.load(Ordering::Relaxed), 1);
 
     // 5. Tampered NAR rejected 502 Bad Gateway, never cached.
-    let prev_fail = replica_a.metrics.snapshot().integrity_failures;
+    let prev_fail = replica_a.state.metrics().snapshot().integrity_failures;
     let bad_nar = client
         .get(&format!("{base_a}/{}", upstream.tampered_nar_path))
         .unwrap()
@@ -421,7 +422,7 @@ async fn run_nix_scenario(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(bad_nar.status(), StatusCode::BAD_GATEWAY);
-    assert!(replica_a.metrics.snapshot().integrity_failures > prev_fail);
+    assert!(replica_a.state.metrics().snapshot().integrity_failures > prev_fail);
 
     // 6. Conditional 304 revalidation after revalidate_after_secs + scoped refresh picks up v2.
     clock.advance(Duration::from_secs(120));
@@ -439,8 +440,8 @@ async fn run_nix_scenario(store: Arc<dyn ObjectStore>) {
 
     upstream.version_two.store(true, Ordering::Relaxed);
     let refresh = replica_a
-        .adapters
-        .nix
+        .state
+        .nix()
         .force_refresh_resource("nixos", VALID_STORE_HASH)
         .await;
     assert_eq!(refresh.outcome, ResourceRefreshOutcome::Updated);

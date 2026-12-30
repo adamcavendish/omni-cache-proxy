@@ -2,9 +2,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use base64::Engine as _;
 use bytes::Bytes;
 use flate2::read::GzDecoder;
@@ -14,15 +12,14 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock, watch};
 use xz2::read::XzDecoder;
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::PacmanRouteConfig;
-use crate::transport::{TargetPolicy, build_upstream_client};
+use crate::transport::TargetPolicy;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, build_not_modified, build_target_policy,
     send_get_following_redirects, text_error,
@@ -351,74 +348,26 @@ struct ParsedDbCacheEntry {
 }
 
 pub struct PacmanAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, PacmanRouteConfig>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_dbs: Mutex<HashMap<String, DbFlightRx>>,
     parsed_dbs: RwLock<HashMap<String, ParsedDbCacheEntry>>,
 }
 
 impl PacmanAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, PacmanRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
+    pub(crate) fn new(routes: HashMap<String, PacmanRouteConfig>) -> Result<Self, String> {
+        Ok(Self {
             routes,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_dbs: Mutex::new(HashMap::new()),
             parsed_dbs: RwLock::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(PacmanAdapter, PacmanRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&PacmanRouteConfig> {
-        self.routes.get(route_id)
-    }
-
+impl Upstream<'_, PacmanAdapter> {
     pub fn mirror_base_url(&self, route_id: &str) -> String {
-        format!("{}/pacman/{route_id}", self.public_base_url)
-    }
-
-    fn client_for(&self, route: &PacmanRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
+        format!("{}/pacman/{route_id}", self.ctx.public_base_url)
     }
 
     /// Main HTTP handler for `/pacman/<route_id>/<remainder>`.
@@ -436,7 +385,7 @@ impl PacmanAdapter {
             );
         }
 
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(StatusCode::NOT_FOUND, "unknown Pacman route");
         };
 
@@ -464,7 +413,8 @@ impl PacmanAdapter {
                 repo_prefix,
                 filename,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .pacman_db_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_repo_db(
@@ -481,7 +431,8 @@ impl PacmanAdapter {
                 repo_prefix,
                 filename,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .pacman_db_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_repo_db_sig(route_id, route, &repo_prefix, &filename, client_headers)
@@ -491,7 +442,8 @@ impl PacmanAdapter {
                 repo_prefix,
                 filename,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .pacman_package_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_package(route_id, route, &repo_prefix, &filename, client_headers)
@@ -502,7 +454,8 @@ impl PacmanAdapter {
                 filename,
                 pkg_filename,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .pacman_package_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_package_sig(
@@ -530,7 +483,7 @@ impl PacmanAdapter {
         route_id: &str,
         raw_resource: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: raw_resource.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -595,8 +548,8 @@ impl PacmanAdapter {
         force_origin: bool,
     ) -> ProxyHttpResponse {
         let key = db_cache_key(route_id, repo_prefix, filename);
-        let now = self.clock.now_secs();
-        let cached = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -609,10 +562,11 @@ impl PacmanAdapter {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
-            self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             return build_db_response(
@@ -626,7 +580,7 @@ impl PacmanAdapter {
 
         let flight_key = format!("{route_id}:{repo_prefix}:{filename}");
         let (is_leader, mut rx, tx_opt) = {
-            let mut guard = self.in_flight_dbs.lock().await;
+            let mut guard = self.adapter.in_flight_dbs.lock().await;
             if let Some(existing) = guard.get(&flight_key) {
                 (false, existing.clone(), None)
             } else {
@@ -648,7 +602,8 @@ impl PacmanAdapter {
                             body: outcome.body,
                         };
                     }
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .cache_served_bytes
                         .fetch_add(outcome.body.len() as u64, Ordering::Relaxed);
                     build_db_response(
@@ -676,7 +631,7 @@ impl PacmanAdapter {
             .await;
 
         {
-            let mut guard = self.in_flight_dbs.lock().await;
+            let mut guard = self.adapter.in_flight_dbs.lock().await;
             guard.remove(&flight_key);
         }
         if let Some(tx) = tx_opt {
@@ -754,10 +709,15 @@ impl PacmanAdapter {
             }
             validator.upstream_max_age_secs = updated.upstream_max_age_secs;
             validator.upstream_age_secs = updated.upstream_age_secs;
-            let _ = self.cache.revise_revalidated(key, entry, validator).await;
+            let _ = self
+                .ctx
+                .cache
+                .revise_revalidated(key, entry, validator)
+                .await;
 
-            if let OpenResult::Hit(opened) = self.cache.open_full(key, entry).await {
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
                 return Ok(DbFetchOutcome {
@@ -774,10 +734,12 @@ impl PacmanAdapter {
             .bytes()
             .await
             .map_err(|e| format!("failed reading upstream Pacman .db: {e}"))?;
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
 
@@ -799,7 +761,8 @@ impl PacmanAdapter {
         ) {
             Ok(p) => p,
             Err(msg) => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(msg);
@@ -809,7 +772,7 @@ impl PacmanAdapter {
         let sha_hex = hex::encode(Sha256::digest(&raw_bytes));
         {
             let mem_key = format!("{route_id}:{repo_prefix}:{filename}");
-            self.parsed_dbs.write().await.insert(
+            self.adapter.parsed_dbs.write().await.insert(
                 mem_key,
                 ParsedDbCacheEntry {
                     db_sha256: sha_hex.clone(),
@@ -826,9 +789,10 @@ impl PacmanAdapter {
                 headers: vec![("content-type".into(), "application/octet-stream".into())],
                 sha256_hex: sha_hex,
                 content_length: raw_bytes.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let _ = self
+                .ctx
                 .cache
                 .fill_bytes(
                     key,
@@ -866,8 +830,8 @@ impl PacmanAdapter {
             resource_id: join_rel(repo_prefix, filename),
             representation: "sig".into(),
         };
-        let now = self.clock.now_secs();
-        let cached = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -878,10 +842,11 @@ impl PacmanAdapter {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
-            self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             return build_db_response(
@@ -908,10 +873,12 @@ impl PacmanAdapter {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
         if status != StatusCode::OK {
@@ -930,9 +897,10 @@ impl PacmanAdapter {
                 headers: vec![("content-type".into(), "application/octet-stream".into())],
                 sha256_hex: hex::encode(Sha256::digest(&body)),
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let _ = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -961,6 +929,7 @@ impl PacmanAdapter {
     ) -> Result<PacmanPackageSpec, String> {
         let prefix_tag = format!("{route_id}:{repo_prefix}:");
         let known_dbs: Vec<String> = self
+            .adapter
             .parsed_dbs
             .read()
             .await
@@ -973,14 +942,15 @@ impl PacmanAdapter {
         for db_file in &candidates {
             let key = db_cache_key(route_id, repo_prefix, db_file);
             let mem_key = format!("{route_id}:{repo_prefix}:{db_file}");
-            if let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
-                if let Some(cached_parsed) = self.parsed_dbs.read().await.get(&mem_key).cloned()
+            if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+                if let Some(cached_parsed) =
+                    self.adapter.parsed_dbs.read().await.get(&mem_key).cloned()
                     && cached_parsed.db_sha256 == entry.sha256_hex
                     && let Some(spec) = cached_parsed.packages.get(pkg_filename)
                 {
                     return Ok(spec.clone());
                 }
-                if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await
+                if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
                     && let Ok(parsed) = parse_pacman_db(
                         &opened.body,
                         route.max_db_decompressed_bytes,
@@ -988,7 +958,7 @@ impl PacmanAdapter {
                     )
                 {
                     let spec_opt = parsed.get(pkg_filename).cloned();
-                    self.parsed_dbs.write().await.insert(
+                    self.adapter.parsed_dbs.write().await.insert(
                         mem_key,
                         ParsedDbCacheEntry {
                             db_sha256: entry.sha256_hex.clone(),
@@ -1011,6 +981,7 @@ impl PacmanAdapter {
                 .await
                 && outcome.status == StatusCode::OK
                 && let Some(spec) = self
+                    .adapter
                     .parsed_dbs
                     .read()
                     .await
@@ -1053,18 +1024,18 @@ impl PacmanAdapter {
             representation: "pkg".into(),
         };
 
-        let now = self.clock.now_secs();
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        let now = self.ctx.clock.now_secs();
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
             let last_modified = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
             if let Some((range_resp, served)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1075,15 +1046,17 @@ impl PacmanAdapter {
             )
             .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_binary_response(etag, last_modified, opened.body, true, "direct-hit");
@@ -1107,10 +1080,12 @@ impl PacmanAdapter {
         let resp_headers = resp.headers().clone();
         if status != StatusCode::OK {
             let body = resp.bytes().await.unwrap_or_default();
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_full_fetches
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_body_bytes
                 .fetch_add(body.len() as u64, Ordering::Relaxed);
             return ProxyHttpResponse {
@@ -1125,7 +1100,7 @@ impl PacmanAdapter {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.spool.begin(declared_len) {
+        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -1139,8 +1114,12 @@ impl PacmanAdapter {
                         );
                     }
                 };
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
+                    .pass_through
+                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 return build_binary_response(None, None, body, false, "oversize-pass-through");
@@ -1193,15 +1172,18 @@ impl PacmanAdapter {
         let sha256_hex = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
         if actual_len != spec.csize {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1214,7 +1196,8 @@ impl PacmanAdapter {
         }
 
         if sha256_hex != spec.sha256_hex {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1238,9 +1221,10 @@ impl PacmanAdapter {
                 headers: vec![("content-type".into(), "application/octet-stream".into())],
                 sha256_hex,
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -1259,9 +1243,9 @@ impl PacmanAdapter {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1311,19 +1295,20 @@ impl PacmanAdapter {
             representation: "sig".into(),
         };
 
-        let now = self.clock.now_secs();
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        let now = self.ctx.clock.now_secs();
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
             let last_modified = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_binary_response(
@@ -1351,10 +1336,12 @@ impl PacmanAdapter {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
         if status != StatusCode::OK {
@@ -1369,7 +1356,8 @@ impl PacmanAdapter {
         if let Some(ref expected_sig) = spec.pgpsig_bytes
             && body.as_ref() != expected_sig.as_slice()
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1393,9 +1381,10 @@ impl PacmanAdapter {
                 headers: vec![("content-type".into(), "application/octet-stream".into())],
                 sha256_hex,
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -1456,8 +1445,12 @@ impl PacmanAdapter {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -1486,7 +1479,7 @@ impl PacmanAdapter {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,

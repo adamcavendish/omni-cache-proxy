@@ -246,6 +246,7 @@ fn make_releases_replica_config(
             metadata_retention_ttl_secs: 3600,
             artifact_retention_ttl_secs: 86_400,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
     releases_routes.insert(
@@ -261,6 +262,7 @@ fn make_releases_replica_config(
             metadata_retention_ttl_secs: 3600,
             artifact_retention_ttl_secs: 86_400,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
@@ -299,7 +301,7 @@ async fn run_releases_dual_replica_suite(store: Arc<dyn ObjectStore>) {
             .await
             .unwrap();
 
-    assert!(replica_a.adapters.releases.has_loaded_keyring("nodejs"));
+    assert!(replica_a.state.releases().has_loaded_keyring("nodejs"));
 
     let base_a = format!("http://{}/releases", replica_a.data_plane_addr);
     let base_b = format!("http://{}/releases", replica_b.data_plane_addr);
@@ -348,7 +350,7 @@ async fn run_releases_dual_replica_suite(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(bad.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(replica_a.metrics.snapshot().integrity_failures, 1);
+    assert_eq!(replica_a.state.metrics().snapshot().integrity_failures, 1);
 
     let unlisted = client
         .get(&format!("{base_a}/nodejs/v22.14.0/README.txt"))
@@ -384,7 +386,7 @@ async fn run_releases_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     assert_eq!(toml_b.status(), StatusCode::OK);
     assert_eq!(toml_b.headers().get("x-ocp-cache").unwrap(), "direct-hit");
     assert_eq!(toml_b.bytes().await.unwrap(), origin.rustup_toml_v1);
-    assert_eq!(replica_b.metrics.snapshot().origin_body_bytes, 0);
+    assert_eq!(replica_b.state.metrics().snapshot().origin_body_bytes, 0);
 
     // Unlisted file with require_manifest_match = true returns 403 Forbidden.
     let forbidden = client
@@ -414,8 +416,8 @@ async fn run_releases_dual_replica_suite(store: Arc<dyn ObjectStore>) {
 
     origin.publish_rustup_v2().await;
     let refresh_res = replica_a
-        .adapters
-        .releases
+        .state
+        .releases()
         .force_refresh_manifest("rustup", "dist/channel-rust-stable.toml")
         .await;
     assert_eq!(refresh_res.outcome, ResourceRefreshOutcome::Updated);

@@ -1,9 +1,6 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
@@ -11,15 +8,14 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock, watch};
 use url::Url;
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::AptRouteConfig;
-use crate::transport::{ApprovedTarget, TargetPolicy, build_upstream_client};
+use crate::transport::{ApprovedTarget, TargetPolicy};
 use crate::upstreams::apt_verify::{
     AptKeyring, PackageDigest, PackagesCompression, VerifiedRelease, parse_packages_bounded,
     verify_inrelease,
@@ -75,90 +71,48 @@ enum AptSurface {
 }
 
 pub struct AptAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, AptRouteConfig>,
-    keyrings: HashMap<String, Arc<AptKeyring>>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
+    keyrings: HashMap<String, AptKeyring>,
     /// Per-`(route_id, suite)` verified InRelease & parsed `Packages` digest map.
     verified_generations: RwLock<HashMap<(String, String), VerifiedGenerationState>>,
     in_flight_inrelease: Mutex<HashMap<String, InReleaseFlightRx>>,
 }
 
 impl AptAdapter {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, AptRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
+    pub(crate) fn new(routes: HashMap<String, AptRouteConfig>) -> Result<Self, String> {
         let mut keyrings = HashMap::new();
         for (route_id, cfg) in &routes {
             if cfg.keyring_path.exists() {
                 let ring = AptKeyring::from_file(&cfg.keyring_path)
                     .map_err(|e| format!("APT route `{route_id}` keyring error: {e}"))?;
-                keyrings.insert(route_id.clone(), Arc::new(ring));
+                keyrings.insert(route_id.clone(), ring);
             }
         }
 
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
+        Ok(Self {
             routes,
             keyrings,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             verified_generations: RwLock::new(HashMap::new()),
             in_flight_inrelease: Mutex::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(AptAdapter, AptRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&AptRouteConfig> {
-        self.routes.get(route_id)
-    }
-
+impl Upstream<'_, AptAdapter> {
     pub fn has_loaded_keyring(&self, route_id: &str) -> bool {
-        self.keyrings.contains_key(route_id)
+        self.adapter.keyrings.contains_key(route_id)
     }
 
     pub fn rewrite_base_url(&self, route_id: &str) -> String {
-        format!("{}/apt/{route_id}/", self.public_base_url)
+        format!("{}/apt/{route_id}/", self.ctx.public_base_url)
     }
 
     /// Returns all hostnames permitted by configured APT routes (used by APT CONNECT tunnel policy).
     pub fn allowed_forward_hosts(&self) -> Vec<String> {
         let mut hosts = Vec::new();
-        for cfg in self.routes.values() {
+        for cfg in self.adapter.routes.values() {
             if let Ok(url) = Url::parse(&cfg.upstream_base_url)
                 && let Some(h) = url.host_str()
             {
@@ -172,7 +126,10 @@ impl AptAdapter {
     }
 
     pub fn any_private_upstream_allowed(&self) -> bool {
-        self.routes.values().any(|r| r.allow_private_upstream)
+        self.adapter
+            .routes
+            .values()
+            .any(|r| r.allow_private_upstream)
     }
 
     /// Matches an HTTP forward-proxy absolute URI (e.g. `http://deb.debian.org/debian/dists/...`)
@@ -188,7 +145,7 @@ impl AptAdapter {
         let mut best = None;
         let mut best_rank = None;
 
-        for (route_id, cfg) in &self.routes {
+        for (route_id, cfg) in &self.adapter.routes {
             let Ok(base) = Url::parse(&cfg.upstream_base_url) else {
                 continue;
             };
@@ -229,14 +186,6 @@ impl AptAdapter {
         best.map(|(id, rel)| (id.clone(), rel.to_owned()))
     }
 
-    fn client_for(&self, route: &AptRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
-    }
-
     /// Main entry point shared by both rewrite URL (`/apt/<route>/<path>`) and HTTP forward proxy.
     pub async fn handle(
         &self,
@@ -266,7 +215,7 @@ impl AptAdapter {
         if repo_path.is_empty() || repo_path.contains("..") || repo_path.starts_with('/') {
             return text_error(StatusCode::BAD_REQUEST, "invalid APT repository path");
         }
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(StatusCode::NOT_FOUND, "unknown APT route");
         };
 
@@ -285,7 +234,8 @@ impl AptAdapter {
 
         let mut resp = match surface {
             AptSurface::InRelease { suite } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .apt_inrelease_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_inrelease(route_id, route, &suite, repo_path, client_headers)
@@ -296,7 +246,8 @@ impl AptAdapter {
                 self.pass_through(route, repo_path, client_headers).await
             }
             AptSurface::ByHashSha256 { suite, digest } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .apt_by_hash_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_by_hash(route_id, route, &suite, &digest, repo_path)
@@ -322,7 +273,8 @@ impl AptAdapter {
                 self.pass_through(route, repo_path, client_headers).await
             }
             AptSurface::PackageArtifact => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .apt_deb_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_deb_package(route_id, route, repo_path, client_headers)
@@ -345,29 +297,30 @@ impl AptAdapter {
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
         let key = inrelease_cache_key(route_id, suite);
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
         let effective_window = if route.is_security_source {
             0
         } else {
             route.revalidate_after_secs
         };
 
-        let cached = match self.cache.lookup(&key).await {
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
 
         if let Some(ref entry) = cached
             && can_reuse_without_revalidation(entry, effective_window, client_headers, now)
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
             // Signature & Valid-Until guard: even inside local window, re-check OpenPGP & Valid-Until!
             if self
                 .verify_and_record_inrelease(route_id, suite, &opened.body, now, entry.expires_at)
                 .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_apt_response(
@@ -413,7 +366,7 @@ impl AptAdapter {
     ) -> Result<InReleaseFetchOutcome, String> {
         let flight_key = format!("{route_id}/{suite}");
         let existing_rx = if !force_bypass_window {
-            let mut guard = self.in_flight_inrelease.lock().await;
+            let mut guard = self.adapter.in_flight_inrelease.lock().await;
             if let Some(rx) = guard.get(&flight_key) {
                 Some(rx.clone())
             } else {
@@ -425,7 +378,11 @@ impl AptAdapter {
                     .revalidate_inrelease_from_origin(route_id, route, suite, repo_path)
                     .await;
                 let _ = tx.send(Some(res.clone()));
-                self.in_flight_inrelease.lock().await.remove(&flight_key);
+                self.adapter
+                    .in_flight_inrelease
+                    .lock()
+                    .await
+                    .remove(&flight_key);
                 return res;
             }
         } else {
@@ -455,7 +412,7 @@ impl AptAdapter {
         repo_path: &str,
     ) -> Result<InReleaseFetchOutcome, String> {
         let key = inrelease_cache_key(route_id, suite);
-        let cached = match self.cache.lookup(&key).await {
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -483,11 +440,11 @@ impl AptAdapter {
             .await?;
         let status = resp.status();
         let resp_headers = resp.headers().clone();
-        let now = self.clock.now_secs();
+        let now = self.ctx.clock.now_secs();
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(ref entry) = cached
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
             // HTTP 304 NEVER extends OpenPGP Valid-Until!
             if self
@@ -505,13 +462,16 @@ impl AptAdapter {
                 validator.upstream_max_age_secs = fresh.upstream_max_age_secs;
                 validator.upstream_age_secs = fresh.upstream_age_secs;
                 let _ = self
+                    .ctx
                     .cache
                     .revise_revalidated(&key, entry, validator.clone())
                     .await;
-                self.metrics
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return Ok(InReleaseFetchOutcome {
@@ -528,7 +488,8 @@ impl AptAdapter {
             .bytes()
             .await
             .map_err(|e| format!("failed reading upstream InRelease: {e}"))?;
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
 
@@ -542,7 +503,8 @@ impl AptAdapter {
             });
         }
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
 
@@ -565,9 +527,10 @@ impl AptAdapter {
                 headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
                 sha256_hex: sha_hex,
                 content_length: raw_bytes.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let _ = self
+                .ctx
                 .cache
                 .fill_bytes(&key, &meta, &raw_bytes, validator.clone(), retention_ttl)
                 .await;
@@ -590,13 +553,14 @@ impl AptAdapter {
         now_secs: i64,
         cache_expires_at: i64,
     ) -> bool {
-        let Some(keyring) = self.keyrings.get(route_id) else {
+        let Some(keyring) = self.adapter.keyrings.get(route_id) else {
             return false;
         };
         let verified = match verify_inrelease(keyring, raw_bytes, now_secs) {
             Ok(v) => v,
             Err(_) => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return false;
@@ -618,7 +582,7 @@ impl AptAdapter {
             })
             .unwrap_or(cache_expires_at);
 
-        let mut map = self.verified_generations.write().await;
+        let mut map = self.adapter.verified_generations.write().await;
         let gen_key = (route_id.to_owned(), suite.to_owned());
         let same_release = map
             .get(&gen_key)
@@ -654,8 +618,8 @@ impl AptAdapter {
             representation: "raw".into(),
         };
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
         {
             self.maybe_index_packages_by_digest(
                 route_id,
@@ -665,8 +629,9 @@ impl AptAdapter {
                 &opened.body,
             )
             .await;
-            self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             return build_binary_response(opened.body, "direct-hit", None);
@@ -701,7 +666,8 @@ impl AptAdapter {
             };
 
         if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -710,7 +676,8 @@ impl AptAdapter {
             );
         }
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
 
@@ -726,11 +693,12 @@ impl AptAdapter {
                 headers: vec![("content-type".into(), "application/octet-stream".into())],
                 sha256_hex: actual_sha,
                 content_length: body_bytes.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let validator = extract_validator_summary(&resp_headers);
             if matches!(
-                self.cache
+                self.ctx
+                    .cache
                     .fill_bytes(
                         &key,
                         &meta,
@@ -766,7 +734,7 @@ impl AptAdapter {
         if resp.status == StatusCode::OK {
             let actual_sha = hex::encode(Sha256::digest(&resp.body));
             let expected_matches = {
-                let map = self.verified_generations.read().await;
+                let map = self.adapter.verified_generations.read().await;
                 map.get(&(route_id.to_owned(), suite.to_owned()))
                     .and_then(|st| st.release.sha256_files.get(rel_under_suite))
                     .is_some_and(|e| e.sha256_hex == actual_sha && e.size == resp.body.len() as u64)
@@ -788,7 +756,7 @@ impl AptAdapter {
         raw_bytes: &[u8],
     ) {
         let matched_compression = {
-            let map = self.verified_generations.read().await;
+            let map = self.adapter.verified_generations.read().await;
             let Some(st) = map.get(&(route_id.to_owned(), suite.to_owned())) else {
                 return;
             };
@@ -823,13 +791,14 @@ impl AptAdapter {
             route.max_packages_entries,
         ) {
             Ok(parsed) => {
-                let mut map = self.verified_generations.write().await;
+                let mut map = self.adapter.verified_generations.write().await;
                 if let Some(st) = map.get_mut(&(route_id.to_owned(), suite.to_owned())) {
                     st.packages.extend(parsed);
                 }
             }
             Err(_) => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
             }
@@ -841,8 +810,8 @@ impl AptAdapter {
         route_id: &str,
         repo_path: &str,
     ) -> Option<PackageDigest> {
-        let now = self.clock.now_secs();
-        let map = self.verified_generations.read().await;
+        let now = self.ctx.clock.now_secs();
+        let map = self.adapter.verified_generations.read().await;
         for ((r_id, _suite), st) in map.iter() {
             if r_id == route_id
                 && now < st.valid_until_hard
@@ -881,9 +850,9 @@ impl AptAdapter {
                 representation: "raw".into(),
             };
 
-            if let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
+            if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
                 if let Some((resp, served)) = try_serve_cached_range(
-                    &self.cache,
+                    &self.ctx.cache,
                     &key,
                     &entry,
                     client_headers,
@@ -894,15 +863,17 @@ impl AptAdapter {
                 )
                 .await
                 {
-                    self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
+                    self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                    self.ctx
+                        .metrics
                         .cache_served_bytes
                         .fetch_add(served, Ordering::Relaxed);
                     return resp;
                 }
-                if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
-                    self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
+                if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                    self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                    self.ctx
+                        .metrics
                         .cache_served_bytes
                         .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                     return build_binary_response(opened.body, "direct-hit-verified", None);
@@ -938,7 +909,8 @@ impl AptAdapter {
                 };
 
             if actual_sha != trusted.sha256_hex || body_bytes.len() as u64 != trusted.size {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return text_error(
@@ -947,7 +919,8 @@ impl AptAdapter {
                 );
             }
 
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_full_fetches
                 .fetch_add(1, Ordering::Relaxed);
             let mut cache_label = "origin-pass-through";
@@ -961,11 +934,12 @@ impl AptAdapter {
                     )],
                     sha256_hex: actual_sha,
                     content_length: body_bytes.len() as u64,
-                    config_revision: self.config_revision,
+                    config_revision: self.ctx.config_revision,
                 };
                 let validator = extract_validator_summary(&resp_headers);
                 if matches!(
-                    self.cache
+                    self.ctx
+                        .cache
                         .fill_bytes(
                             &key,
                             &meta,
@@ -993,7 +967,7 @@ impl AptAdapter {
             representation: "raw".into(),
         };
 
-        let cached = match self.cache.lookup(&key).await {
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(e) => Some(e),
             _ => None,
         };
@@ -1022,12 +996,14 @@ impl AptAdapter {
 
         if resp.status() == StatusCode::NOT_MODIFIED
             && let Some(ref entry) = cached
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .revalidated_hits
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             return build_binary_response(
@@ -1062,7 +1038,8 @@ impl AptAdapter {
         let mut cache_label = "pass-through";
 
         if has_strong_etag && staged_ok && !cc.forbids_shared_storage() {
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_full_fetches
                 .fetch_add(1, Ordering::Relaxed);
             let meta = ObjectEnvelopeMeta {
@@ -1073,10 +1050,11 @@ impl AptAdapter {
                 )],
                 sha256_hex: actual_sha,
                 content_length: body_bytes.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if matches!(
-                self.cache
+                self.ctx
+                    .cache
                     .fill_bytes(
                         &key,
                         &meta,
@@ -1090,7 +1068,10 @@ impl AptAdapter {
                 cache_label = "origin-fill-etag";
             }
         } else {
-            self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
+                .pass_through
+                .fetch_add(1, Ordering::Relaxed);
         }
 
         let _ = client_headers;
@@ -1133,8 +1114,12 @@ impl AptAdapter {
             Ok(b) => b,
             Err(e) => return text_error(StatusCode::BAD_GATEWAY, &e.to_string()),
         };
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -1162,11 +1147,11 @@ impl AptAdapter {
 
     async fn stream_and_verify_to_spool(
         &self,
-        resp: aioduct::Response,
+        resp: crate::transport::UpstreamResponse,
     ) -> Result<(Bytes, String, HeaderMap, bool), ProxyHttpResponse> {
         let content_len = resp.content_length();
         let resp_headers = resp.headers().clone();
-        let mut spool_writer = match self.spool.begin(content_len) {
+        let mut spool_writer = match self.ctx.spool.begin(content_len) {
             Ok(w) => Some(w),
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -1198,14 +1183,16 @@ impl AptAdapter {
             }
         }
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(total_bytes, Ordering::Relaxed);
 
         if let Some(expected_len) = content_len
             && total_bytes != expected_len
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err(text_error(
@@ -1224,7 +1211,7 @@ impl AptAdapter {
         initial_url: &str,
         route: &AptRouteConfig,
         extra_headers: &HeaderMap,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         let mut current_url = initial_url.to_owned();
         let mut allowed_hosts = Vec::new();
         if let Ok(u) = Url::parse(&route.upstream_base_url)
@@ -1247,21 +1234,16 @@ impl AptAdapter {
                 .await
                 .map_err(|e| format!("APT target rejected: {e}"))?;
 
-            let mut req = self
-                .client_for(route)
-                .get(target.url.as_str())
-                .map_err(|e| e.to_string())?
-                .force_addr(target.peer_addr)
-                .header(
+            let mut headers = extra_headers.clone();
+            if !headers.contains_key(http::header::USER_AGENT) {
+                headers.insert(
                     http::header::USER_AGENT,
                     HeaderValue::from_static(DEFAULT_PROXY_USER_AGENT),
                 );
-            for (name, val) in extra_headers {
-                req = req.header(name.clone(), val.clone());
             }
-
-            let resp = req
-                .send()
+            let resp = self
+                .client_for(route)
+                .send(&target, Method::GET, headers, None)
                 .await
                 .map_err(|e| format!("APT upstream fetch failed: {e}"))?;
             tracing::debug!(
@@ -1292,7 +1274,7 @@ impl AptAdapter {
     /// Manual refresh for CI/admin: bypasses local `revalidate_after`, refreshes `dists/<suite>/InRelease`,
     /// verifies OpenPGP signature, and reports `Updated` only after publishing to shared cache.
     pub async fn force_refresh_suite(&self, route_id: &str, suite: &str) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: suite.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -1308,7 +1290,7 @@ impl AptAdapter {
         }
 
         let key = inrelease_cache_key(route_id, suite);
-        let prev_gen = match self.cache.lookup(&key).await {
+        let prev_gen = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(e) => Some(e.generation),
             _ => None,
         };
@@ -1326,7 +1308,7 @@ impl AptAdapter {
                         detail: None,
                     }
                 } else {
-                    match self.cache.lookup(&key).await {
+                    match self.ctx.cache.lookup(&key).await {
                         LookupResult::Hit(now_entry) if prev_gen != Some(now_entry.generation) => {
                             ResourceRefreshResult {
                                 resource: suite.to_owned(),

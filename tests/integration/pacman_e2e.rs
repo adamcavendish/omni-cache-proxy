@@ -247,6 +247,7 @@ fn make_pacman_replica_config(
             max_db_decompressed_bytes: 16 * 1024 * 1024,
             max_db_entries: 100_000,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
@@ -368,7 +369,7 @@ async fn run_pacman_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     assert_eq!(origin.db_hits.load(Ordering::SeqCst), 1);
     assert_eq!(origin.pkg_hits.load(Ordering::SeqCst), 1);
     assert_eq!(origin.sig_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(replica_b.metrics.snapshot().origin_body_bytes, 0);
+    assert_eq!(replica_b.state.metrics().snapshot().origin_body_bytes, 0);
 
     // 3. Tampered package AND forged .sig are both rejected with 502 and increment integrity_failures.
     let bad_pkg = client
@@ -386,7 +387,7 @@ async fn run_pacman_dual_replica_suite(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(bad_sig.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(replica_a.metrics.snapshot().integrity_failures, 2);
+    assert_eq!(replica_a.state.metrics().snapshot().integrity_failures, 2);
 
     // 4. Revalidate window expiry -> 304 Not Modified on core.db.
     clock.advance(Duration::from_secs(65));
@@ -406,8 +407,8 @@ async fn run_pacman_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     // 5. Upstream publishes tiny-2.0 -> scoped force_refresh_db picks up v2 immediately!
     origin.publish_v2().await;
     let refresh_res = replica_a
-        .adapters
-        .pacman
+        .state
+        .pacman()
         .force_refresh_db("archlinux", "core/os/x86_64/core.db")
         .await;
     assert_eq!(refresh_res.outcome, ResourceRefreshOutcome::Updated);

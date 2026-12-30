@@ -337,6 +337,7 @@ fn make_npm_replica_config(origin_addr: SocketAddr, spool_dir: &Path, data_port:
             metadata_retention_ttl_secs: 3600,
             artifact_retention_ttl_secs: 86_400,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
@@ -422,8 +423,8 @@ async fn run_npm_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     assert_eq!(origin.tarball_hits.load(Ordering::SeqCst), 1);
     assert_eq!(origin.corgi_hits.load(Ordering::SeqCst), corgi_before_b);
     assert_eq!(origin.full_hits.load(Ordering::SeqCst), full_before_b);
-    assert_eq!(replica_b.metrics.snapshot().origin_body_bytes, 0);
-    assert!(replica_b.metrics.snapshot().direct_hits >= 2);
+    assert_eq!(replica_b.state.metrics().snapshot().origin_body_bytes, 0);
+    assert!(replica_b.state.metrics().snapshot().direct_hits >= 2);
 
     // 3. Verify per-replica dist.tarball rewrite + Vary: Accept isolation (corgi vs full).
     let client =
@@ -488,8 +489,8 @@ async fn run_npm_dual_replica_suite(store: Arc<dyn ObjectStore>) {
 
     *origin.packument_version.write().await = 2;
     let refresh_res = replica_a
-        .adapters
-        .npm
+        .state
+        .npm()
         .force_refresh_package("default", "tiny-pkg")
         .await;
     assert_eq!(refresh_res.outcome, ResourceRefreshOutcome::Updated);
@@ -515,7 +516,7 @@ async fn run_npm_dual_replica_suite(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(bad_tb.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(replica_a.metrics.snapshot().integrity_failures, 1);
+    assert_eq!(replica_a.state.metrics().snapshot().integrity_failures, 1);
 
     // 7. Write/publish operations (PUT) are rejected with 403 Forbidden.
     let put_resp = client
@@ -628,13 +629,13 @@ async fn uncacheable_metadata_counts_as_pass_through_and_cannot_complete_a_refre
         assert_eq!(resp.headers()["cache-control"], "no-store");
     }
     let result = replica
-        .adapters
-        .npm
+        .state
+        .npm()
         .force_refresh_package("default", "no-store")
         .await;
     assert_eq!(result.outcome, ResourceRefreshOutcome::Failed);
     assert_eq!(store.physical_object_count("").await, before);
-    let counts = replica.metrics.snapshot();
+    let counts = replica.state.metrics().snapshot();
     assert_eq!(counts.npm_packument_requests, 2);
     assert_eq!(counts.npm_packument_origin_operations, 4);
     assert_eq!(counts.pass_through, 2);
@@ -654,7 +655,7 @@ async fn competing_metadata_publication_does_not_count_as_a_fill_or_refresh() {
         resource_id: "tiny-pkg".into(),
         representation: "full-json".into(),
     };
-    let cache = &f.replica.cache;
+    let cache = f.replica.state.cache();
     let ReserveOutcome::Reserved(ticket) = cache.reserve_fill(&key, 4096).await else {
         panic!("expected a fresh metadata key");
     };
@@ -665,8 +666,8 @@ async fn competing_metadata_publication_does_not_count_as_a_fill_or_refresh() {
     assert_eq!(skipped.headers()["x-ocp-cache"], "pass-through");
     let refresh = f
         .replica
-        .adapters
-        .npm
+        .state
+        .npm()
         .force_refresh_package("default", "tiny-pkg")
         .await;
     assert_eq!(refresh.outcome, ResourceRefreshOutcome::Failed);
@@ -677,7 +678,7 @@ async fn competing_metadata_publication_does_not_count_as_a_fill_or_refresh() {
     cache.cancel_ticket(&key, &ticket, false).await.unwrap();
     assert_eq!(read().await.headers()["x-ocp-cache"], "origin-fill");
     assert_eq!(read().await.headers()["x-ocp-cache"], "direct-hit");
-    let counts = f.replica.metrics.snapshot();
+    let counts = f.replica.state.metrics().snapshot();
     assert_eq!(counts.npm_packument_requests, 3);
     assert_eq!(counts.pass_through, 1);
     assert_eq!(counts.origin_full_fetches, 1);
@@ -697,7 +698,11 @@ async fn incomplete_packument_is_not_evidence_that_an_archive_is_missing() {
         assert_eq!(resp.status(), expected, "{package}");
     }
     assert_eq!(
-        f.replica.metrics.snapshot().npm_tarball_origin_operations,
+        f.replica
+            .state
+            .metrics()
+            .snapshot()
+            .npm_tarball_origin_operations,
         0
     );
     f.replica.abort();
@@ -768,7 +773,7 @@ async fn cold_tarball_preserves_registry_failures_and_retries_without_untrusted_
         .unwrap();
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
     assert_eq!(gone.bytes().await.unwrap(), "gone");
-    let counts = replica.metrics.snapshot();
+    let counts = replica.state.metrics().snapshot();
     assert_eq!(counts.npm_errors, 13);
     assert_eq!(counts.origin_full_fetches, 1);
     replica.abort();
@@ -789,7 +794,7 @@ async fn tarball_head_does_not_fill_the_archive_or_count_cached_body_bytes() {
             f.origin.v1_tgz.len().to_string()
         );
         assert!(head.bytes().await.unwrap().is_empty());
-        assert_eq!(f.replica.metrics.snapshot().cache_served_bytes, 0);
+        assert_eq!(f.replica.state.metrics().snapshot().cache_served_bytes, 0);
         if expected == "pass-through" {
             let first = f.client.get(&url).unwrap().send().await.unwrap();
             assert_eq!(first.headers()["x-ocp-cache"], "origin-fill");
@@ -848,11 +853,11 @@ async fn cold_tarball_counts_clients_separately_from_origin_operations() {
     ] {
         assert!(counts.lines().any(|line| line == row), "expected {row}");
     }
-    let before = replica.metrics.snapshot();
+    let before = replica.state.metrics().snapshot();
     assert!(before.origin_body_bytes > origin.v1_tgz.len() as u64);
     replica
-        .adapters
-        .npm
+        .state
+        .npm()
         .force_refresh_package("default", "tiny-pkg")
         .await;
     let after = metrics().await;
@@ -876,12 +881,8 @@ async fn coalesced_packument_records_each_waiter_but_only_one_origin_read() {
         origin, replica, ..
     } = fixture;
     let headers = HeaderMap::new();
-    let read = || {
-        replica
-            .adapters
-            .npm
-            .handle("default", &http::Method::GET, "tiny-pkg", &headers)
-    };
+    let npm = replica.state.npm();
+    let read = || npm.handle("default", &http::Method::GET, "tiny-pkg", &headers);
     // Both reads start before the local registry can reply on this current-thread runtime.
     let (first, second) = tokio::join!(read(), read());
     for resp in [first, second] {
@@ -889,7 +890,7 @@ async fn coalesced_packument_records_each_waiter_but_only_one_origin_read() {
         assert_eq!(resp.headers["x-ocp-cache"], "origin-fill");
     }
     assert_eq!(origin.full_hits.load(Ordering::SeqCst), 1);
-    let counts = replica.metrics.snapshot();
+    let counts = replica.state.metrics().snapshot();
     assert_eq!(counts.origin_full_fetches, 2);
     assert_eq!(counts.npm_packument_origin_operations, 1);
     replica.abort();
@@ -993,7 +994,7 @@ async fn npm_attestations_are_read_only_registry_responses_without_shared_cache(
         .unwrap();
     assert_eq!(private.headers()["x-ocp-cache"], "private-pass-through");
     assert_eq!(private.bytes().await.unwrap(), "private");
-    let before_head = replica.metrics.snapshot().origin_body_bytes;
+    let before_head = replica.state.metrics().snapshot().origin_body_bytes;
     let head = client.head(&scoped).unwrap().send().await.unwrap();
     assert_eq!(head.status(), StatusCode::OK);
     assert_eq!(
@@ -1015,7 +1016,10 @@ async fn npm_attestations_are_read_only_registry_responses_without_shared_cache(
             .contains_key(http::header::CONTENT_LENGTH)
     );
     assert!(streamed.bytes().await.unwrap().is_empty());
-    assert_eq!(replica.metrics.snapshot().origin_body_bytes, before_head);
+    assert_eq!(
+        replica.state.metrics().snapshot().origin_body_bytes,
+        before_head
+    );
     let post = client.post(&scoped).unwrap().send().await.unwrap();
     assert_eq!(post.status(), StatusCode::FORBIDDEN);
     for spec in [
@@ -1043,7 +1047,7 @@ async fn npm_attestations_are_read_only_registry_responses_without_shared_cache(
         ),
         before
     );
-    let counts = replica.metrics.snapshot();
+    let counts = replica.state.metrics().snapshot();
     assert_eq!(counts.npm_attestation_requests, 7);
     assert_eq!(counts.npm_attestation_origin_operations, 7);
     assert_eq!(counts.pass_through, 6);
@@ -1064,12 +1068,8 @@ async fn cancelled_metadata_request_has_no_response_and_does_not_poison_retry() 
     } = fixture;
     let held = origin.metadata_status.write().await;
     let headers = HeaderMap::new();
-    let request = || {
-        replica
-            .adapters
-            .npm
-            .handle("default", &http::Method::GET, "tiny-pkg", &headers)
-    };
+    let npm = replica.state.npm();
+    let request = || npm.handle("default", &http::Method::GET, "tiny-pkg", &headers);
     tokio::select! {
         _ = request() => panic!("registry still blocked"),
         result = tokio::time::timeout(Duration::from_secs(5),async {
@@ -1079,7 +1079,7 @@ async fn cancelled_metadata_request_has_no_response_and_does_not_poison_retry() 
     drop(held);
     let retry = request().await;
     assert_eq!(retry.status, StatusCode::OK);
-    let counts = replica.metrics.snapshot();
+    let counts = replica.state.metrics().snapshot();
     assert_eq!(counts.npm_packument_requests, 1);
     assert_eq!(counts.origin_full_fetches, 1);
     assert_eq!(counts.npm_packument_origin_operations, 2);

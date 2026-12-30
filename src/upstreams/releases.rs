@@ -1,24 +1,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock, watch};
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::{ReleaseManifestMode, ReleasesRouteConfig};
-use crate::transport::{TargetPolicy, build_upstream_client};
+use crate::transport::TargetPolicy;
 use crate::upstreams::apt_verify::AptKeyring;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, build_not_modified, build_target_policy,
@@ -154,30 +151,14 @@ struct ParsedManifestCacheEntry {
 }
 
 pub struct ReleasesAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, ReleasesRouteConfig>,
     keyrings: HashMap<String, AptKeyring>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_manifests: Mutex<HashMap<String, ManifestFlightRx>>,
     parsed_manifests: RwLock<HashMap<String, ParsedManifestCacheEntry>>,
 }
 
 impl ReleasesAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, ReleasesRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
+    pub(crate) fn new(routes: HashMap<String, ReleasesRouteConfig>) -> Result<Self, String> {
         let mut keyrings = HashMap::new();
         for (route_id, cfg) in &routes {
             if let Some(ref kp) = cfg.keyring_path
@@ -189,56 +170,24 @@ impl ReleasesAdapter {
                 keyrings.insert(route_id.clone(), kr);
             }
         }
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
+        Ok(Self {
             routes,
             keyrings,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_manifests: Mutex::new(HashMap::new()),
             parsed_manifests: RwLock::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(ReleasesAdapter, ReleasesRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&ReleasesRouteConfig> {
-        self.routes.get(route_id)
-    }
-
+impl Upstream<'_, ReleasesAdapter> {
     pub fn has_loaded_keyring(&self, route_id: &str) -> bool {
-        self.keyrings.contains_key(route_id)
+        self.adapter.keyrings.contains_key(route_id)
     }
 
     pub fn release_base_url(&self, route_id: &str) -> String {
-        format!("{}/releases/{route_id}", self.public_base_url)
-    }
-
-    fn client_for(&self, route: &ReleasesRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
+        format!("{}/releases/{route_id}", self.ctx.public_base_url)
     }
 
     /// Main HTTP handler for `/releases/<route_id>/<remainder>`.
@@ -256,7 +205,7 @@ impl ReleasesAdapter {
             );
         }
 
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(StatusCode::NOT_FOUND, "unknown releases route");
         };
 
@@ -281,19 +230,22 @@ impl ReleasesAdapter {
 
         let (_, leaf) = split_dir_leaf(&rel_path);
         let mut resp = if is_manifest_file(route, leaf) {
-            self.metrics
+            self.ctx
+                .metrics
                 .releases_manifest_requests
                 .fetch_add(1, Ordering::Relaxed);
             self.handle_manifest(route_id, route, &rel_path, client_headers, false)
                 .await
         } else if is_manifest_sig_file(route, leaf) {
-            self.metrics
+            self.ctx
+                .metrics
                 .releases_manifest_requests
                 .fetch_add(1, Ordering::Relaxed);
             self.pass_through(route, &rel_path, client_headers, false)
                 .await
         } else {
-            self.metrics
+            self.ctx
+                .metrics
                 .releases_artifact_requests
                 .fetch_add(1, Ordering::Relaxed);
             self.handle_artifact(route_id, route, &rel_path, client_headers)
@@ -312,7 +264,7 @@ impl ReleasesAdapter {
         route_id: &str,
         raw_resource: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: raw_resource.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -391,8 +343,8 @@ impl ReleasesAdapter {
         force_origin: bool,
     ) -> ProxyHttpResponse {
         let key = manifest_cache_key(route_id, manifest_rel_path);
-        let now = self.clock.now_secs();
-        let cached = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -405,10 +357,11 @@ impl ReleasesAdapter {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
-            self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             return build_text_response(
@@ -422,7 +375,7 @@ impl ReleasesAdapter {
 
         let flight_key = format!("{route_id}:{manifest_rel_path}");
         let (is_leader, mut rx, tx_opt) = {
-            let mut guard = self.in_flight_manifests.lock().await;
+            let mut guard = self.adapter.in_flight_manifests.lock().await;
             if let Some(existing) = guard.get(&flight_key) {
                 (false, existing.clone(), None)
             } else {
@@ -444,7 +397,8 @@ impl ReleasesAdapter {
                             body: outcome.body,
                         };
                     }
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .cache_served_bytes
                         .fetch_add(outcome.body.len() as u64, Ordering::Relaxed);
                     build_text_response(
@@ -465,7 +419,7 @@ impl ReleasesAdapter {
             .await;
 
         {
-            let mut guard = self.in_flight_manifests.lock().await;
+            let mut guard = self.adapter.in_flight_manifests.lock().await;
             guard.remove(&flight_key);
         }
         if let Some(tx) = tx_opt {
@@ -545,10 +499,15 @@ impl ReleasesAdapter {
             }
             validator.upstream_max_age_secs = updated.upstream_max_age_secs;
             validator.upstream_age_secs = updated.upstream_age_secs;
-            let _ = self.cache.revise_revalidated(key, entry, validator).await;
+            let _ = self
+                .ctx
+                .cache
+                .revise_revalidated(key, entry, validator)
+                .await;
 
-            if let OpenResult::Hit(opened) = self.cache.open_full(key, entry).await {
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
                 return Ok(ManifestFetchOutcome {
@@ -565,10 +524,12 @@ impl ReleasesAdapter {
             .bytes()
             .await
             .map_err(|e| format!("failed reading upstream release manifest: {e}"))?;
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
 
@@ -584,8 +545,9 @@ impl ReleasesAdapter {
 
         // If route specifies an OpenPGP keyring, verify detached signature (.asc or .sig) first.
         if route.keyring_path.is_some() {
-            let Some(keyring) = self.keyrings.get(route_id) else {
-                self.metrics
+            let Some(keyring) = self.adapter.keyrings.get(route_id) else {
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(format!(
@@ -607,7 +569,8 @@ impl ReleasesAdapter {
                 }
             }
             if !verified {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(format!(
@@ -619,7 +582,8 @@ impl ReleasesAdapter {
         let parsed = match parse_sha256_manifest(&raw_bytes) {
             Ok(p) => p,
             Err(msg) => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(msg);
@@ -629,7 +593,7 @@ impl ReleasesAdapter {
         let sha_hex = hex::encode(Sha256::digest(&raw_bytes));
         {
             let mem_key = format!("{route_id}:{manifest_rel_path}");
-            self.parsed_manifests.write().await.insert(
+            self.adapter.parsed_manifests.write().await.insert(
                 mem_key,
                 ParsedManifestCacheEntry {
                     manifest_sha256: sha_hex.clone(),
@@ -646,9 +610,10 @@ impl ReleasesAdapter {
                 headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
                 sha256_hex: sha_hex,
                 content_length: raw_bytes.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let _ = self
+                .ctx
                 .cache
                 .fill_bytes(
                     key,
@@ -689,19 +654,24 @@ impl ReleasesAdapter {
         for mpath in &candidate_manifests {
             let key = manifest_cache_key(route_id, mpath);
             let mem_key = format!("{route_id}:{mpath}");
-            if let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
-                if let Some(cached_parsed) =
-                    self.parsed_manifests.read().await.get(&mem_key).cloned()
+            if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+                if let Some(cached_parsed) = self
+                    .adapter
+                    .parsed_manifests
+                    .read()
+                    .await
+                    .get(&mem_key)
+                    .cloned()
                     && cached_parsed.manifest_sha256 == entry.sha256_hex
                     && let Some(sha) = lookup_sha_in_manifest(&cached_parsed.entries, leaf)
                 {
                     return Some(sha);
                 }
-                if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await
+                if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await
                     && let Ok(parsed) = parse_sha256_manifest(&opened.body)
                 {
                     let sha_opt = lookup_sha_in_manifest(&parsed, leaf);
-                    self.parsed_manifests.write().await.insert(
+                    self.adapter.parsed_manifests.write().await.insert(
                         mem_key,
                         ParsedManifestCacheEntry {
                             manifest_sha256: entry.sha256_hex.clone(),
@@ -723,8 +693,13 @@ impl ReleasesAdapter {
                 .fetch_manifest_from_origin(route_id, route, &key, None, mpath)
                 .await
                 && outcome.status == StatusCode::OK
-                && let Some(cached_parsed) =
-                    self.parsed_manifests.read().await.get(&mem_key).cloned()
+                && let Some(cached_parsed) = self
+                    .adapter
+                    .parsed_manifests
+                    .read()
+                    .await
+                    .get(&mem_key)
+                    .cloned()
                 && let Some(sha) = lookup_sha_in_manifest(&cached_parsed.entries, leaf)
             {
                 return Some(sha);
@@ -767,18 +742,18 @@ impl ReleasesAdapter {
             representation: "raw".into(),
         };
 
-        let now = self.clock.now_secs();
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        let now = self.ctx.clock.now_secs();
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
             let last_modified = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
             if let Some((range_resp, served)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -789,15 +764,17 @@ impl ReleasesAdapter {
             )
             .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_artifact_response(etag, last_modified, opened.body, "direct-hit");
@@ -824,10 +801,12 @@ impl ReleasesAdapter {
         let resp_headers = resp.headers().clone();
         if status != StatusCode::OK {
             let body = resp.bytes().await.unwrap_or_default();
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_full_fetches
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_body_bytes
                 .fetch_add(body.len() as u64, Ordering::Relaxed);
             return ProxyHttpResponse {
@@ -842,7 +821,7 @@ impl ReleasesAdapter {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.spool.begin(declared_len) {
+        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -856,8 +835,12 @@ impl ReleasesAdapter {
                         );
                     }
                 };
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
+                    .pass_through
+                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 return build_artifact_response(None, None, body, "oversize-pass-through");
@@ -910,15 +893,18 @@ impl ReleasesAdapter {
         let sha256_hex = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
         if sha256_hex != expected_sha256 {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -942,9 +928,10 @@ impl ReleasesAdapter {
                 headers: vec![("content-type".into(), "application/octet-stream".into())],
                 sha256_hex,
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -963,9 +950,9 @@ impl ReleasesAdapter {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1022,8 +1009,12 @@ impl ReleasesAdapter {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -1060,7 +1051,7 @@ impl ReleasesAdapter {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,

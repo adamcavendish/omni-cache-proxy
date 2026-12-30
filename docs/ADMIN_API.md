@@ -92,10 +92,30 @@ The following paths are on the admin listener outside `/admin/api`.
   by ecosystem and surface. The [observability configuration](../deploy/observability/)
   includes a Grafana dashboard and alerts.
 
+The overview's `metrics` object includes four replica-local counters for
+outbound proxies. Prometheus uses the same names with an `ocp_` prefix and
+`_total` suffix. No URLs or credentials appear as labels.
+
+| Field | Counts |
+| --- | --- |
+| `outbound_proxy_requests` | Upstream requests sent through a selected proxy, including each redirect hop and failed attempts. Connection reuse can reduce CONNECTs. |
+| `outbound_proxy_body_bytes` | Response body bytes read via proxies, including partial reads. Excludes headers and tunnel overhead. |
+| `outbound_proxy_errors` | Transport failures on these requests, including CONNECT, TLS and body read failures. Origin HTTP status codes alone do not count. |
+| `outbound_proxy_timeouts` | Timeouts included in the error count. |
+
 ## Pre-release API changes
 
 When upgrading from the older per-ecosystem console, reload the browser
 after replacing the binary. The 20 page endpoints were replaced by the
 overview and inventory APIs. The overview response shape changed. Client
-URLs on the data listener are unchanged. Rust callers use
-`RunningReplica.adapters` to reach individual adapters.
+URLs on the data listener are unchanged.
+
+Rust callers borrow handlers from `RunningReplica.state`. For example,
+bind `let npm = replica.state.npm();` before starting concurrent requests.
+Use `replica.state.cache()` and `replica.state.metrics()` to inspect the
+same replica. Adapter constructors are internal. Each replica owns the
+protocol state, routing rules and connection pools used by both requests
+and manual refreshes. `RefreshManager::new` returns the manager by value.
+
+Rust struct literals need `proxies` and `transport` on `Config` (both default
+to empty settings) and `proxy: None` on each route to preserve the defaults.

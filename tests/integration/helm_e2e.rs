@@ -212,6 +212,7 @@ fn make_config(upstream_addr: SocketAddr, spool_dir: &Path, public_base: &str) -
             metadata_retention_ttl_secs: 86400,
             artifact_retention_ttl_secs: 2_592_000,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
     base_test_config(
@@ -357,7 +358,7 @@ async fn run_helm_scenario(store: Arc<dyn ObjectStore>) {
         .await
         .unwrap();
     assert_eq!(evil.status(), StatusCode::BAD_GATEWAY);
-    assert!(replica_a.metrics.snapshot().integrity_failures >= 1);
+    assert!(replica_a.state.metrics().snapshot().integrity_failures >= 1);
 
     // 4. 304 revalidation + scoped refresh picks up v2 index.yaml.
     clock.advance(Duration::from_secs(120));
@@ -374,8 +375,8 @@ async fn run_helm_scenario(store: Arc<dyn ObjectStore>) {
 
     upstream.version_two.store(true, Ordering::Relaxed);
     let refresh = replica_a
-        .adapters
-        .helm
+        .state
+        .helm()
         .force_refresh_index("jetstack", "index.yaml")
         .await;
     assert_eq!(refresh.outcome, ResourceRefreshOutcome::Updated);

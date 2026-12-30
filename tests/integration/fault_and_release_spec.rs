@@ -211,6 +211,7 @@ async fn spawn_fault_replica(
             metadata_retention_ttl_secs: 3600,
             artifact_retention_ttl_secs: 86400,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
     let mut crates_io = BTreeMap::new();
@@ -224,11 +225,14 @@ async fn spawn_fault_replica(
             metadata_retention_ttl_secs: 3600,
             artifact_retention_ttl_secs: 86400,
             allow_private_upstream: true,
+            proxy: None,
         },
     );
 
     let cfg = Config {
         schema_version: 1,
+        proxies: Default::default(),
+        transport: Default::default(),
         storage_epoch,
         config_revision,
         public_base_url: "http://127.0.0.1:0".into(),
@@ -308,7 +312,7 @@ async fn run_scale_and_canary_scenario(store: Arc<dyn ObjectStore>) {
     assert_eq!(fill.status(), StatusCode::OK);
     assert_eq!(fill.headers().get("x-ocp-cache").unwrap(), "origin-fill");
 
-    let s1 = r1.cache.cluster_summary().await;
+    let s1 = r1.state.cache().cluster_summary().await;
     assert_eq!(s1.total_capacity_bytes, 4 * 1024 * 1024);
     assert_eq!(s1.accounting.published_entries, 1);
 
@@ -338,11 +342,19 @@ async fn run_scale_and_canary_scenario(store: Arc<dyn ObjectStore>) {
 
     // Total capacity MUST NOT multiply with replica count!
     assert_eq!(
-        r2.cache.cluster_summary().await.total_capacity_bytes,
+        r2.state
+            .cache()
+            .cluster_summary()
+            .await
+            .total_capacity_bytes,
         s1.total_capacity_bytes
     );
     assert_eq!(
-        r3.cache.cluster_summary().await.total_capacity_bytes,
+        r3.state
+            .cache()
+            .cluster_summary()
+            .await
+            .total_capacity_bytes,
         s1.total_capacity_bytes
     );
 
@@ -478,7 +490,7 @@ async fn run_scale_and_canary_scenario(store: Arc<dyn ObjectStore>) {
         tokens(),
     )
     .await;
-    let epoch2_summary = r_epoch2.cache.cluster_summary().await;
+    let epoch2_summary = r_epoch2.state.cache().cluster_summary().await;
     assert_eq!(epoch2_summary.storage_epoch, 2);
     assert_eq!(epoch2_summary.accounting.published_entries, 0);
 
@@ -488,7 +500,7 @@ async fn run_scale_and_canary_scenario(store: Arc<dyn ObjectStore>) {
     r_epoch2.abort();
 
     // Original Replica 1 ledger remains completely intact!
-    let final_sum = r1.cache.cluster_summary().await;
+    let final_sum = r1.state.cache().cluster_summary().await;
     assert_eq!(final_sum.storage_epoch, 1);
     assert!(final_sum.accounting.published_entries >= 1);
     r1.abort();

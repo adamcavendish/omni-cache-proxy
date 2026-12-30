@@ -64,6 +64,7 @@ pub struct CratesIoRouteConfig {
     pub artifact_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,6 +78,7 @@ pub struct PypiRouteConfig {
     pub artifact_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -94,6 +96,7 @@ pub struct AptRouteConfig {
     pub max_packages_entries: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_github_web_base_url() -> String {
@@ -130,6 +133,7 @@ pub struct GitHubRouteConfig {
     pub artifact_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_sumdb_hosts() -> Vec<String> {
@@ -152,6 +156,7 @@ pub struct GoProxyRouteConfig {
     pub artifact_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -165,6 +170,7 @@ pub struct NpmRouteConfig {
     pub artifact_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_apk_max_index_bytes() -> u64 {
@@ -189,6 +195,7 @@ pub struct ApkRouteConfig {
     pub max_index_entries: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_rpm_max_primary_bytes() -> u64 {
@@ -215,6 +222,7 @@ pub struct RpmRouteConfig {
     pub max_primary_entries: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_pacman_max_db_bytes() -> u64 {
@@ -239,6 +247,7 @@ pub struct PacmanRouteConfig {
     pub max_db_entries: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -252,6 +261,7 @@ pub struct GitRouteConfig {
     pub metadata_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -290,6 +300,7 @@ pub struct ReleasesRouteConfig {
     pub artifact_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_conda_max_repodata_bytes() -> u64 {
@@ -316,6 +327,7 @@ pub struct CondaRouteConfig {
     pub max_repodata_entries: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_maven_require_checksum() -> bool {
@@ -338,6 +350,7 @@ pub struct MavenRouteConfig {
     pub artifact_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_oci_max_manifest_bytes() -> u64 {
@@ -360,6 +373,7 @@ pub struct OciRouteConfig {
     pub max_manifest_bytes: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_rubygems_require_checksum() -> bool {
@@ -388,6 +402,7 @@ pub struct RubyGemsRouteConfig {
     pub artifact_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_nix_max_narinfo_bytes() -> u64 {
@@ -410,6 +425,7 @@ pub struct NixRouteConfig {
     pub artifact_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_pub_require_sha256() -> bool {
@@ -436,6 +452,7 @@ pub struct PubRouteConfig {
     pub artifact_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_cran_require_md5() -> bool {
@@ -468,6 +485,7 @@ pub struct CranRouteConfig {
     pub artifact_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_nuget_max_metadata_bytes() -> u64 {
@@ -488,6 +506,7 @@ pub struct NuGetRouteConfig {
     pub artifact_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 fn default_helm_require_digest() -> bool {
@@ -514,6 +533,7 @@ pub struct HelmRouteConfig {
     pub artifact_retention_ttl_secs: u64,
     #[serde(default)]
     pub allow_private_upstream: bool,
+    pub proxy: Option<String>,
 }
 
 // Keep the common schema checks next to the per-protocol requirements. These
@@ -560,13 +580,20 @@ impl Route<'_> {
 }
 
 impl RoutesConfig {
-    pub(super) fn validate(&self) -> Result<(), ConfigError> {
+    pub(super) fn validate(&self, proxies: &super::Proxies) -> Result<(), ConfigError> {
         // Git has no artifact retention policy. Dart's TOML name is "pub".
         macro_rules! check {
             ($field:ident, $name:expr, $ctx:ident, $r:ident, $url:ident, $ttl:expr, $extra:block) => {
                 for (id, $r) in &self.$field {
                     validate_route_id(id, $name)?;
                     let $ctx = Route { path: $name, id };
+                    if let Some(proxy) = &$r.proxy {
+                        super::proxy::validate_choice(
+                            proxies,
+                            proxy,
+                            &format!("routes.{}.{}.proxy", $name, id),
+                        )?;
+                    }
                     $ctx.url(&$r.$url)?;
                     $ctx.require(
                         $r.metadata_retention_ttl_secs > 0 && $ttl != Some(0),

@@ -2,9 +2,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use aioduct::TokioClient;
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -13,15 +11,14 @@ use sha2::{Digest, Sha256, Sha512};
 use tokio::sync::{Mutex, RwLock, watch};
 use xz2::read::XzDecoder;
 
-use crate::admin::metrics::ProxyMetrics;
+use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
 use crate::cache::CacheKey;
-use crate::cache::clock::Clock;
-use crate::cache::engine::{FillOutcome, LookupResult, OpenResult, SharedCache};
+use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
-use crate::cache::spool::{SpoolError, SpoolManager};
+use crate::cache::spool::SpoolError;
 use crate::config::RpmRouteConfig;
-use crate::transport::{TargetPolicy, build_upstream_client};
+use crate::transport::TargetPolicy;
 use crate::upstreams::apt_verify::AptKeyring;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, build_not_modified, build_target_policy,
@@ -484,31 +481,15 @@ struct ParsedPrimaryCacheEntry {
 }
 
 pub struct RpmAdapter {
-    public_base_url: String,
-    config_revision: u64,
     routes: HashMap<String, RpmRouteConfig>,
     keyrings: HashMap<String, AptKeyring>,
-    cache: Arc<SharedCache>,
-    spool: Arc<SpoolManager>,
-    clock: Arc<dyn Clock>,
-    metrics: Arc<ProxyMetrics>,
-    public_client: TokioClient,
-    private_client: TokioClient,
     in_flight_repomd: Mutex<HashMap<String, RepomdFlightRx>>,
     parsed_repomds: RwLock<HashMap<String, ParsedRepomdCacheEntry>>,
     parsed_primaries: RwLock<HashMap<String, ParsedPrimaryCacheEntry>>,
 }
 
 impl RpmAdapter {
-    pub fn new(
-        public_base_url: String,
-        config_revision: u64,
-        routes: HashMap<String, RpmRouteConfig>,
-        cache: Arc<SharedCache>,
-        spool: Arc<SpoolManager>,
-        clock: Arc<dyn Clock>,
-        metrics: Arc<ProxyMetrics>,
-    ) -> Result<Arc<Self>, String> {
+    pub(crate) fn new(routes: HashMap<String, RpmRouteConfig>) -> Result<Self, String> {
         let mut keyrings = HashMap::new();
         for (route_id, cfg) in &routes {
             if let Some(ref kp) = cfg.keyring_path
@@ -519,57 +500,25 @@ impl RpmAdapter {
                 keyrings.insert(route_id.clone(), kr);
             }
         }
-        let public_client =
-            build_upstream_client(false, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-        let private_client =
-            build_upstream_client(true, Duration::from_secs(10), Duration::from_secs(60))
-                .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Self {
-            public_base_url: public_base_url.trim_end_matches('/').to_owned(),
-            config_revision,
+        Ok(Self {
             routes,
             keyrings,
-            cache,
-            spool,
-            clock,
-            metrics,
-            public_client,
-            private_client,
             in_flight_repomd: Mutex::new(HashMap::new()),
             parsed_repomds: RwLock::new(HashMap::new()),
             parsed_primaries: RwLock::new(HashMap::new()),
-        }))
+        })
     }
+}
 
-    pub fn has_route(&self, route_id: &str) -> bool {
-        self.routes.contains_key(route_id)
-    }
+upstream_routes!(RpmAdapter, RpmRouteConfig);
 
-    pub fn route_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.routes.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
-    pub fn route_config(&self, route_id: &str) -> Option<&RpmRouteConfig> {
-        self.routes.get(route_id)
-    }
-
+impl Upstream<'_, RpmAdapter> {
     pub fn has_loaded_keyring(&self, route_id: &str) -> bool {
-        self.keyrings.contains_key(route_id)
+        self.adapter.keyrings.contains_key(route_id)
     }
 
     pub fn repo_base_url(&self, route_id: &str) -> String {
-        format!("{}/rpm/{route_id}", self.public_base_url)
-    }
-
-    fn client_for(&self, route: &RpmRouteConfig) -> &TokioClient {
-        if route.allow_private_upstream {
-            &self.private_client
-        } else {
-            &self.public_client
-        }
+        format!("{}/rpm/{route_id}", self.ctx.public_base_url)
     }
 
     /// Main HTTP handler for `/rpm/<route_id>/<remainder>`.
@@ -587,7 +536,7 @@ impl RpmAdapter {
             );
         }
 
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return text_error(StatusCode::NOT_FOUND, "unknown RPM route");
         };
 
@@ -612,14 +561,16 @@ impl RpmAdapter {
 
         let mut resp = match surface {
             RpmSurface::RepomdXml { repo_prefix } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .rpm_repomd_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_repomd_xml(route_id, route, &repo_prefix, client_headers, false)
                     .await
             }
             RpmSurface::RepomdAsc { repo_prefix } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .rpm_repomd_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_repomd_asc(route_id, route, &repo_prefix, client_headers, false)
@@ -629,14 +580,16 @@ impl RpmAdapter {
                 repo_prefix,
                 rel_href,
             } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .rpm_metadata_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_repodata_file(route_id, route, &repo_prefix, &rel_href, client_headers)
                     .await
             }
             RpmSurface::PackageRpm { full_rel_path } => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .rpm_package_requests
                     .fetch_add(1, Ordering::Relaxed);
                 self.handle_rpm_package(route_id, route, &full_rel_path, client_headers)
@@ -656,7 +609,7 @@ impl RpmAdapter {
         route_id: &str,
         raw_repo_prefix: &str,
     ) -> ResourceRefreshResult {
-        let Some(route) = self.routes.get(route_id) else {
+        let Some(route) = self.route_config(route_id) else {
             return ResourceRefreshResult {
                 resource: raw_repo_prefix.to_owned(),
                 outcome: ResourceRefreshOutcome::Failed,
@@ -718,8 +671,8 @@ impl RpmAdapter {
         force_origin: bool,
     ) -> ProxyHttpResponse {
         let key = repomd_cache_key(route_id, repo_prefix);
-        let now = self.clock.now_secs();
-        let cached = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -732,10 +685,11 @@ impl RpmAdapter {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
-            self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             return build_xml_response(
@@ -750,7 +704,7 @@ impl RpmAdapter {
 
         let flight_key = format!("{route_id}:{repo_prefix}");
         let (is_leader, mut rx, tx_opt) = {
-            let mut guard = self.in_flight_repomd.lock().await;
+            let mut guard = self.adapter.in_flight_repomd.lock().await;
             if let Some(existing) = guard.get(&flight_key) {
                 (false, existing.clone(), None)
             } else {
@@ -772,7 +726,8 @@ impl RpmAdapter {
                             body: outcome.body,
                         };
                     }
-                    self.metrics
+                    self.ctx
+                        .metrics
                         .cache_served_bytes
                         .fetch_add(outcome.body.len() as u64, Ordering::Relaxed);
                     build_xml_response(
@@ -794,7 +749,7 @@ impl RpmAdapter {
             .await;
 
         {
-            let mut guard = self.in_flight_repomd.lock().await;
+            let mut guard = self.adapter.in_flight_repomd.lock().await;
             guard.remove(&flight_key);
         }
         if let Some(tx) = tx_opt {
@@ -837,8 +792,8 @@ impl RpmAdapter {
         force_origin: bool,
     ) -> ProxyHttpResponse {
         let key = repomd_asc_cache_key(route_id, repo_prefix);
-        let now = self.clock.now_secs();
-        let cached = match self.cache.lookup(&key).await {
+        let now = self.ctx.clock.now_secs();
+        let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
         };
@@ -851,10 +806,11 @@ impl RpmAdapter {
                 client_headers,
                 now,
             )
-            && let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await
+            && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await
         {
-            self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+            self.ctx
+                .metrics
                 .cache_served_bytes
                 .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
             return build_xml_response(
@@ -912,9 +868,14 @@ impl RpmAdapter {
             }
             validator.upstream_max_age_secs = updated.upstream_max_age_secs;
             validator.upstream_age_secs = updated.upstream_age_secs;
-            let _ = self.cache.revise_revalidated(&key, entry, validator).await;
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, entry).await {
-                self.metrics
+            let _ = self
+                .ctx
+                .cache
+                .revise_revalidated(&key, entry, validator)
+                .await;
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, entry).await {
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
                 return build_xml_response(
@@ -929,10 +890,12 @@ impl RpmAdapter {
         }
 
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
         if status != StatusCode::OK {
@@ -951,9 +914,10 @@ impl RpmAdapter {
                 headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
                 sha256_hex: hex::encode(Sha256::digest(&body)),
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let _ = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -1019,10 +983,15 @@ impl RpmAdapter {
             }
             validator.upstream_max_age_secs = updated.upstream_max_age_secs;
             validator.upstream_age_secs = updated.upstream_age_secs;
-            let _ = self.cache.revise_revalidated(key, entry, validator).await;
+            let _ = self
+                .ctx
+                .cache
+                .revise_revalidated(key, entry, validator)
+                .await;
 
-            if let OpenResult::Hit(opened) = self.cache.open_full(key, entry).await {
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(key, entry).await {
+                self.ctx
+                    .metrics
                     .revalidated_hits
                     .fetch_add(1, Ordering::Relaxed);
                 return Ok(RepomdFetchOutcome {
@@ -1039,10 +1008,12 @@ impl RpmAdapter {
             .bytes()
             .await
             .map_err(|e| format!("failed reading upstream repomd.xml: {e}"))?;
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
 
@@ -1058,8 +1029,9 @@ impl RpmAdapter {
 
         // If the route configures a keyring_path, require valid OpenPGP detached signature.
         if route.keyring_path.is_some() {
-            let Some(keyring) = self.keyrings.get(route_id) else {
-                self.metrics
+            let Some(keyring) = self.adapter.keyrings.get(route_id) else {
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(format!("RPM keyring not loaded for route `{route_id}`"));
@@ -1073,7 +1045,8 @@ impl RpmAdapter {
                 .send_following_redirects(route, &asc_url, &policy, &HeaderMap::new())
                 .await?;
             if asc_resp.status() != StatusCode::OK {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(format!(
@@ -1086,7 +1059,8 @@ impl RpmAdapter {
                 .await
                 .map_err(|e| format!("failed reading repomd.xml.asc: {e}"))?;
             if !keyring.verify_detached(&raw_bytes, &asc_bytes) {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(
@@ -1099,7 +1073,8 @@ impl RpmAdapter {
         let parsed = match parse_repomd_xml(&raw_bytes) {
             Ok(p) => p,
             Err(msg) => {
-                self.metrics
+                self.ctx
+                    .metrics
                     .integrity_failures
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(msg);
@@ -1109,7 +1084,7 @@ impl RpmAdapter {
         let sha_hex = hex::encode(Sha256::digest(&raw_bytes));
         {
             let mem_key = format!("{route_id}:{repo_prefix}");
-            self.parsed_repomds.write().await.insert(
+            self.adapter.parsed_repomds.write().await.insert(
                 mem_key,
                 ParsedRepomdCacheEntry {
                     repomd_sha256: sha_hex.clone(),
@@ -1126,9 +1101,10 @@ impl RpmAdapter {
                 headers: vec![("content-type".into(), "application/xml".into())],
                 sha256_hex: sha_hex,
                 content_length: raw_bytes.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             let _ = self
+                .ctx
                 .cache
                 .fill_bytes(
                     key,
@@ -1159,15 +1135,21 @@ impl RpmAdapter {
         let key = repomd_cache_key(route_id, repo_prefix);
         let mem_key = format!("{route_id}:{repo_prefix}");
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await {
-            if let Some(cached_parsed) = self.parsed_repomds.read().await.get(&mem_key).cloned()
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
+            if let Some(cached_parsed) = self
+                .adapter
+                .parsed_repomds
+                .read()
+                .await
+                .get(&mem_key)
+                .cloned()
                 && cached_parsed.repomd_sha256 == entry.sha256_hex
             {
                 return Ok(cached_parsed.parsed);
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
                 let parsed = Arc::new(parse_repomd_xml(&opened.body)?);
-                self.parsed_repomds.write().await.insert(
+                self.adapter.parsed_repomds.write().await.insert(
                     mem_key,
                     ParsedRepomdCacheEntry {
                         repomd_sha256: entry.sha256_hex.clone(),
@@ -1191,7 +1173,8 @@ impl RpmAdapter {
                 outcome.status
             ));
         }
-        self.parsed_repomds
+        self.adapter
+            .parsed_repomds
             .read()
             .await
             .get(&mem_key)
@@ -1222,19 +1205,20 @@ impl RpmAdapter {
         };
 
         let key = repodata_file_cache_key(route_id, repo_prefix, rel_href, &spec.checksum.tag());
-        let now = self.clock.now_secs();
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        let now = self.ctx.clock.now_secs();
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
             let last_modified = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_binary_response(
@@ -1292,7 +1276,7 @@ impl RpmAdapter {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.spool.begin(declared_len) {
+        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -1303,8 +1287,12 @@ impl RpmAdapter {
                         format!("oversize read failed: {e}"),
                     )
                 })?;
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
+                    .pass_through
+                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 return Ok((body, None, None, "oversize-pass-through"));
@@ -1351,17 +1339,20 @@ impl RpmAdapter {
         let sha256_hex = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
         if let Some(expected_size) = spec.size
             && actual_len != expected_size
         {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err((
@@ -1374,7 +1365,8 @@ impl RpmAdapter {
         }
 
         if !spec.checksum.verify(&raw_bytes) {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return Err((
@@ -1401,9 +1393,10 @@ impl RpmAdapter {
                 headers: vec![("content-type".into(), "application/octet-stream".into())],
                 sha256_hex,
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     key,
@@ -1448,20 +1441,26 @@ impl RpmAdapter {
         let mem_key = format!("{route_id}:{repo_prefix}:{primary_href}");
 
         // 1. Check in-RAM parsed primary map against current shared cache entry SHA.
-        if let LookupResult::Hit(entry) = self.cache.lookup(&primary_key).await {
-            if let Some(cached_parsed) = self.parsed_primaries.read().await.get(&mem_key).cloned()
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&primary_key).await {
+            if let Some(cached_parsed) = self
+                .adapter
+                .parsed_primaries
+                .read()
+                .await
+                .get(&mem_key)
+                .cloned()
                 && cached_parsed.primary_sha256 == entry.sha256_hex
             {
                 return Ok(cached_parsed.packages);
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&primary_key, &entry).await {
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&primary_key, &entry).await {
                 let parsed = Arc::new(parse_primary_xml(
                     &opened.body,
                     primary_href,
                     route.max_primary_decompressed_bytes,
                     route.max_primary_entries,
                 )?);
-                self.parsed_primaries.write().await.insert(
+                self.adapter.parsed_primaries.write().await.insert(
                     mem_key,
                     ParsedPrimaryCacheEntry {
                         primary_sha256: entry.sha256_hex.clone(),
@@ -1484,7 +1483,7 @@ impl RpmAdapter {
             route.max_primary_entries,
         )?);
         let sha_hex = hex::encode(Sha256::digest(&body));
-        self.parsed_primaries.write().await.insert(
+        self.adapter.parsed_primaries.write().await.insert(
             mem_key,
             ParsedPrimaryCacheEntry {
                 primary_sha256: sha_hex,
@@ -1502,6 +1501,7 @@ impl RpmAdapter {
     ) -> Result<(String, String, RpmPackageSpec), String> {
         let route_prefix_tag = format!("{route_id}:");
         let known_prefixes: Vec<String> = self
+            .adapter
             .parsed_repomds
             .read()
             .await
@@ -1568,18 +1568,18 @@ impl RpmAdapter {
             representation: "rpm".into(),
         };
 
-        let now = self.clock.now_secs();
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        let now = self.ctx.clock.now_secs();
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
             let etag = entry.validator.etag.as_deref();
             let last_modified = entry.validator.last_modified.as_deref();
             if client_if_none_match_matches(client_headers, etag) {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
                 return build_not_modified(etag, "direct-hit");
             }
             if let Some((range_resp, served)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1590,15 +1590,17 @@ impl RpmAdapter {
             )
             .await
             {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(served, Ordering::Relaxed);
                 return range_resp;
             }
-            if let OpenResult::Hit(opened) = self.cache.open_full(&key, &entry).await {
-                self.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+            if let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, &entry).await {
+                self.ctx.metrics.direct_hits.fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .cache_served_bytes
                     .fetch_add(opened.body.len() as u64, Ordering::Relaxed);
                 return build_binary_response(
@@ -1629,10 +1631,12 @@ impl RpmAdapter {
         let resp_headers = resp.headers().clone();
         if status != StatusCode::OK {
             let body = resp.bytes().await.unwrap_or_default();
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_full_fetches
                 .fetch_add(1, Ordering::Relaxed);
-            self.metrics
+            self.ctx
+                .metrics
                 .origin_body_bytes
                 .fetch_add(body.len() as u64, Ordering::Relaxed);
             return ProxyHttpResponse {
@@ -1647,7 +1651,7 @@ impl RpmAdapter {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut spool_writer = match self.spool.begin(declared_len) {
+        let mut spool_writer = match self.ctx.spool.begin(declared_len) {
             Ok(w) => w,
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
@@ -1661,8 +1665,12 @@ impl RpmAdapter {
                         );
                     }
                 };
-                self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-                self.metrics
+                self.ctx
+                    .metrics
+                    .pass_through
+                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx
+                    .metrics
                     .origin_body_bytes
                     .fetch_add(body.len() as u64, Ordering::Relaxed);
                 return build_binary_response(
@@ -1722,15 +1730,18 @@ impl RpmAdapter {
         let sha256_hex = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.metrics
+        self.ctx
+            .metrics
             .origin_full_fetches
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(actual_len, Ordering::Relaxed);
 
         if actual_len != spec.size {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1743,7 +1754,8 @@ impl RpmAdapter {
         }
 
         if !spec.checksum.verify(&raw_bytes) {
-            self.metrics
+            self.ctx
+                .metrics
                 .integrity_failures
                 .fetch_add(1, Ordering::Relaxed);
             return text_error(
@@ -1767,9 +1779,10 @@ impl RpmAdapter {
                 headers: vec![("content-type".into(), "application/x-rpm".into())],
                 sha256_hex,
                 content_length: body.len() as u64,
-                config_revision: self.config_revision,
+                config_revision: self.ctx.config_revision,
             };
             if let FillOutcome::Published(_) = self
+                .ctx
                 .cache
                 .fill_bytes(
                     &key,
@@ -1788,9 +1801,9 @@ impl RpmAdapter {
             "pass-through"
         };
 
-        if let LookupResult::Hit(entry) = self.cache.lookup(&key).await
+        if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && let Some((range_resp, _)) = try_serve_cached_range(
-                &self.cache,
+                &self.ctx.cache,
                 &key,
                 &entry,
                 client_headers,
@@ -1847,8 +1860,12 @@ impl RpmAdapter {
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.bytes().await.unwrap_or_default();
-        self.metrics.pass_through.fetch_add(1, Ordering::Relaxed);
-        self.metrics
+        self.ctx
+            .metrics
+            .pass_through
+            .fetch_add(1, Ordering::Relaxed);
+        self.ctx
+            .metrics
             .origin_body_bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
 
@@ -1877,7 +1894,7 @@ impl RpmAdapter {
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<aioduct::Response, String> {
+    ) -> Result<crate::transport::UpstreamResponse, String> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,

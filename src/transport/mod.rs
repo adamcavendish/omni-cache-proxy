@@ -1,4 +1,8 @@
+mod outbound;
 pub mod ssrf;
+
+pub(crate) use outbound::{Outbound, ReadTimeout};
+pub use outbound::{RouteClient, UpstreamResponse};
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -11,6 +15,12 @@ use self::ssrf::{SsrfGuardedResolver, is_disallowed_public_ip};
 
 #[derive(Debug, Error)]
 pub enum TransportError {
+    #[error("unknown outbound proxy")]
+    MissingProxy,
+    #[error("proxied upstream request timed out")]
+    ProxyTimeout,
+    #[error("proxied upstream request failed")]
+    ProxyRequest,
     #[error("invalid upstream URL: {0}")]
     InvalidUrl(String),
     #[error("target host `{0}` is not in route allowlist")]
@@ -130,19 +140,33 @@ pub fn build_upstream_client(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<TokioClient, TransportError> {
+    build_client(allow_private_upstream, connect_timeout, read_timeout, None)
+}
+
+fn build_client(
+    allow_private_upstream: bool,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    proxy: Option<&outbound::Proxy>,
+) -> Result<TokioClient, TransportError> {
     let resolver = if allow_private_upstream {
         SsrfGuardedResolver::allow_private()
     } else {
         SsrfGuardedResolver::public_only()
     };
 
-    TokioClient::builder()
+    let builder = TokioClient::builder()
         .no_decompression()
         .no_default_headers()
         .redirect_policy(RedirectPolicy::none())
         .connect_timeout(connect_timeout)
-        .read_timeout(read_timeout)
-        .resolver(resolver)
-        .build()
-        .map_err(|e| TransportError::Builder(e.to_string()))
+        .read_timeout(read_timeout);
+    match proxy {
+        Some(proxy) => builder
+            .proxy(proxy.config.clone())
+            .resolver(proxy.resolver.clone()),
+        None => builder.resolver(resolver),
+    }
+    .build()
+    .map_err(|e| TransportError::Builder(e.to_string()))
 }
