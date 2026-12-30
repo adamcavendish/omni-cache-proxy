@@ -1,7 +1,7 @@
 mod outbound;
 pub mod ssrf;
 
-pub(crate) use outbound::{Outbound, ReadTimeout};
+pub(crate) use outbound::{DownloadBody, Outbound, ReadTimeout};
 pub use outbound::{RouteClient, UpstreamResponse};
 
 use std::net::{IpAddr, SocketAddr};

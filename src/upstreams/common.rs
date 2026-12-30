@@ -6,7 +6,6 @@
 
 use std::io::Read;
 
-use crate::transport::RouteClient;
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http::header::HeaderName;
@@ -15,7 +14,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::cache::ledger::{PublishedEntry, ValidatorSummary};
-use crate::transport::{ApprovedTarget, TargetPolicy};
+use crate::transport::{ApprovedTarget, RouteClient, TargetPolicy};
 use crate::upstreams::crates_io::ProxyHttpResponse;
 use crate::upstreams::http_cache::extract_validator_summary;
 
@@ -59,15 +58,15 @@ pub fn build_target_policy(
 /// - Re-validates every hop against `policy` (SSRF + host/port allowlist + DNS `force_addr` pin).
 /// - Sends `extra_headers` ONLY on `hop == 0` so credentials/cookies never leak to cross-host CDNs.
 /// - Optionally injects `default_user_agent` when `User-Agent` is absent.
-pub async fn send_get_following_redirects(
-    client: RouteClient<'_>,
+pub async fn send_get_following_redirects<'a>(
+    client: RouteClient<'a>,
     initial_url: &str,
     policy: &TargetPolicy,
     extra_headers: &HeaderMap,
     max_redirect_hops: usize,
     default_user_agent: Option<&'static str>,
     label: &str,
-) -> Result<crate::transport::UpstreamResponse, String> {
+) -> Result<crate::transport::UpstreamResponse<'a>, String> {
     send_read_following_redirects(
         client,
         &Method::GET,
@@ -90,14 +89,14 @@ pub(super) enum RedirectMode {
     SameOriginIndex,
 }
 
-pub(super) async fn send_index_get(
-    client: RouteClient<'_>,
+pub(super) async fn send_index_get<'a>(
+    client: RouteClient<'a>,
     url: &str,
     allow_private: bool,
     headers: &HeaderMap,
     max_hops: usize,
     label: &str,
-) -> Result<crate::transport::UpstreamResponse, String> {
+) -> Result<crate::transport::UpstreamResponse<'a>, String> {
     let policy = build_target_policy(url, &[], allow_private)?;
     let response = send_read_following_redirects(
         client,
@@ -127,8 +126,8 @@ pub(super) fn sidecar_url(raw: &str, suffix: &str) -> Result<String, String> {
 
 /// Keep HEAD on every hop, using the same destination and header rules as GET.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn send_read_following_redirects(
-    client: RouteClient<'_>,
+pub(super) async fn send_read_following_redirects<'a>(
+    client: RouteClient<'a>,
     method: &Method,
     initial_url: &str,
     policy: &TargetPolicy,
@@ -136,7 +135,7 @@ pub(super) async fn send_read_following_redirects(
     max_redirect_hops: usize,
     mode: RedirectMode,
     label: &str,
-) -> Result<crate::transport::UpstreamResponse, String> {
+) -> Result<crate::transport::UpstreamResponse<'a>, String> {
     let default_user_agent = match mode {
         RedirectMode::FirstHop(ua) => ua,
         _ => Some(DEFAULT_PROXY_USER_AGENT),
@@ -239,7 +238,7 @@ pub(super) fn cached_archive_head(
 
 /// HEAD reports the upstream representation length but cannot publish a cache entry.
 pub(super) fn forwarded_archive_head(
-    resp: &crate::transport::UpstreamResponse,
+    resp: &crate::transport::UpstreamResponse<'_>,
 ) -> ProxyHttpResponse {
     let mut headers = HeaderMap::new();
     for name in [

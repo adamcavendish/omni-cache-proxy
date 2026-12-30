@@ -260,10 +260,10 @@ async fn run_nuget_scenario(store: Arc<dyn ObjectStore>) {
         spool_b.path(),
         "https://cache-b.example.test",
     );
-    let replica_a: RunningReplica = spawn_replica(&cfg_a, store.clone(), clock.clone(), vec![])
+    let replica_a: RunningReplica = spawn_replica(cfg_a, store.clone(), clock.clone(), vec![])
         .await
         .unwrap();
-    let replica_b: RunningReplica = spawn_replica(&cfg_b, store.clone(), clock.clone(), vec![])
+    let replica_b: RunningReplica = spawn_replica(cfg_b, store, clock.clone(), vec![])
         .await
         .unwrap();
 

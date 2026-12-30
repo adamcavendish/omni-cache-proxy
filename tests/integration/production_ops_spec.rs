@@ -7,7 +7,7 @@ use tokio::process::Command;
 
 use omni_cache_proxy::cache::CacheKey;
 use omni_cache_proxy::cache::backend::{InMemoryObjectStore, ObjectStore};
-use omni_cache_proxy::cache::clock::{Clock, MockClock};
+use omni_cache_proxy::cache::clock::MockClock;
 use omni_cache_proxy::cache::engine::FillOutcome;
 use omni_cache_proxy::cache::ledger::{ObjectEnvelopeMeta, ValidatorSummary};
 use omni_cache_proxy::config::RoutesConfig;
@@ -18,6 +18,29 @@ use crate::common::{base_test_config, live_rustfs_store};
 
 #[tokio::test]
 async fn production_ops_drain_readiness_and_graceful_shutdown() {
+    // On macOS even a just-closed std::net::TcpListener can accept a connection
+    // while another thread spawns a child. Keep the immediate refusal assertion
+    // in a process where no other test launches a CLI during shutdown.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("OCP_TEST_ISOLATED_DRAIN").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "production_ops_spec::production_ops_drain_readiness_and_graceful_shutdown",
+            ])
+            .env("OCP_TEST_ISOLATED_DRAIN", "1")
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let spool = tempfile::tempdir().unwrap();
     let cfg = base_test_config(
         spool.path(),
@@ -30,8 +53,8 @@ async fn production_ops_drain_readiness_and_graceful_shutdown() {
         scope: AdminScope::ReadOnly,
     }];
     let store: Arc<dyn ObjectStore> = InMemoryObjectStore::new();
-    let clock: Arc<dyn Clock> = Arc::new(MockClock::new(1_750_000_000));
-    let replica = spawn_replica(&cfg, store, clock, tokens).await.unwrap();
+    let clock = MockClock::new(1_750_000_000);
+    let replica = spawn_replica(cfg, store, clock, tokens).await.unwrap();
 
     let client = aioduct::TokioClient::builder()
         .connect_timeout(Duration::from_secs(3))
@@ -100,7 +123,12 @@ async fn production_ops_drain_readiness_and_graceful_shutdown() {
 
     // 3. Graceful shutdown stops listeners cleanly.
     let admin_addr = replica.admin_addr;
+    let state = Arc::downgrade(&replica.state);
     replica.shutdown(Duration::from_secs(5)).await;
+    assert!(
+        state.upgrade().is_none(),
+        "idle routers retained the replica"
+    );
     assert!(
         tokio::net::TcpStream::connect(admin_addr).await.is_err(),
         "admin listener should be closed after graceful shutdown"
@@ -116,8 +144,8 @@ async fn production_ops_healthcheck_cli_probe() {
         RoutesConfig::default(),
     );
     let store: Arc<dyn ObjectStore> = InMemoryObjectStore::new();
-    let clock: Arc<dyn Clock> = Arc::new(MockClock::new(1_750_000_000));
-    let replica = spawn_replica(&cfg, store, clock, Vec::new()).await.unwrap();
+    let clock = MockClock::new(1_750_000_000);
+    let replica = spawn_replica(cfg, store, clock, Vec::new()).await.unwrap();
 
     let bin = env!("CARGO_BIN_EXE_omni-cache-proxy");
     let health_url = format!("http://{}/healthz", replica.admin_addr);
@@ -186,8 +214,8 @@ async fn run_admin_gc_scenario(store: Arc<dyn ObjectStore>) {
     ];
 
     let mock_clock = Arc::new(MockClock::new(1_750_000_000));
-    let clock: Arc<dyn Clock> = mock_clock.clone();
-    let replica = spawn_replica(&cfg, store, clock, tokens).await.unwrap();
+    let clock = mock_clock.clone();
+    let replica = spawn_replica(cfg, store, clock, tokens).await.unwrap();
 
     // Populate one cached entry with a 60s retention TTL.
     let payload = b"production-gc-payload-bytes";

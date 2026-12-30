@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
@@ -28,11 +28,11 @@ const MAX_REDIRECT_HOPS: usize = 6;
 const MAX_LFS_ACTION_TTL_SECS: i64 = 1800;
 
 pub struct GitHubAdapter {
-    routes: HashMap<String, GitHubRouteConfig>,
+    routes: BTreeMap<String, GitHubRouteConfig>,
 }
 
 impl GitHubAdapter {
-    pub(crate) fn new(routes: HashMap<String, GitHubRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(routes: BTreeMap<String, GitHubRouteConfig>) -> Result<Self, String> {
         Ok(Self { routes })
     }
 }
@@ -253,33 +253,25 @@ impl Upstream<'_, GitHubAdapter> {
         {
             let policy = self.build_target_policy(route, &upstream_url);
             let mirror = Mirror {
-                cache: &self.ctx.cache,
-                spool: &self.ctx.spool,
-                metrics: &self.ctx.metrics,
+                ctx: self.ctx,
                 policy: &policy,
                 client: self.client_for(route),
                 ecosystem: "github",
                 route_id,
                 base: &route.upstream_web_base_url,
                 repo,
-                revision: self.ctx.config_revision,
                 ttl: route.artifact_retention_ttl_secs,
             };
             let url = &upstream_url;
             return mirror
-                .upload(
-                    client_headers,
-                    req_body,
-                    query,
-                    |headers, body| async move {
-                        self.ctx
-                            .metrics
-                            .pass_through
-                            .fetch_add(1, Ordering::Relaxed);
-                        self.forward_raw_request(route, method, url, &headers, body, true)
-                            .await
-                    },
-                )
+                .upload(client_headers, req_body, query, async |headers, body| {
+                    self.ctx
+                        .metrics
+                        .pass_through
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.forward_raw_request(route, method, url, headers, body, true)
+                        .await
+                })
                 .await;
         }
         self.ctx
@@ -351,7 +343,7 @@ impl Upstream<'_, GitHubAdapter> {
             return invalid_batch();
         };
 
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         let Ok(batch_url) = Url::parse(&upstream_url) else {
             return invalid_batch();
         };
@@ -432,7 +424,7 @@ impl Upstream<'_, GitHubAdapter> {
             };
             let callback_url = format!(
                 "{}/github/{route_id}/lfs-obj/{token}",
-                self.ctx.public_base_url
+                self.public_base_url()
             );
             let Some(download) = obj
                 .pointer_mut("/actions/download")
@@ -483,7 +475,7 @@ impl Upstream<'_, GitHubAdapter> {
             .github_lfs_requests
             .fetch_add(1, Ordering::Relaxed);
 
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         let action = match verify_lfs_action(&self.ctx.signing_keys, token, route_id, now) {
             Ok(a) => a,
             Err(e) => {
@@ -621,20 +613,14 @@ impl Upstream<'_, GitHubAdapter> {
             };
 
         if actual_sha != action.oid || body_bytes.len() as u64 != action.size {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return text_error(
                 StatusCode::BAD_GATEWAY,
                 "Git LFS object SHA-256 oid or size mismatch",
             );
         }
 
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
         let mut cache_label = "origin-pass-through";
         let cc = CacheControl::parse_headers(&resp_headers);
         if staged_ok && !cc.forbids_shared_storage() && !has_set_cookie(&resp_headers) {
@@ -726,7 +712,7 @@ impl Upstream<'_, GitHubAdapter> {
             rewrite_api_link_header(
                 &mut resp.headers,
                 &route.upstream_api_base_url,
-                &format!("{}/github/{route_id}/api", self.ctx.public_base_url),
+                &format!("{}/github/{route_id}/api", self.public_base_url()),
             );
             resp.headers.insert(
                 HeaderName::from_static("x-ocp-cache"),
@@ -812,7 +798,7 @@ impl Upstream<'_, GitHubAdapter> {
             "origin response"
         );
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(ref entry) = cached
@@ -844,7 +830,7 @@ impl Upstream<'_, GitHubAdapter> {
             rewrite_api_link_header(
                 &mut out_headers,
                 &route.upstream_api_base_url,
-                &format!("{}/github/{route_id}/api", self.ctx.public_base_url),
+                &format!("{}/github/{route_id}/api", self.public_base_url()),
             );
             out_headers.insert(
                 HeaderName::from_static("x-ocp-cache"),
@@ -869,20 +855,19 @@ impl Upstream<'_, GitHubAdapter> {
             };
         }
 
-        let body_bytes = match resp.bytes().await {
+        let body_bytes = match response_body.bytes().await {
             Ok(b) => b,
             Err(e) => return text_error(StatusCode::BAD_GATEWAY, &format!("read error: {e}")),
         };
         self.ctx
             .metrics
-            .origin_body_bytes
-            .fetch_add(body_bytes.len() as u64, Ordering::Relaxed);
+            .record_origin_bytes(body_bytes.len() as u64);
 
         let mut out_headers = copy_api_passthrough_headers(&resp_headers, &[]);
         rewrite_api_link_header(
             &mut out_headers,
             &route.upstream_api_base_url,
-            &format!("{}/github/{route_id}/api", self.ctx.public_base_url),
+            &format!("{}/github/{route_id}/api", self.public_base_url()),
         );
 
         // Non-200 (401/403/404/429 etc.): return verbatim, never cache, never serve stale!
@@ -902,10 +887,7 @@ impl Upstream<'_, GitHubAdapter> {
             };
         }
 
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
 
         let cc = CacheControl::parse_headers(&resp_headers);
         let validator = extract_validator_summary(&resp_headers);
@@ -1291,19 +1273,18 @@ impl Upstream<'_, GitHubAdapter> {
         _route: &GitHubRouteConfig,
         key: &CacheKey,
         cached: Option<crate::cache::ledger::PublishedEntry>,
-        resp: crate::transport::UpstreamResponse,
+        resp: crate::transport::UpstreamResponse<'_>,
         method: &Method,
         client_headers: &HeaderMap,
         retention_ttl_secs: i64,
     ) -> ProxyHttpResponse {
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(ref entry) = cached
         {
             let mut validator = entry.validator.clone();
-            let fresh = extract_validator_summary(&resp_headers);
+            let fresh = extract_validator_summary(resp.headers());
             if fresh.etag.is_some() {
                 validator.etag = fresh.etag;
             }
@@ -1393,11 +1374,9 @@ impl Upstream<'_, GitHubAdapter> {
         }
 
         if status != StatusCode::OK {
-            let body = resp.bytes().await.unwrap_or_default();
-            self.ctx
-                .metrics
-                .origin_body_bytes
-                .fetch_add(body.len() as u64, Ordering::Relaxed);
+            let (resp_headers, response_body) = resp.into_parts();
+            let body = response_body.bytes().await.unwrap_or_default();
+            self.ctx.metrics.record_origin_bytes(body.len() as u64);
             let mut headers = HeaderMap::new();
             if let Some(ct) = resp_headers.get(http::header::CONTENT_TYPE) {
                 headers.insert(http::header::CONTENT_TYPE, ct.clone());
@@ -1423,10 +1402,7 @@ impl Upstream<'_, GitHubAdapter> {
                 Err(err_resp) => return err_resp,
             };
 
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
 
         let cc = CacheControl::parse_headers(&resp_headers);
         let validator = extract_validator_summary(&resp_headers);
@@ -1512,14 +1488,14 @@ impl Upstream<'_, GitHubAdapter> {
         policy
     }
 
-    async fn send_single_hop(
-        &self,
-        route: &GitHubRouteConfig,
+    async fn send_single_hop<'a>(
+        &'a self,
+        route: &'a GitHubRouteConfig,
         method: &Method,
         url: &str,
         headers: &HeaderMap,
         body: Bytes,
-    ) -> Result<crate::transport::UpstreamResponse, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
         let policy = self.build_target_policy(route, url);
         let target = ApprovedTarget::approve(url, &policy)
             .await
@@ -1547,14 +1523,14 @@ impl Upstream<'_, GitHubAdapter> {
             .map_err(|e| format!("GitHub upstream request failed: {e}"))
     }
 
-    async fn fetch_following_allowed_redirects(
-        &self,
-        route: &GitHubRouteConfig,
+    async fn fetch_following_allowed_redirects<'a>(
+        &'a self,
+        route: &'a GitHubRouteConfig,
         method: &Method,
         start_url: &str,
         headers: &HeaderMap,
         allow_auth_on_first_origin: bool,
-    ) -> Result<(crate::transport::UpstreamResponse, String), String> {
+    ) -> Result<(crate::transport::UpstreamResponse<'a>, String), String> {
         let mut current_url = start_url.to_owned();
         let mut hop_headers = headers.clone();
         hop_headers.remove(http::header::PROXY_AUTHORIZATION);
@@ -1609,15 +1585,12 @@ impl Upstream<'_, GitHubAdapter> {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let body = match resp.bytes().await {
+        let (resp_headers, response_body) = resp.into_parts();
+        let body = match response_body.bytes().await {
             Ok(b) => b,
             Err(e) => return text_error(StatusCode::BAD_GATEWAY, &format!("read error: {e}")),
         };
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(body.len() as u64);
 
         let mut headers = HeaderMap::new();
         for (name, val) in &resp_headers {
@@ -1674,15 +1647,12 @@ impl Upstream<'_, GitHubAdapter> {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let body = match resp.bytes().await {
+        let (resp_headers, response_body) = resp.into_parts();
+        let body = match response_body.bytes().await {
             Ok(b) => b,
             Err(e) => return text_error(StatusCode::BAD_GATEWAY, &format!("read error: {e}")),
         };
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(body.len() as u64);
 
         let mut out_headers = HeaderMap::new();
         for (name, val) in &resp_headers {
@@ -1710,10 +1680,10 @@ impl Upstream<'_, GitHubAdapter> {
 
     async fn stream_and_verify_to_spool(
         &self,
-        resp: crate::transport::UpstreamResponse,
+        resp: crate::transport::UpstreamResponse<'_>,
     ) -> Result<(Bytes, String, HeaderMap, bool), ProxyHttpResponse> {
         let content_len = resp.content_length();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, mut body_stream) = resp.into_parts();
         let mut spool_writer = match self.ctx.spool.begin(content_len) {
             Ok(w) => Some(w),
             Err(
@@ -1722,7 +1692,6 @@ impl Upstream<'_, GitHubAdapter> {
             Err(_) => None,
         };
 
-        let mut body_stream = resp.into_body();
         let mut hasher = Sha256::new();
         let mut buf = Vec::new();
         let mut total_bytes = 0u64;
@@ -1746,18 +1715,12 @@ impl Upstream<'_, GitHubAdapter> {
             }
         }
 
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(total_bytes, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(total_bytes);
 
         if let Some(expected_len) = content_len
             && total_bytes != expected_len
         {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return Err(text_error(
                 StatusCode::BAD_GATEWAY,
                 "upstream GitHub payload truncated",

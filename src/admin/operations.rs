@@ -60,7 +60,11 @@ pub(super) async fn submit(
             _ => return error(StatusCode::BAD_REQUEST, "invalid idempotency key"),
         },
     };
-    let mut admission = match state.refresh_manager.admit(&req, key).await {
+    let mut admission = match state
+        .refresh_manager
+        .admit(state.replica.cache().clock(), &req, key)
+        .await
+    {
         Err(AdmissionError::Busy) => {
             return error(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -86,7 +90,9 @@ pub(super) async fn submit(
                         .await,
                 );
             }
-            state.refresh_manager.finish(worker, results);
+            state
+                .refresh_manager
+                .finish(state.replica.cache().clock(), worker, results);
         });
     }
     let wait = query

@@ -1,8 +1,7 @@
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::cache::engine::SharedCache;
-use crate::config::Config;
+use crate::config::RoutesConfig;
 use crate::metrics::ProxyMetrics;
 use crate::transport::ReadTimeout;
 use crate::upstreams::apk::ApkAdapter;
@@ -31,6 +30,7 @@ use crate::upstreams::{Context, Upstream};
 // Only this registry pairs a protocol with its replica's context.
 macro_rules! adapters {
     ($($field:ident: $adapter:ident => $timeout:ident),+ $(,)?) => {
+        /// One running replica, including the route tables served by both listeners.
         pub struct ReplicaState {
             pub(crate) draining: AtomicBool,
             context: Context,
@@ -38,15 +38,16 @@ macro_rules! adapters {
         }
 
         impl ReplicaState {
-            pub(super) fn build(cfg: &Config, context: Context) -> Result<Self, String> {
+            pub(super) fn build(routes: RoutesConfig, context: Context) -> Result<Self, String> {
                 Ok(Self {
                     draining: AtomicBool::new(false),
                     context,
-                    $($field: $adapter::new(cfg.routes.$field.clone().into_iter().collect())?,)+
+                    $($field: $adapter::new(routes.$field)?,)+
                 })
             }
 
             $(
+                /// Borrow this protocol handler and its replica services.
                 pub fn $field(&self) -> Upstream<'_, $adapter> {
                     Upstream {
                         adapter: &self.$field,
@@ -83,10 +84,20 @@ adapters! {
 }
 
 impl ReplicaState {
-    pub fn cache(&self) -> &Arc<SharedCache> {
+    pub(crate) fn public_base_url(&self) -> &str {
+        &self.context.public_base_url
+    }
+
+    pub(crate) fn config_revision(&self) -> u64 {
+        self.context.config_revision
+    }
+
+    /// Borrow the cache used for this replica's requests and maintenance.
+    pub fn cache(&self) -> &SharedCache {
         &self.context.cache
     }
 
+    /// Borrow this replica's counters.
     pub fn metrics(&self) -> &ProxyMetrics {
         &self.context.metrics
     }

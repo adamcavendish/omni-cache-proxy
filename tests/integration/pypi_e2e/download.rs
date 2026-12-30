@@ -1,13 +1,29 @@
-use super::*;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use aioduct::body::RequestBodySend;
+use bytes::Bytes;
+use http::{HeaderValue, StatusCode};
 use http_body_util::BodyExt;
-use omni_cache_proxy::cache::backend::{
-    ConditionalGetResult, StoreError, StoreFuture, StoredObject,
-};
-use omni_cache_proxy::cache::spool::StagedObject;
-use omni_cache_proxy::upstreams::pypi_token::{SealedPypiFileRef, seal_pypi_file_ref};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
+
+use omni_cache_proxy::cache::backend::{
+    ConditionalGetResult, InMemoryObjectStore, ObjectStore, StoreError, StoreFuture, StoredObject,
+};
+use omni_cache_proxy::cache::clock::MockClock;
+use omni_cache_proxy::cache::spool::StagedObject;
+use omni_cache_proxy::config::secrets::SigningKeyRing;
+use omni_cache_proxy::server::RunningReplica;
+use omni_cache_proxy::transport::build_upstream_client;
+use omni_cache_proxy::upstreams::pypi_token::{SealedPypiFileRef, seal_pypi_file_ref};
+
+use super::{spawn_pypi_replica, wait_for_spool_cleanup};
 
 const PREFIX: &[u8] = b"first chunk of the wheel";
 const TAIL: &[u8] = b"last chunk";
@@ -88,10 +104,10 @@ impl Download {
                 });
             }
         });
-        let keys = Arc::new(SigningKeyRing {
+        let keys = SigningKeyRing {
             active_kid: "k1".into(),
             keys: BTreeMap::from([("k1".into(), vec![1; 32])]),
-        });
+        };
         let token = seal_pypi_file_ref(
             &keys,
             &SealedPypiFileRef {
@@ -128,10 +144,11 @@ impl Download {
         assert_eq!(summary.accounting.active_tickets, 0);
     }
 
-    async fn read_prefix(&self) -> (Vec<u8>, aioduct::body::RequestBodySend) {
+    async fn read_prefix(&self, expected_mode: &str) -> (Vec<u8>, RequestBodySend) {
         let client = build_upstream_client(true, WAIT, WAIT).unwrap();
         let response = client.get(&self.url).unwrap().send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-ocp-cache"], expected_mode);
         let mut body = response.into_body();
         let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert!(!first.is_empty() && PREFIX.starts_with(&first));
@@ -148,14 +165,14 @@ async fn shared_download(disconnect: bool) {
     )
     .await;
     let mut first = Some(
-        timeout(WAIT, fixture.read_prefix())
+        timeout(WAIT, fixture.read_prefix("origin-stream"))
             .await
             .expect("cold GET must stream before the origin finishes"),
     );
     if disconnect {
         drop(first.take());
     }
-    let second = timeout(WAIT, fixture.read_prefix())
+    let second = timeout(WAIT, fixture.read_prefix("coalesced"))
         .await
         .expect("a late subscriber must receive the prefix immediately");
     assert_eq!(fixture.hits.load(Ordering::SeqCst), 1);
@@ -179,12 +196,7 @@ async fn shared_download(disconnect: bool) {
     }
     fixture.assert_finished(1).await;
     assert_eq!(
-        fixture
-            .replica
-            .state
-            .metrics()
-            .origin_body_bytes
-            .load(Ordering::Relaxed),
+        fixture.replica.state.metrics().snapshot().origin_body_bytes,
         expected.len() as u64
     );
     fixture.replica.abort();
@@ -209,8 +221,8 @@ async fn integrity_errors_interrupt_every_reader_and_never_publish() {
         (&expected[..], Framing::Truncated),
     ] {
         let fixture = Download::start("public", Some(digest), framing).await;
-        let a = fixture.read_prefix().await;
-        let b = fixture.read_prefix().await;
+        let a = fixture.read_prefix("origin-stream").await;
+        let b = fixture.read_prefix("coalesced").await;
         fixture.gate.add_permits(1);
         for (mut out, mut body) in [a, b] {
             loop {
@@ -230,8 +242,8 @@ async fn integrity_errors_interrupt_every_reader_and_never_publish() {
                 .replica
                 .state
                 .metrics()
-                .integrity_failures
-                .load(Ordering::Relaxed),
+                .snapshot()
+                .integrity_failures,
             1
         );
         fixture.assert_finished(0).await;
@@ -260,8 +272,13 @@ async fn unverified_or_unshareable_downloads_stream_independently() {
         ("public\r\nVary: *", Some(&expected)),
     ] {
         let fixture = Download::start(policy, digest, Framing::Length).await;
-        let a = fixture.read_prefix().await;
-        let b = fixture.read_prefix().await;
+        let mode = if digest.is_some() {
+            "origin-pass-through"
+        } else {
+            "pass-through-unverified"
+        };
+        let a = fixture.read_prefix(mode).await;
+        let b = fixture.read_prefix(mode).await;
         assert_eq!(fixture.hits.load(Ordering::SeqCst), 2);
         fixture.gate.add_permits(2);
         for (mut out, body) in [a, b] {
@@ -316,8 +333,8 @@ async fn head_and_range_never_fill_a_cold_file() {
 async fn missing_spool_does_not_prevent_verified_streaming() {
     let expected = [PREFIX, TAIL].concat();
     let fixture = Download::start("public", Some(&expected), Framing::UntilClose).await;
-    std::fs::remove_dir(fixture.spool.path()).unwrap();
-    let (mut out, body) = fixture.read_prefix().await;
+    tokio::fs::remove_dir(fixture.spool.path()).await.unwrap();
+    let (mut out, body) = fixture.read_prefix("origin-pass-through").await;
     fixture.gate.add_permits(1);
     out.extend(body.collect().await.unwrap().to_bytes());
     assert_eq!(out, expected);
@@ -339,12 +356,13 @@ async fn missing_spool_does_not_prevent_verified_streaming() {
 async fn abandoned_download_expires_while_origin_is_paused() {
     let expected = [PREFIX, TAIL].concat();
     let fixture = Download::start("public", Some(&expected), Framing::Length).await;
-    drop(fixture.read_prefix().await);
+    drop(fixture.read_prefix("origin-stream").await);
     fixture.assert_finished(0).await;
-    let retry = fixture.read_prefix().await;
+    let (mut received, retry) = fixture.read_prefix("origin-stream").await;
     assert_eq!(fixture.hits.load(Ordering::SeqCst), 2);
     fixture.gate.add_permits(2);
-    retry.1.collect().await.unwrap();
+    received.extend(retry.collect().await.unwrap().to_bytes());
+    assert_eq!(received, expected);
     fixture.assert_finished(1).await;
     fixture.replica.abort();
 }
@@ -425,7 +443,7 @@ async fn a_pending_or_failed_put_does_not_delay_verified_eof_or_force_a_second_g
             store.clone(),
         )
         .await;
-        let (mut out, body) = fixture.read_prefix().await;
+        let (mut out, body) = fixture.read_prefix("origin-stream").await;
         fixture.gate.add_permits(1);
         timeout(WAIT, store.started.acquire())
             .await
@@ -466,7 +484,7 @@ async fn a_pending_or_failed_put_does_not_delay_verified_eof_or_force_a_second_g
 async fn pending_download_respects_request_policy_and_rechecks_expiry() {
     let expected = [PREFIX, TAIL].concat();
     let fixture = Download::start("public", Some(&expected), Framing::Length).await;
-    let (mut out, body) = fixture.read_prefix().await;
+    let (mut out, body) = fixture.read_prefix("origin-stream").await;
     let client = build_upstream_client(true, WAIT, WAIT).unwrap();
     let mut independent = Vec::new();
     for (header, value) in [

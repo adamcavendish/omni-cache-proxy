@@ -189,7 +189,7 @@ async fn start_simple_origin() -> (SocketAddr, Bytes) {
 async fn spawn_fault_replica(
     origin_addr: SocketAddr,
     store: Arc<dyn ObjectStore>,
-    clock: Arc<MockClock>,
+    clock: MockClock,
     spool_dir: &Path,
     storage_epoch: u64,
     config_revision: u64,
@@ -268,7 +268,7 @@ async fn spawn_fault_replica(
         },
     };
 
-    spawn_replica(&cfg, store, clock, tokens)
+    spawn_replica(cfg, store, clock, tokens)
         .await
         .expect("spawn fault replica")
 }
@@ -276,7 +276,6 @@ async fn spawn_fault_replica(
 async fn run_scale_and_canary_scenario(store: Arc<dyn ObjectStore>) {
     let (origin_addr, _oversize) = start_simple_origin().await;
     let tmp = tempfile::tempdir().unwrap();
-    let clock = Arc::new(MockClock::new(1_797_600_000));
     let tokens = || {
         vec![AdminTokenEntry {
             token_id: "read".into(),
@@ -291,7 +290,7 @@ async fn run_scale_and_canary_scenario(store: Arc<dyn ObjectStore>) {
     let r1 = spawn_fault_replica(
         origin_addr,
         Arc::clone(&store),
-        Arc::clone(&clock),
+        MockClock::new(1_797_600_000),
         &tmp.path().join("s1"),
         1,
         1,
@@ -320,7 +319,7 @@ async fn run_scale_and_canary_scenario(store: Arc<dyn ObjectStore>) {
     let r2 = spawn_fault_replica(
         origin_addr,
         Arc::clone(&store),
-        Arc::clone(&clock),
+        MockClock::new(1_797_600_000),
         &tmp.path().join("s2"),
         1,
         2,
@@ -331,7 +330,7 @@ async fn run_scale_and_canary_scenario(store: Arc<dyn ObjectStore>) {
     let r3 = spawn_fault_replica(
         origin_addr,
         Arc::clone(&store),
-        Arc::clone(&clock),
+        MockClock::new(1_797_600_000),
         &tmp.path().join("s3"),
         1,
         1,
@@ -482,7 +481,7 @@ async fn run_scale_and_canary_scenario(store: Arc<dyn ObjectStore>) {
     let r_epoch2 = spawn_fault_replica(
         origin_addr,
         Arc::clone(&store),
-        Arc::clone(&clock),
+        MockClock::new(1_797_600_000),
         &tmp.path().join("s-epoch2"),
         2,
         1,
@@ -560,7 +559,7 @@ async fn rustfs_outage_degrades_readiness_gracefully_and_recovers() {
         inner: InMemoryObjectStore::new(),
         outage: Arc::clone(&outage),
     });
-    let clock = Arc::new(MockClock::new(1_797_600_000));
+    let clock = MockClock::new(1_797_600_000);
     let tokens = vec![
         AdminTokenEntry {
             token_id: "read".into(),

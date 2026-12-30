@@ -10,14 +10,13 @@
 //! - Strict read-only enforcement (`POST`/`PUT`/`DELETE`/`PATCH` blocked `403`) and strict
 //!   `private-pass-through` for `Authorization`/`Cookie`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
-use tokio::sync::{Mutex, watch};
 
 use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
@@ -26,6 +25,7 @@ use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
 use crate::cache::spool::SpoolError;
 use crate::config::RubyGemsRouteConfig;
+use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
 use crate::upstreams::Ecosystem;
 use crate::upstreams::common::{
@@ -183,8 +183,6 @@ pub fn gem_filename_candidates(filename: &str) -> Vec<(String, String)> {
     digit_first
 }
 
-type IndexFlightRx = watch::Receiver<Option<Result<IndexFetchOutcome, String>>>;
-
 #[derive(Debug, Clone)]
 struct IndexFetchOutcome {
     status: StatusCode,
@@ -196,15 +194,15 @@ struct IndexFetchOutcome {
 }
 
 pub struct RubyGemsAdapter {
-    routes: HashMap<String, RubyGemsRouteConfig>,
-    in_flight_index: Mutex<HashMap<String, IndexFlightRx>>,
+    routes: BTreeMap<String, RubyGemsRouteConfig>,
+    in_flight_index: Flights<String, Result<IndexFetchOutcome, String>>,
 }
 
 impl RubyGemsAdapter {
-    pub(crate) fn new(routes: HashMap<String, RubyGemsRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(routes: BTreeMap<String, RubyGemsRouteConfig>) -> Result<Self, String> {
         Ok(Self {
             routes,
-            in_flight_index: Mutex::new(HashMap::new()),
+            in_flight_index: Flights::default(),
         })
     }
 }
@@ -213,7 +211,7 @@ upstream_routes!(RubyGemsAdapter, RubyGemsRouteConfig);
 
 impl Upstream<'_, RubyGemsAdapter> {
     pub fn source_base_url(&self, route_id: &str) -> String {
-        format!("{}/rubygems/{route_id}/", self.ctx.public_base_url)
+        format!("{}/rubygems/{route_id}/", self.public_base_url())
     }
 
     fn compact_base<'a>(&self, route: &'a RubyGemsRouteConfig) -> &'a str {
@@ -557,10 +555,7 @@ impl Upstream<'_, RubyGemsAdapter> {
             .metrics
             .pass_through
             .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(body.len() as u64);
 
         let mut headers = HeaderMap::new();
         if let Ok(v) = HeaderValue::from_str(&ct) {
@@ -594,7 +589,7 @@ impl Upstream<'_, RubyGemsAdapter> {
         client_headers: &HeaderMap,
     ) -> ProxyHttpResponse {
         let key = rubygems_cache_key(route_id, surface_name, rel_path);
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         let force_revalidate = client_headers
             .get(http::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok())
@@ -714,26 +709,13 @@ impl Upstream<'_, RubyGemsAdapter> {
         force_revalidate: bool,
     ) -> Result<IndexFetchOutcome, String> {
         let flight_key = format!("{route_id}:{surface_name}:{rel_path}:{force_revalidate}");
-        let (tx, is_leader) = {
-            let mut guard = self.adapter.in_flight_index.lock().await;
-            if let Some(existing) = guard.get(&flight_key) {
-                let mut rx = existing.clone();
-                drop(guard);
-                while rx.borrow().is_none() {
-                    if rx.changed().await.is_err() {
-                        return Err("RubyGems index singleflight leader aborted".into());
-                    }
-                }
-                return rx
-                    .borrow()
-                    .clone()
-                    .unwrap_or_else(|| Err("RubyGems singleflight missing result".into()));
+        let leader = match self.adapter.in_flight_index.join(flight_key).await {
+            Flight::Leader(leader) => leader,
+            Flight::Follower(Some(result)) => return result,
+            Flight::Follower(None) => {
+                return Err("RubyGems index singleflight leader aborted".into());
             }
-            let (tx, rx) = watch::channel(None);
-            guard.insert(flight_key.clone(), rx);
-            (tx, true)
         };
-
         let result = self
             .fetch_or_revalidate_index_inner(
                 route_id,
@@ -746,13 +728,7 @@ impl Upstream<'_, RubyGemsAdapter> {
                 force_revalidate,
             )
             .await;
-
-        if is_leader {
-            let mut guard = self.adapter.in_flight_index.lock().await;
-            guard.remove(&flight_key);
-            let _ = tx.send(Some(result.clone()));
-        }
-        result
+        leader.finish(result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -779,7 +755,7 @@ impl Upstream<'_, RubyGemsAdapter> {
                 e,
                 route.revalidate_after_secs,
                 &HeaderMap::new(),
-                self.ctx.clock.now_secs(),
+                self.ctx.cache.clock().now_secs(),
             )
             && let OpenResult::Hit(opened) = self.ctx.cache.open_full(&key, e).await
         {
@@ -825,7 +801,7 @@ impl Upstream<'_, RubyGemsAdapter> {
         .await?;
 
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(prev) = prev_entry
@@ -870,15 +846,12 @@ impl Upstream<'_, RubyGemsAdapter> {
             });
         }
 
-        let raw = resp
+        let raw = response_body
             .bytes()
             .await
             .map_err(|e| format!("failed to read RubyGems index body: {e}"))?;
         if raw.len() > max_bytes {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return Err(format!(
                 "RubyGems index `{rel_path}` exceeded max cap ({} > {})",
                 raw.len(),
@@ -889,21 +862,12 @@ impl Upstream<'_, RubyGemsAdapter> {
         // Validate /info/<gem> syntax before publishing to cache.
         if surface_name == "info" {
             parse_compact_index_info(&raw, max_bytes).inspect_err(|_| {
-                self.ctx
-                    .metrics
-                    .integrity_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.record_integrity_failure();
             })?;
         }
 
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(raw.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(raw.len() as u64);
 
         let ct = resp_headers
             .get(http::header::CONTENT_TYPE)
@@ -1005,7 +969,7 @@ impl Upstream<'_, RubyGemsAdapter> {
         };
 
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
         if !status.is_success() {
             return text_error(
                 status,
@@ -1013,7 +977,7 @@ impl Upstream<'_, RubyGemsAdapter> {
             );
         }
 
-        let raw = match resp.bytes().await {
+        let raw = match response_body.bytes().await {
             Ok(b) => b,
             Err(e) => {
                 return text_error(
@@ -1029,14 +993,8 @@ impl Upstream<'_, RubyGemsAdapter> {
             );
         }
 
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(raw.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(raw.len() as u64);
 
         let ct = resp_headers
             .get(http::header::CONTENT_TYPE)
@@ -1185,10 +1143,7 @@ impl Upstream<'_, RubyGemsAdapter> {
         let expected_sha256 = match self.resolve_gem_sha256(route_id, route, filename).await {
             Ok(Some(sha)) => Some(sha),
             Ok(None) if route.require_checksum => {
-                self.ctx
-                    .metrics
-                    .integrity_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.record_integrity_failure();
                 return text_error(
                     StatusCode::BAD_GATEWAY,
                     &format!("RubyGems /info missing SHA-256 checksum for `{filename}`"),
@@ -1196,10 +1151,7 @@ impl Upstream<'_, RubyGemsAdapter> {
             }
             Ok(None) => None,
             Err(msg) if route.require_checksum => {
-                self.ctx
-                    .metrics
-                    .integrity_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.record_integrity_failure();
                 return text_error(StatusCode::BAD_GATEWAY, &msg);
             }
             Err(_) => None,
@@ -1230,7 +1182,7 @@ impl Upstream<'_, RubyGemsAdapter> {
         };
 
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
         if !status.is_success() {
             return text_error(
                 status,
@@ -1248,7 +1200,7 @@ impl Upstream<'_, RubyGemsAdapter> {
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
             ) => {
-                let body = match resp.bytes().await {
+                let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
                         return text_error(
@@ -1257,21 +1209,12 @@ impl Upstream<'_, RubyGemsAdapter> {
                         );
                     }
                 };
-                self.ctx
-                    .metrics
-                    .origin_full_fetches
-                    .fetch_add(1, Ordering::Relaxed);
-                self.ctx
-                    .metrics
-                    .origin_body_bytes
-                    .fetch_add(body.len() as u64, Ordering::Relaxed);
+                self.ctx.metrics.record_origin_fetch();
+                self.ctx.metrics.record_origin_bytes(body.len() as u64);
                 if let Some(ref expected) = expected_sha256
                     && sha256_hex(&body) != *expected
                 {
-                    self.ctx
-                        .metrics
-                        .integrity_failures
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.ctx.metrics.record_integrity_failure();
                     return text_error(
                         StatusCode::BAD_GATEWAY,
                         "oversize RubyGems archive failed SHA-256 verification",
@@ -1297,7 +1240,7 @@ impl Upstream<'_, RubyGemsAdapter> {
             }
         };
 
-        let mut body_stream = resp.into_body();
+        let mut body_stream = response_body;
         let mut raw_bytes = Vec::new();
         while let Some(frame_res) = body_stream.frame().await {
             let frame = match frame_res {
@@ -1337,22 +1280,13 @@ impl Upstream<'_, RubyGemsAdapter> {
         let actual_sha256 = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(actual_len, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(actual_len);
 
         if let Some(ref expected) = expected_sha256
             && actual_sha256 != *expected
         {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return text_error(
                 StatusCode::BAD_GATEWAY,
                 &format!(

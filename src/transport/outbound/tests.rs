@@ -62,7 +62,7 @@ async fn redirect_reselects_only_after_approval_and_drops_credentials() {
     let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = source.local_addr().unwrap();
-    let metrics = Arc::new(ProxyMetrics::default());
+    let metrics = ProxyMetrics::default();
     let pool = clients(relay.local_addr().unwrap(), 3);
     let first = tokio::spawn(async move {
         for _ in 0..2 {
@@ -108,7 +108,7 @@ async fn redirect_reselects_only_after_approval_and_drops_credentials() {
         .unwrap();
     assert_eq!(resp.bytes().await.unwrap(), "data");
     assert_eq!(metrics.outbound_proxy_requests.load(Relaxed), 1);
-    assert_eq!(metrics.outbound_proxy_body_bytes.load(Relaxed), 4);
+    assert_eq!(metrics.snapshot().outbound_proxy_body_bytes, 4);
     first.await.unwrap();
     second.await.unwrap();
 }
@@ -122,7 +122,7 @@ async fn same_origin_keeps_direct_and_proxy_connections_separate() {
         url: "http://origin.test/".parse().unwrap(),
         peer_addr: addr,
     };
-    let metrics = Arc::new(ProxyMetrics::default());
+    let metrics = ProxyMetrics::default();
     let pool = clients(relay.local_addr().unwrap(), 3);
     let upstream = tokio::spawn(async move {
         let (mut io, _) = origin.accept().await.unwrap();
@@ -171,7 +171,7 @@ async fn same_origin_keeps_direct_and_proxy_connections_separate() {
         ..target
     };
     assert_eq!(read("first", &moved).await, "moved");
-    assert_eq!(metrics.outbound_proxy_body_bytes.load(Relaxed), 15);
+    assert_eq!(metrics.snapshot().outbound_proxy_body_bytes, 15);
     upstream.await.unwrap();
     proxy.await.unwrap();
 }
@@ -179,7 +179,7 @@ async fn same_origin_keeps_direct_and_proxy_connections_separate() {
 #[tokio::test]
 async fn proxied_body_timeout_and_truncation_fail_without_counting_missing_bytes() {
     let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let metrics = Arc::new(ProxyMetrics::default());
+    let metrics = ProxyMetrics::default();
     let pool = clients(relay.local_addr().unwrap(), 1);
     let proxy = tokio::spawn(async move {
         for stall in [false, true] {
@@ -207,9 +207,9 @@ async fn proxied_body_timeout_and_truncation_fail_without_counting_missing_bytes
             .unwrap();
         assert!(res.bytes().await.is_err());
     }
-    assert_eq!(metrics.outbound_proxy_body_bytes.load(Relaxed), 6);
-    assert_eq!(metrics.outbound_proxy_errors.load(Relaxed), 2);
-    assert_eq!(metrics.outbound_proxy_timeouts.load(Relaxed), 1);
+    assert_eq!(metrics.snapshot().outbound_proxy_body_bytes, 6);
+    assert_eq!(metrics.snapshot().outbound_proxy_errors, 2);
+    assert_eq!(metrics.snapshot().outbound_proxy_timeouts, 1);
     proxy.abort();
 }
 
@@ -231,20 +231,21 @@ async fn streaming_body_keeps_its_counters_after_the_pool_is_dropped() {
             .unwrap();
     });
 
-    let metrics = Arc::new(ProxyMetrics::default());
-    let counters = Arc::downgrade(&metrics);
+    let metrics = ProxyMetrics::default();
+    let counters = Arc::downgrade(&metrics.transfer);
     let body = pool
         .route(ReadTimeout::Long, Some("first"), true, &metrics)
         .send(&target, Method::GET, HeaderMap::new(), None)
         .await
         .unwrap()
-        .into_body();
+        .into_download();
     drop(pool);
     drop(metrics);
     let observer = counters.upgrade().unwrap();
-    assert_eq!(observer.snapshot().outbound_proxy_body_bytes, 0);
+    assert_eq!(observer.outbound_proxy_body_bytes.load(Relaxed), 0);
     assert_eq!(body.collect().await.unwrap().to_bytes(), "data");
-    assert_eq!(observer.snapshot().outbound_proxy_body_bytes, 4);
+    assert_eq!(observer.outbound_proxy_body_bytes.load(Relaxed), 4);
+    assert_eq!(observer.origin_body_bytes.load(Relaxed), 4);
     drop(observer);
     assert!(counters.upgrade().is_none());
     proxy.await.unwrap();

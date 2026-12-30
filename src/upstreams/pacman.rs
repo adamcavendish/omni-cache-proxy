@@ -1,6 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use base64::Engine as _;
@@ -9,7 +8,7 @@ use flate2::read::GzDecoder;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::RwLock;
 use xz2::read::XzDecoder;
 
 use super::Upstream;
@@ -19,6 +18,7 @@ use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
 use crate::cache::spool::SpoolError;
 use crate::config::PacmanRouteConfig;
+use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
 use crate::upstreams::common::{
     DEFAULT_PROXY_USER_AGENT, build_not_modified, build_target_policy,
@@ -330,8 +330,6 @@ fn parse_tar_octal(slice: &[u8]) -> Option<usize> {
     usize::from_str_radix(s, 8).ok()
 }
 
-type DbFlightRx = watch::Receiver<Option<Result<DbFetchOutcome, String>>>;
-
 #[derive(Debug, Clone)]
 struct DbFetchOutcome {
     status: StatusCode,
@@ -341,23 +339,23 @@ struct DbFetchOutcome {
     cache_status: &'static str,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ParsedDbCacheEntry {
     db_sha256: String,
-    packages: Arc<HashMap<String, PacmanPackageSpec>>,
+    packages: HashMap<String, PacmanPackageSpec>,
 }
 
 pub struct PacmanAdapter {
-    routes: HashMap<String, PacmanRouteConfig>,
-    in_flight_dbs: Mutex<HashMap<String, DbFlightRx>>,
+    routes: BTreeMap<String, PacmanRouteConfig>,
+    in_flight_dbs: Flights<String, Result<DbFetchOutcome, String>>,
     parsed_dbs: RwLock<HashMap<String, ParsedDbCacheEntry>>,
 }
 
 impl PacmanAdapter {
-    pub(crate) fn new(routes: HashMap<String, PacmanRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(routes: BTreeMap<String, PacmanRouteConfig>) -> Result<Self, String> {
         Ok(Self {
             routes,
-            in_flight_dbs: Mutex::new(HashMap::new()),
+            in_flight_dbs: Flights::default(),
             parsed_dbs: RwLock::new(HashMap::new()),
         })
     }
@@ -367,7 +365,7 @@ upstream_routes!(PacmanAdapter, PacmanRouteConfig);
 
 impl Upstream<'_, PacmanAdapter> {
     pub fn mirror_base_url(&self, route_id: &str) -> String {
-        format!("{}/pacman/{route_id}", self.ctx.public_base_url)
+        format!("{}/pacman/{route_id}", self.public_base_url())
     }
 
     /// Main HTTP handler for `/pacman/<route_id>/<remainder>`.
@@ -548,7 +546,7 @@ impl Upstream<'_, PacmanAdapter> {
         force_origin: bool,
     ) -> ProxyHttpResponse {
         let key = db_cache_key(route_id, repo_prefix, filename);
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
@@ -579,46 +577,35 @@ impl Upstream<'_, PacmanAdapter> {
         }
 
         let flight_key = format!("{route_id}:{repo_prefix}:{filename}");
-        let (is_leader, mut rx, tx_opt) = {
-            let mut guard = self.adapter.in_flight_dbs.lock().await;
-            if let Some(existing) = guard.get(&flight_key) {
-                (false, existing.clone(), None)
-            } else {
-                let (tx, rx) = watch::channel(None);
-                guard.insert(flight_key.clone(), rx.clone());
-                (true, rx, Some(tx))
+        let leader = match self.adapter.in_flight_dbs.join(flight_key).await {
+            Flight::Leader(leader) => leader,
+            Flight::Follower(result) => {
+                return match result {
+                    Some(Ok(outcome)) => {
+                        if outcome.status != StatusCode::OK {
+                            return ProxyHttpResponse {
+                                status: outcome.status,
+                                headers: HeaderMap::new(),
+                                body: outcome.body,
+                            };
+                        }
+                        self.ctx
+                            .metrics
+                            .cache_served_bytes
+                            .fetch_add(outcome.body.len() as u64, Ordering::Relaxed);
+                        build_db_response(
+                            outcome.body,
+                            outcome.etag.as_deref(),
+                            outcome.last_modified.as_deref(),
+                            client_headers,
+                            outcome.cache_status,
+                        )
+                    }
+                    Some(Err(msg)) => text_error(StatusCode::BAD_GATEWAY, &msg),
+                    None => text_error(StatusCode::BAD_GATEWAY, "Pacman .db singleflight aborted"),
+                };
             }
         };
-
-        if !is_leader {
-            let _ = rx.changed().await;
-            let borrowed = rx.borrow().clone();
-            return match borrowed {
-                Some(Ok(outcome)) => {
-                    if outcome.status != StatusCode::OK {
-                        return ProxyHttpResponse {
-                            status: outcome.status,
-                            headers: HeaderMap::new(),
-                            body: outcome.body,
-                        };
-                    }
-                    self.ctx
-                        .metrics
-                        .cache_served_bytes
-                        .fetch_add(outcome.body.len() as u64, Ordering::Relaxed);
-                    build_db_response(
-                        outcome.body,
-                        outcome.etag.as_deref(),
-                        outcome.last_modified.as_deref(),
-                        client_headers,
-                        outcome.cache_status,
-                    )
-                }
-                Some(Err(msg)) => text_error(StatusCode::BAD_GATEWAY, &msg),
-                None => text_error(StatusCode::BAD_GATEWAY, "Pacman .db singleflight aborted"),
-            };
-        }
-
         let result = self
             .fetch_repo_db_from_origin(
                 route_id,
@@ -630,15 +617,7 @@ impl Upstream<'_, PacmanAdapter> {
             )
             .await;
 
-        {
-            let mut guard = self.adapter.in_flight_dbs.lock().await;
-            guard.remove(&flight_key);
-        }
-        if let Some(tx) = tx_opt {
-            let _ = tx.send(Some(result.clone()));
-        }
-
-        match result {
+        match leader.finish(result) {
             Ok(outcome) => {
                 if outcome.status != StatusCode::OK {
                     let mut headers = HeaderMap::new();
@@ -694,7 +673,7 @@ impl Upstream<'_, PacmanAdapter> {
             .send_following_redirects(route, &upstream_url, &policy, &req_headers)
             .await?;
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(entry) = cached
@@ -730,18 +709,12 @@ impl Upstream<'_, PacmanAdapter> {
             }
         }
 
-        let raw_bytes = resp
+        let raw_bytes = response_body
             .bytes()
             .await
             .map_err(|e| format!("failed reading upstream Pacman .db: {e}"))?;
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(raw_bytes.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(raw_bytes.len() as u64);
 
         if status != StatusCode::OK {
             return Ok(DbFetchOutcome {
@@ -761,10 +734,7 @@ impl Upstream<'_, PacmanAdapter> {
         ) {
             Ok(p) => p,
             Err(msg) => {
-                self.ctx
-                    .metrics
-                    .integrity_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.record_integrity_failure();
                 return Err(msg);
             }
         };
@@ -776,7 +746,7 @@ impl Upstream<'_, PacmanAdapter> {
                 mem_key,
                 ParsedDbCacheEntry {
                     db_sha256: sha_hex.clone(),
-                    packages: Arc::new(parsed),
+                    packages: parsed,
                 },
             );
         }
@@ -830,7 +800,7 @@ impl Upstream<'_, PacmanAdapter> {
             resource_id: join_rel(repo_prefix, filename),
             representation: "sig".into(),
         };
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         let cached = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => Some(entry),
             LookupResult::Miss | LookupResult::Unavailable(_) => None,
@@ -871,16 +841,10 @@ impl Upstream<'_, PacmanAdapter> {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let body = resp.bytes().await.unwrap_or_default();
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
+        let (resp_headers, response_body) = resp.into_parts();
+        let body = response_body.bytes().await.unwrap_or_default();
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(body.len() as u64);
         if status != StatusCode::OK {
             return ProxyHttpResponse {
                 status,
@@ -943,8 +907,7 @@ impl Upstream<'_, PacmanAdapter> {
             let key = db_cache_key(route_id, repo_prefix, db_file);
             let mem_key = format!("{route_id}:{repo_prefix}:{db_file}");
             if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await {
-                if let Some(cached_parsed) =
-                    self.adapter.parsed_dbs.read().await.get(&mem_key).cloned()
+                if let Some(cached_parsed) = self.adapter.parsed_dbs.read().await.get(&mem_key)
                     && cached_parsed.db_sha256 == entry.sha256_hex
                     && let Some(spec) = cached_parsed.packages.get(pkg_filename)
                 {
@@ -961,8 +924,8 @@ impl Upstream<'_, PacmanAdapter> {
                     self.adapter.parsed_dbs.write().await.insert(
                         mem_key,
                         ParsedDbCacheEntry {
-                            db_sha256: entry.sha256_hex.clone(),
-                            packages: Arc::new(parsed),
+                            db_sha256: entry.sha256_hex,
+                            packages: parsed,
                         },
                     );
                     if let Some(spec) = spec_opt {
@@ -1024,7 +987,7 @@ impl Upstream<'_, PacmanAdapter> {
             representation: "pkg".into(),
         };
 
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
@@ -1077,17 +1040,11 @@ impl Upstream<'_, PacmanAdapter> {
         };
 
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
         if status != StatusCode::OK {
-            let body = resp.bytes().await.unwrap_or_default();
-            self.ctx
-                .metrics
-                .origin_full_fetches
-                .fetch_add(1, Ordering::Relaxed);
-            self.ctx
-                .metrics
-                .origin_body_bytes
-                .fetch_add(body.len() as u64, Ordering::Relaxed);
+            let body = response_body.bytes().await.unwrap_or_default();
+            self.ctx.metrics.record_origin_fetch();
+            self.ctx.metrics.record_origin_bytes(body.len() as u64);
             return ProxyHttpResponse {
                 status,
                 headers: HeaderMap::new(),
@@ -1105,7 +1062,7 @@ impl Upstream<'_, PacmanAdapter> {
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
             ) => {
-                let body = match resp.bytes().await {
+                let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
                         return text_error(
@@ -1118,10 +1075,7 @@ impl Upstream<'_, PacmanAdapter> {
                     .metrics
                     .pass_through
                     .fetch_add(1, Ordering::Relaxed);
-                self.ctx
-                    .metrics
-                    .origin_body_bytes
-                    .fetch_add(body.len() as u64, Ordering::Relaxed);
+                self.ctx.metrics.record_origin_bytes(body.len() as u64);
                 return build_binary_response(None, None, body, false, "oversize-pass-through");
             }
             Err(e) => {
@@ -1132,7 +1086,7 @@ impl Upstream<'_, PacmanAdapter> {
             }
         };
 
-        let mut body_stream = resp.into_body();
+        let mut body_stream = response_body;
         let mut raw_bytes = Vec::new();
         while let Some(frame_res) = body_stream.frame().await {
             let frame = match frame_res {
@@ -1172,20 +1126,11 @@ impl Upstream<'_, PacmanAdapter> {
         let sha256_hex = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(actual_len, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(actual_len);
 
         if actual_len != spec.csize {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return text_error(
                 StatusCode::BAD_GATEWAY,
                 &format!(
@@ -1196,10 +1141,7 @@ impl Upstream<'_, PacmanAdapter> {
         }
 
         if sha256_hex != spec.sha256_hex {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return text_error(
                 StatusCode::BAD_GATEWAY,
                 "Pacman package failed %SHA256SUM% integrity verification",
@@ -1295,7 +1237,7 @@ impl Upstream<'_, PacmanAdapter> {
             representation: "sig".into(),
         };
 
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         if let LookupResult::Hit(entry) = self.ctx.cache.lookup(&key).await
             && now < entry.expires_at
         {
@@ -1334,16 +1276,10 @@ impl Upstream<'_, PacmanAdapter> {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let body = resp.bytes().await.unwrap_or_default();
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
+        let (resp_headers, response_body) = resp.into_parts();
+        let body = response_body.bytes().await.unwrap_or_default();
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(body.len() as u64);
         if status != StatusCode::OK {
             return ProxyHttpResponse {
                 status,
@@ -1356,10 +1292,7 @@ impl Upstream<'_, PacmanAdapter> {
         if let Some(ref expected_sig) = spec.pgpsig_bytes
             && body.as_ref() != expected_sig.as_slice()
         {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return text_error(
                 StatusCode::BAD_GATEWAY,
                 "Pacman .pkg.sig does not match %PGPSIG% declared in repository .db",
@@ -1443,16 +1376,13 @@ impl Upstream<'_, PacmanAdapter> {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let body = resp.bytes().await.unwrap_or_default();
+        let (resp_headers, response_body) = resp.into_parts();
+        let body = response_body.bytes().await.unwrap_or_default();
         self.ctx
             .metrics
             .pass_through
             .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(body.len() as u64);
 
         let mut headers = HeaderMap::new();
         if let Some(ct) = resp_headers.get(http::header::CONTENT_TYPE) {
@@ -1473,13 +1403,13 @@ impl Upstream<'_, PacmanAdapter> {
         }
     }
 
-    async fn send_following_redirects(
-        &self,
-        route: &PacmanRouteConfig,
+    async fn send_following_redirects<'a>(
+        &'a self,
+        route: &'a PacmanRouteConfig,
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,

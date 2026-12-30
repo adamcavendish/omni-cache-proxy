@@ -257,10 +257,10 @@ async fn run_rubygems_scenario(store: Arc<dyn ObjectStore>) {
 
     let cfg_a = make_config(upstream_addr, spool_a.path());
     let cfg_b = make_config(upstream_addr, spool_b.path());
-    let replica_a: RunningReplica = spawn_replica(&cfg_a, store.clone(), clock.clone(), vec![])
+    let replica_a: RunningReplica = spawn_replica(cfg_a, store.clone(), clock.clone(), vec![])
         .await
         .unwrap();
-    let replica_b: RunningReplica = spawn_replica(&cfg_b, store.clone(), clock.clone(), vec![])
+    let replica_b: RunningReplica = spawn_replica(cfg_b, store, clock.clone(), vec![])
         .await
         .unwrap();
 

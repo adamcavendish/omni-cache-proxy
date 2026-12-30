@@ -103,6 +103,9 @@ helm upgrade --install omni-cache-proxy deploy/helm/omni-cache-proxy \
 
 ## Develop locally
 
+Omni ships as the `omni-cache-proxy` binary. The Rust library is internal
+to the project and has no API stability guarantee across releases.
+
 Use the [source build commands](../README.md#build-from-source). The project
 tracks the latest stable Rust without a fixed minimum version. Cargo and
 `just` use your active toolchain.

@@ -1,26 +1,37 @@
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
 // Keep the increment site, JSON snapshot and Prometheus label pair tied to one declaration.
 macro_rules! counters {
-    (global { $($global:ident),* $(,)? } surfaces { $($counter:ident => ($eco:literal, $kind:literal)),* $(,)? }) => {
+    (transfer { $($transfer:ident),* $(,)? } global { $($global:ident),* $(,)? } surfaces { $($counter:ident => ($eco:literal, $kind:literal)),* $(,)? }) => {
+        #[derive(Debug, Default)]
+        pub(crate) struct TransferCounters {
+            $(pub(crate) $transfer: AtomicU64,)*
+        }
+
+        /// Replica counters exposed through the admin overview and Prometheus.
         #[derive(Debug, Default)]
         pub struct ProxyMetrics {
+            pub(crate) transfer: Arc<TransferCounters>,
             $(pub $global: AtomicU64,)*
             $(pub $counter: AtomicU64,)*
         }
 
         #[derive(Debug, Clone, Serialize)]
         pub struct MetricsSnapshot {
+            $(pub $transfer: u64,)*
             $(pub $global: u64,)*
             $(pub $counter: u64,)*
         }
 
         impl ProxyMetrics {
+            /// Read the current values of all replica counters.
             pub fn snapshot(&self) -> MetricsSnapshot {
                 MetricsSnapshot {
+                    $($transfer: self.transfer.$transfer.load(Ordering::Relaxed),)*
                     $($global: self.$global.load(Ordering::Relaxed),)*
                     $($counter: self.$counter.load(Ordering::Relaxed),)*
                 }
@@ -36,10 +47,12 @@ macro_rules! counters {
 }
 
 counters! {
+    transfer {
+        outbound_proxy_body_bytes, outbound_proxy_errors, outbound_proxy_timeouts,
+        origin_full_fetches, integrity_failures, origin_body_bytes,
+    }
     global {
-        outbound_proxy_requests, outbound_proxy_body_bytes, outbound_proxy_errors, outbound_proxy_timeouts,
-        direct_hits, revalidated_hits, origin_full_fetches, pass_through,
-        integrity_failures, origin_body_bytes, cache_served_bytes,
+        outbound_proxy_requests, direct_hits, revalidated_hits, pass_through, cache_served_bytes,
         npm_errors, npm_packument_origin_operations, npm_tarball_origin_operations,
         npm_attestation_origin_operations,
         git_origin_fetches, git_origin_pack_bytes, git_origin_ls_refs,
@@ -105,6 +118,24 @@ counters! {
 }
 
 impl ProxyMetrics {
+    pub(crate) fn record_origin_bytes(&self, bytes: u64) {
+        self.transfer
+            .origin_body_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_origin_fetch(&self) {
+        self.transfer
+            .origin_full_fetches
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_integrity_failure(&self) {
+        self.transfer
+            .integrity_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn render_prometheus(&self, cas_conflicts: u64, quota_rejections: u64) -> String {
         let s = self.snapshot();
         let mut out = format!(

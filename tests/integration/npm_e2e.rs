@@ -394,14 +394,12 @@ async fn run_npm_dual_replica_suite(store: Arc<dyn ObjectStore>) {
     let cfg_a = make_npm_replica_config(origin.addr, spool_a.path(), port_a);
     let cfg_b = make_npm_replica_config(origin.addr, spool_b.path(), port_b);
 
-    let replica_a: RunningReplica =
-        spawn_replica(&cfg_a, Arc::clone(&store), clock.clone(), vec![])
-            .await
-            .unwrap();
-    let replica_b: RunningReplica =
-        spawn_replica(&cfg_b, Arc::clone(&store), clock.clone(), vec![])
-            .await
-            .unwrap();
+    let replica_a: RunningReplica = spawn_replica(cfg_a, Arc::clone(&store), clock.clone(), vec![])
+        .await
+        .unwrap();
+    let replica_b: RunningReplica = spawn_replica(cfg_b, store, clock.clone(), vec![])
+        .await
+        .unwrap();
 
     let reg_a = format!("http://{}/npm/default/", replica_a.data_plane_addr);
     let reg_b = format!("http://{}/npm/default/", replica_b.data_plane_addr);
@@ -591,14 +589,9 @@ impl NpmFixture {
         let spool = tempfile::tempdir().unwrap();
         let store = InMemoryObjectStore::new();
         let cfg = make_npm_replica_config(origin.addr, spool.path(), 0);
-        let replica = spawn_replica(
-            &cfg,
-            store.clone(),
-            Arc::new(MockClock::new(1_740_000_000)),
-            vec![],
-        )
-        .await
-        .unwrap();
+        let replica = spawn_replica(cfg, store.clone(), MockClock::new(1_740_000_000), vec![])
+            .await
+            .unwrap();
         let client =
             build_upstream_client(true, Duration::from_secs(5), Duration::from_secs(10)).unwrap();
         Self {
@@ -1091,9 +1084,9 @@ async fn redirected_packument_preserves_install_v1_representation() {
     let f = NpmFixture::start().await;
     let spool = tempfile::tempdir().unwrap();
     let second = spawn_replica(
-        &make_npm_replica_config(f.origin.addr, spool.path(), 0),
+        make_npm_replica_config(f.origin.addr, spool.path(), 0),
         f.store.clone(),
-        Arc::new(MockClock::new(1_740_000_000)),
+        MockClock::new(1_740_000_000),
         vec![],
     )
     .await

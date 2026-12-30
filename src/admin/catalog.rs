@@ -6,11 +6,11 @@ use super::{AdminState, refresh::ResourceRefreshResult};
 use crate::config::{ReleaseManifestMode, secrets::AdminScope};
 
 #[derive(Serialize)]
-pub(super) struct Route {
+pub(super) struct Route<'a> {
     ecosystem: &'static str,
-    id: String,
+    id: &'a str,
     endpoint: String,
-    upstream: String,
+    upstream: &'a str,
     revalidate_after_secs: u64,
     metadata_retention_ttl_secs: u64,
     artifact_retention_ttl_secs: Option<u64>,
@@ -62,18 +62,18 @@ refreshable! {
 }
 
 impl AdminState {
-    pub(super) fn catalog(&self, scope: &AdminScope) -> Vec<Route> {
+    pub(super) fn catalog(&self, scope: &AdminScope) -> Vec<Route<'_>> {
         let mut routes = Vec::new();
         let a = &self.replica;
         macro_rules! add {
             ($field:ident, $name:expr, $id:ident, $r:ident, $endpoint:expr, $upstream:ident, $ttl:expr, $details:tt) => {
-                for ($id, $r) in &self.config.routes.$field {
+                for ($id, $r) in a.$field().routes() {
                     let ecosystem = $name;
                     routes.push(Route {
                         ecosystem,
-                        id: $id.clone(),
+                        id: $id,
                         endpoint: $endpoint,
-                        upstream: $r.$upstream.clone(),
+                        upstream: &$r.$upstream,
                         revalidate_after_secs: $r.revalidate_after_secs,
                         metadata_retention_ttl_secs: $r.metadata_retention_ttl_secs,
                         artifact_retention_ttl_secs: $ttl,

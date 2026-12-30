@@ -104,7 +104,12 @@ See Google's [ownership and borrowing guidance](https://google.github.io/stylegu
 
 See Google's [function input and output guidance](https://google.github.io/styleguide/rustguide.html#function-inputs-and-outputs).
 
-## Public API, enums, and matching
+## Rust visibility, enums, and matching
+
+Omni ships as a binary. The Rust library is an implementation detail of
+the binary and its tests. Its API has no compatibility guarantee across
+releases. Change signatures and update all in-tree callers together.
+Skip compatibility wrappers and migration guides for Rust-only changes.
 
 - **Document every public item.** Include getters, struct fields and enum
   variants. Start rustdoc with a one-sentence summary.
@@ -114,23 +119,20 @@ See Google's [function input and output guidance](https://google.github.io/style
   the governing protocol section for wire behavior.
 - **Mark extensible public enums `#[non_exhaustive]`.** Keep a closed set
   exhaustive when every new variant should force a decision at each match.
-  Adding this attribute to an existing exhaustive API breaks callers.
 - **Spell out known variants.** Match closed enums exhaustively. When
   consuming a non-exhaustive enum from another crate, name known cases,
   including intentionally ignored ones. Reserve the required wildcard for
   future cases and give it safe behavior. Use `if let` or `let ... else`
   for a single case.
-- **Leave room to extend public configuration.** For programmatic APIs,
-  prefer private fields with a constructor and consuming setters, or
-  `#[non_exhaustive]` with a supported construction path. Review Rust struct
-  literals separately from TOML compatibility. A Serde default can preserve
-  old TOML while a new public field breaks callers constructing `Config`.
+- **Check the configuration operators deploy.** When changing `Config`,
+  test how the binary reads existing TOML files and applies defaults.
+  Update Rust struct literals directly. Document any required changes to
+  deployed configuration in the [runbook](../docs/PRODUCTION_RUNBOOK.md).
 - **Start private.** Widen to `pub(super)`, `pub(crate)` or `pub` only for
   an identified consumer. Keep unit-test hooks under `#[cfg(test)]` and
   integration fixtures in the test target. Isolate fuzz and benchmark
   hooks behind dedicated gates. Never expose constructors solely for
-  a harness. During 0.x, fix misleading APIs directly and
-  document the migration for callers.
+  a harness.
 - **Keep `lib.rs` thin.** Put declarations, crate attributes,
   compile-time guards, named re-exports and small type aliases there.
   Keep parsers, implementations and harnesses in their owning modules.

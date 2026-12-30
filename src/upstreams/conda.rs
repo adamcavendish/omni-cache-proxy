@@ -11,9 +11,8 @@
 //! - Strict `private-pass-through` for requests carrying `Authorization` or `Cookie`.
 //! - Read-only enforcement (`GET`/`HEAD` only).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
@@ -21,7 +20,7 @@ use http::header::HeaderName;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use serde::Deserialize;
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::RwLock;
 
 use super::Upstream;
 use crate::admin::refresh::{ResourceRefreshOutcome, ResourceRefreshResult};
@@ -30,6 +29,7 @@ use crate::cache::engine::{FillOutcome, LookupResult, OpenResult};
 use crate::cache::ledger::ObjectEnvelopeMeta;
 use crate::cache::spool::SpoolError;
 use crate::config::CondaRouteConfig;
+use crate::singleflight::{Flight, Flights};
 use crate::transport::TargetPolicy;
 use crate::upstreams::Ecosystem;
 use crate::upstreams::common::{
@@ -202,8 +202,6 @@ pub fn parse_conda_repodata(
     Ok(anchors)
 }
 
-type MetaFlightRx = watch::Receiver<Option<Result<MetaFetchOutcome, String>>>;
-
 #[derive(Debug, Clone)]
 struct MetaFetchOutcome {
     status: StatusCode,
@@ -215,23 +213,23 @@ struct MetaFetchOutcome {
     cache_status: &'static str,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ParsedRepodataCacheEntry {
     repodata_sha256: String,
-    anchors: Arc<HashMap<String, CondaPackageAnchor>>,
+    anchors: HashMap<String, CondaPackageAnchor>,
 }
 
 pub struct CondaAdapter {
-    routes: HashMap<String, CondaRouteConfig>,
-    in_flight_meta: Mutex<HashMap<String, MetaFlightRx>>,
+    routes: BTreeMap<String, CondaRouteConfig>,
+    in_flight_meta: Flights<String, Result<MetaFetchOutcome, String>>,
     parsed_repodata: RwLock<HashMap<String, ParsedRepodataCacheEntry>>,
 }
 
 impl CondaAdapter {
-    pub(crate) fn new(routes: HashMap<String, CondaRouteConfig>) -> Result<Self, String> {
+    pub(crate) fn new(routes: BTreeMap<String, CondaRouteConfig>) -> Result<Self, String> {
         Ok(Self {
             routes,
-            in_flight_meta: Mutex::new(HashMap::new()),
+            in_flight_meta: Flights::default(),
             parsed_repodata: RwLock::new(HashMap::new()),
         })
     }
@@ -241,7 +239,7 @@ upstream_routes!(CondaAdapter, CondaRouteConfig);
 
 impl Upstream<'_, CondaAdapter> {
     pub fn channel_base_url(&self, route_id: &str) -> String {
-        format!("{}/conda/{route_id}", self.ctx.public_base_url)
+        format!("{}/conda/{route_id}", self.public_base_url())
     }
 
     /// Main HTTP handler for `/conda/<route_id>/<remainder>`.
@@ -472,7 +470,7 @@ impl Upstream<'_, CondaAdapter> {
             "channeldata"
         };
         let key = conda_cache_key(route_id, surface_name, rel_path, representation);
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         let force_revalidate = client_headers
             .get(http::header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok())
@@ -552,28 +550,13 @@ impl Upstream<'_, CondaAdapter> {
         force_revalidate: bool,
     ) -> Result<MetaFetchOutcome, String> {
         let flight_key = format!("{route_id}:{rel_path}:{representation}");
-        let (tx, existing_rx) = {
-            let mut map = self.adapter.in_flight_meta.lock().await;
-            if let Some(rx) = map.get(&flight_key) {
-                (None, Some(rx.clone()))
-            } else {
-                let (tx, rx) = watch::channel(None);
-                map.insert(flight_key.clone(), rx);
-                (Some(tx), None)
+        let leader = match self.adapter.in_flight_meta.join(flight_key).await {
+            Flight::Leader(leader) => leader,
+            Flight::Follower(Some(result)) => return result,
+            Flight::Follower(None) => {
+                return Err("Conda metadata singleflight leader dropped".into());
             }
         };
-
-        if let Some(mut rx) = existing_rx {
-            loop {
-                if let Some(res) = rx.borrow().clone() {
-                    return res;
-                }
-                if rx.changed().await.is_err() {
-                    return Err("Conda metadata singleflight leader dropped".into());
-                }
-            }
-        }
-
         let result = self
             .fetch_metadata_leader(
                 route_id,
@@ -586,15 +569,7 @@ impl Upstream<'_, CondaAdapter> {
                 force_revalidate,
             )
             .await;
-
-        {
-            let mut map = self.adapter.in_flight_meta.lock().await;
-            map.remove(&flight_key);
-        }
-        if let Some(tx) = tx {
-            let _ = tx.send(Some(result.clone()));
-        }
-        result
+        leader.finish(result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -615,7 +590,7 @@ impl Upstream<'_, CondaAdapter> {
             "channeldata"
         };
         let key = conda_cache_key(route_id, surface_name, rel_path, representation);
-        let now = self.ctx.clock.now_secs();
+        let now = self.ctx.cache.clock().now_secs();
         let existing = match self.ctx.cache.lookup(&key).await {
             LookupResult::Hit(entry) => {
                 if !force_revalidate
@@ -673,7 +648,7 @@ impl Upstream<'_, CondaAdapter> {
             .send_following_redirects(route, &upstream_url, &policy, &req_headers)
             .await?;
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
 
         if status == StatusCode::NOT_MODIFIED
             && let Some(entry) = existing
@@ -707,18 +682,12 @@ impl Upstream<'_, CondaAdapter> {
             });
         }
 
-        let raw = resp
+        let raw = response_body
             .bytes()
             .await
             .map_err(|e| format!("failed reading Conda metadata body: {e}"))?;
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(raw.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(raw.len() as u64);
 
         if !status.is_success() {
             return Ok(MetaFetchOutcome {
@@ -740,21 +709,15 @@ impl Upstream<'_, CondaAdapter> {
                 route.max_repodata_decompressed_bytes,
                 route.max_repodata_entries,
             ) {
-                Ok(map) => Some(Arc::new(map)),
+                Ok(map) => Some(map),
                 Err(err) => {
-                    self.ctx
-                        .metrics
-                        .integrity_failures
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.ctx.metrics.record_integrity_failure();
                     return Err(format!("Conda repodata validation failed: {err}"));
                 }
             }
         } else {
             if serde_json::from_slice::<serde_json::Value>(&raw).is_err() {
-                self.ctx
-                    .metrics
-                    .integrity_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                self.ctx.metrics.record_integrity_failure();
                 return Err("Conda channeldata.json is not valid JSON".into());
             }
             None
@@ -894,12 +857,12 @@ impl Upstream<'_, CondaAdapter> {
             }
         }
 
-        let parsed = Arc::new(parse_conda_repodata(
+        let parsed = parse_conda_repodata(
             &outcome.body,
             is_zst,
             route.max_repodata_decompressed_bytes,
             route.max_repodata_entries,
-        )?);
+        )?;
         let anchor = parsed.get(filename).cloned();
         let mut guard = self.adapter.parsed_repodata.write().await;
         if guard.len() > 256 {
@@ -979,10 +942,7 @@ impl Upstream<'_, CondaAdapter> {
         };
 
         let Some(expected_sha256) = anchor.sha256 else {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return text_error(
                 StatusCode::BAD_GATEWAY,
                 &format!("Conda package `{filename}` lacks a valid SHA-256 anchor in repodata"),
@@ -1006,7 +966,7 @@ impl Upstream<'_, CondaAdapter> {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
+        let (resp_headers, response_body) = resp.into_parts();
         if !status.is_success() {
             return text_error(
                 status,
@@ -1025,7 +985,7 @@ impl Upstream<'_, CondaAdapter> {
             Err(
                 SpoolError::ObjectTooLarge { .. } | SpoolError::ConcurrentBudgetExhausted { .. },
             ) => {
-                let body = match resp.bytes().await {
+                let body = match response_body.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
                         return text_error(
@@ -1034,21 +994,12 @@ impl Upstream<'_, CondaAdapter> {
                         );
                     }
                 };
-                self.ctx
-                    .metrics
-                    .origin_full_fetches
-                    .fetch_add(1, Ordering::Relaxed);
-                self.ctx
-                    .metrics
-                    .origin_body_bytes
-                    .fetch_add(body.len() as u64, Ordering::Relaxed);
+                self.ctx.metrics.record_origin_fetch();
+                self.ctx.metrics.record_origin_bytes(body.len() as u64);
                 if sha256_hex(&body) != expected_sha256
                     || anchor.size.is_some_and(|sz| sz != body.len() as u64)
                 {
-                    self.ctx
-                        .metrics
-                        .integrity_failures
-                        .fetch_add(1, Ordering::Relaxed);
+                    self.ctx.metrics.record_integrity_failure();
                     return text_error(
                         StatusCode::BAD_GATEWAY,
                         "oversize Conda package failed repodata SHA-256/size verification",
@@ -1068,7 +1019,7 @@ impl Upstream<'_, CondaAdapter> {
             }
         };
 
-        let mut body_stream = resp.into_body();
+        let mut body_stream = response_body;
         let mut raw_bytes = Vec::new();
         while let Some(frame_res) = body_stream.frame().await {
             let frame = match frame_res {
@@ -1108,20 +1059,11 @@ impl Upstream<'_, CondaAdapter> {
         let actual_sha256 = staged.sha256_hex().to_owned();
         drop(staged);
 
-        self.ctx
-            .metrics
-            .origin_full_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(actual_len, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_fetch();
+        self.ctx.metrics.record_origin_bytes(actual_len);
 
         if actual_sha256 != expected_sha256 || anchor.size.is_some_and(|sz| sz != actual_len) {
-            self.ctx
-                .metrics
-                .integrity_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.ctx.metrics.record_integrity_failure();
             return text_error(
                 StatusCode::BAD_GATEWAY,
                 "Conda package failed repodata SHA-256/size verification",
@@ -1219,16 +1161,13 @@ impl Upstream<'_, CondaAdapter> {
             Err(msg) => return text_error(StatusCode::BAD_GATEWAY, &msg),
         };
         let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let body = resp.bytes().await.unwrap_or_default();
+        let (resp_headers, response_body) = resp.into_parts();
+        let body = response_body.bytes().await.unwrap_or_default();
         self.ctx
             .metrics
             .pass_through
             .fetch_add(1, Ordering::Relaxed);
-        self.ctx
-            .metrics
-            .origin_body_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
+        self.ctx.metrics.record_origin_bytes(body.len() as u64);
 
         let mut headers = HeaderMap::new();
         if let Some(ct) = resp_headers.get(http::header::CONTENT_TYPE) {
@@ -1249,13 +1188,13 @@ impl Upstream<'_, CondaAdapter> {
         }
     }
 
-    async fn send_following_redirects(
-        &self,
-        route: &CondaRouteConfig,
+    async fn send_following_redirects<'a>(
+        &'a self,
+        route: &'a CondaRouteConfig,
         initial_url: &str,
         policy: &TargetPolicy,
         extra_headers: &HeaderMap,
-    ) -> Result<crate::transport::UpstreamResponse, String> {
+    ) -> Result<crate::transport::UpstreamResponse<'a>, String> {
         send_get_following_redirects(
             self.client_for(route),
             initial_url,

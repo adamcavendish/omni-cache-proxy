@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -58,7 +57,7 @@ const MAX_RUNNING: usize = 16;
 
 struct StoredJob {
     key: Option<(usize, String)>,
-    request: RefreshRequest,
+    resources: Vec<String>,
     status: watch::Sender<RefreshJobRecord>,
 }
 
@@ -90,15 +89,20 @@ impl Admission {
 /// Jobs and idempotency keys are local to a replica. The principal is the index in its
 /// immutable token list, never a credential or a potentially duplicated display name.
 pub struct RefreshManager {
-    clock: Arc<dyn Clock>,
     next_id: AtomicU64,
     jobs: Mutex<VecDeque<StoredJob>>,
 }
 
+impl Default for RefreshManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RefreshManager {
-    pub fn new(clock: Arc<dyn Clock>) -> Self {
+    /// Create an empty job queue for a single replica.
+    pub fn new() -> Self {
         Self {
-            clock,
             next_id: AtomicU64::new(1),
             jobs: Mutex::default(),
         }
@@ -126,6 +130,7 @@ impl RefreshManager {
     /// even if the first HTTP caller has disconnected or completed before it subscribes.
     pub(super) async fn admit(
         &self,
+        clock: &dyn Clock,
         request: &RefreshRequest,
         key: Option<(usize, String)>,
     ) -> Result<Admission, AdmissionError> {
@@ -133,7 +138,11 @@ impl RefreshManager {
         if key.is_some()
             && let Some(job) = jobs.iter().find(|j| j.key == key)
         {
-            if job.request != *request {
+            let record = job.status.borrow();
+            if record.ecosystem != request.ecosystem
+                || record.route_id != request.route_id
+                || job.resources != request.resources
+            {
                 return Err(AdmissionError::Conflict);
             }
             return Ok(Admission {
@@ -163,13 +172,18 @@ impl RefreshManager {
             ecosystem: request.ecosystem.clone(),
             route_id: request.route_id.clone(),
             status: RefreshJobStatus::Running,
-            created_at_secs: self.clock.now_secs(),
+            created_at_secs: clock.now_secs(),
             completed_at_secs: None,
             results: Vec::new(),
         });
         jobs.push_back(StoredJob {
+            // Only a keyed replay needs to compare the submitted resource list.
+            resources: if key.is_some() {
+                request.resources.clone()
+            } else {
+                Vec::new()
+            },
             key,
-            request: request.clone(),
             status: sender.clone(),
         });
         Ok(Admission {
@@ -180,6 +194,7 @@ impl RefreshManager {
 
     pub(super) fn finish(
         &self,
+        clock: &dyn Clock,
         worker: watch::Sender<RefreshJobRecord>,
         results: Vec<ResourceRefreshResult>,
     ) {
@@ -195,7 +210,7 @@ impl RefreshManager {
             } else {
                 RefreshJobStatus::PartialFailed
             };
-            record.completed_at_secs = Some(self.clock.now_secs());
+            record.completed_at_secs = Some(clock.now_secs());
             record.results = results;
         });
     }
@@ -203,6 +218,8 @@ impl RefreshManager {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::future::join_all;
+
     use super::*;
     use crate::cache::clock::MockClock;
 
@@ -216,39 +233,39 @@ mod tests {
 
     #[tokio::test]
     async fn simultaneous_replays_share_one_worker_and_keep_completion() {
-        let manager = Arc::new(RefreshManager::new(Arc::new(MockClock::new(9))));
-        let mut calls = tokio::task::JoinSet::new();
-        for _ in 0..32 {
-            let m = manager.clone();
-            calls.spawn(async move { m.admit(&request(), Some((0, "k".into()))).await.unwrap() });
-        }
+        let manager = RefreshManager::new();
+        let clock = MockClock::new(9);
+        let req = request();
+        let calls = (0..32).map(|_| manager.admit(&clock, &req, Some((0, "k".into()))));
+        let admissions = join_all(calls).await;
+        clock.set(10);
         let mut workers = 0;
-        while let Some(call) = calls.join_next().await {
+        for call in admissions {
             let admission = call.unwrap();
             assert_eq!(admission.status.borrow().refresh_id, "ref-1");
             if let Some(worker) = admission.worker {
                 workers += 1;
-                manager.finish(worker, Vec::new());
+                manager.finish(&clock, worker, Vec::new());
             }
         }
         assert_eq!(workers, 1);
         let replay = manager
-            .admit(&request(), Some((0, "k".into())))
+            .admit(&clock, &request(), Some((0, "k".into())))
             .await
             .unwrap();
-        assert_eq!(
-            replay.observe(Some(Duration::ZERO)).await.status,
-            RefreshJobStatus::Completed
-        );
+        let record = replay.observe(Some(Duration::ZERO)).await;
+        assert_eq!(record.status, RefreshJobStatus::Completed);
+        assert_eq!(record.created_at_secs, 9);
+        assert_eq!(record.completed_at_secs, Some(10));
         let mut other = request();
         other.resources[0] = "express".into();
         assert!(matches!(
-            manager.admit(&other, Some((0, "k".into()))).await,
+            manager.admit(&clock, &other, Some((0, "k".into()))).await,
             Err(AdmissionError::Conflict)
         ));
         assert!(
             manager
-                .admit(&other, Some((1, "k".into())))
+                .admit(&clock, &other, Some((1, "k".into())))
                 .await
                 .unwrap()
                 .worker
@@ -258,11 +275,17 @@ mod tests {
 
     #[tokio::test]
     async fn evicts_only_finished_jobs_and_limits_active_workers() {
-        let m = RefreshManager::new(Arc::new(MockClock::new(1)));
-        let first = m.admit(&request(), None).await.unwrap();
+        let m = RefreshManager::new();
+        let clock = MockClock::new(9);
+        let first = m.admit(&clock, &request(), None).await.unwrap();
         for _ in 0..MAX_JOBS {
-            let worker = m.admit(&request(), None).await.unwrap().worker.unwrap();
-            m.finish(worker, vec![]);
+            let worker = m
+                .admit(&clock, &request(), None)
+                .await
+                .unwrap()
+                .worker
+                .unwrap();
+            m.finish(&clock, worker, vec![]);
         }
         assert_eq!(m.recent_jobs(usize::MAX).await.len(), MAX_JOBS);
         assert!(m.get_job("ref-1").await.is_some());
@@ -272,10 +295,10 @@ mod tests {
             RefreshJobStatus::Running
         );
         for _ in 1..MAX_RUNNING {
-            m.admit(&request(), None).await.unwrap();
+            m.admit(&clock, &request(), None).await.unwrap();
         }
         assert!(matches!(
-            m.admit(&request(), None).await,
+            m.admit(&clock, &request(), None).await,
             Err(AdmissionError::Busy)
         ));
     }

@@ -6,7 +6,7 @@ use http::header::HeaderName;
 use http::{HeaderValue, StatusCode};
 
 use omni_cache_proxy::cache::backend::{InMemoryObjectStore, ObjectStore};
-use omni_cache_proxy::cache::clock::{Clock, MockClock};
+use omni_cache_proxy::cache::clock::MockClock;
 use omni_cache_proxy::config::Config;
 use omni_cache_proxy::config::secrets::{AdminScope, AdminTokenEntry, SecretString};
 use omni_cache_proxy::server::spawn_replica;
@@ -22,6 +22,8 @@ async fn admin_api_enforces_auth_scopes_and_serves_catalog_and_metrics() {
     cfg.storage.cache_dir = spool.path().to_path_buf();
     // Example APT routes point to system keyring paths that may not exist in dev environments.
     cfg.routes.apt.clear();
+    cfg.public_base_url = "https://cache.example.org/base/".into();
+    let oci_ids: Vec<_> = cfg.routes.oci.keys().cloned().collect();
 
     let tokens = vec![
         AdminTokenEntry {
@@ -42,8 +44,8 @@ async fn admin_api_enforces_auth_scopes_and_serves_catalog_and_metrics() {
     ];
 
     let store: Arc<dyn ObjectStore> = InMemoryObjectStore::new();
-    let clock: Arc<dyn Clock> = Arc::new(MockClock::new(1_750_000_000));
-    let replica = spawn_replica(&cfg, store, clock, tokens).await.unwrap();
+    let clock = MockClock::new(1_750_000_000);
+    let replica = spawn_replica(cfg, store, clock, tokens).await.unwrap();
 
     let client = aioduct::TokioClient::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -148,6 +150,22 @@ async fn admin_api_enforces_auth_scopes_and_serves_catalog_and_metrics() {
     let overview: serde_json::Value =
         serde_json::from_slice(&bearer_ok.bytes().await.unwrap()).unwrap();
     let routes = overview["routes"].as_array().unwrap();
+    assert_eq!(
+        overview["public_base_url"],
+        "https://cache.example.org/base/"
+    );
+    let ids = replica.state.oci().route_ids().collect::<Vec<_>>();
+    assert_eq!(ids, oci_ids);
+    let catalog_ids: Vec<_> = routes
+        .iter()
+        .filter(|r| r["ecosystem"] == "oci")
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(catalog_ids, ids);
+    assert_eq!(
+        replica.state.pypi().simple_index_url("default"),
+        "https://cache.example.org/base/pypi/default/simple/"
+    );
     assert!(
         routes
             .iter()

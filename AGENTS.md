@@ -14,8 +14,10 @@ Never weaken a standard to match existing code.
 - For Rust, follow the [Rust coding standards](contributing/rust-coding-standards.md).
   Start with [one owner and borrows](contributing/rust-coding-standards.md#ownership-and-borrowing).
   Challenge every `Arc` in the design, including ones already present.
-  Check [public API compatibility](contributing/rust-coding-standards.md#public-api-enums-and-matching)
-  and the [safety proof](contributing/rust-coding-standards.md#unsafe-code) when applicable.
+  Omni ships as a binary. Check compatibility for the CLI, configuration,
+  client protocols, admin HTTP API and shared storage. The internal Rust
+  library has [no API stability guarantee](contributing/rust-coding-standards.md#rust-visibility-enums-and-matching).
+  Check the [safety proof](contributing/rust-coding-standards.md#unsafe-code) when applicable.
   For React, TypeScript or CSS, follow the [console standards](contributing/console-coding-standards.md).
 - For changes to routing, cache decisions, streaming, publication or permissions,
   check the matching [defensive patterns](.agents/defensive-patterns.md).

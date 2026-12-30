@@ -109,13 +109,3 @@ When upgrading from the older per-ecosystem console, reload the browser
 after replacing the binary. The 20 page endpoints were replaced by the
 overview and inventory APIs. The overview response shape changed. Client
 URLs on the data listener are unchanged.
-
-Rust callers borrow handlers from `RunningReplica.state`. For example,
-bind `let npm = replica.state.npm();` before starting concurrent requests.
-Use `replica.state.cache()` and `replica.state.metrics()` to inspect the
-same replica. Adapter constructors are internal. Each replica owns the
-protocol state, routing rules and connection pools used by both requests
-and manual refreshes. `RefreshManager::new` returns the manager by value.
-
-Rust struct literals need `proxies` and `transport` on `Config` (both default
-to empty settings) and `proxy: None` on each route to preserve the defaults.

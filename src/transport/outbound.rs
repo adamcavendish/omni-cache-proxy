@@ -1,5 +1,6 @@
 //! Select an egress path only after the adapter approved this hop.
 //! A proxy is a trusted first hop, never an extension of the origin allowlist.
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
@@ -9,6 +10,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use aioduct::response::ResponseBodySend;
 use aioduct::runtime::Resolve;
 use aioduct::{ProxyConfig, TokioClient};
 use bytes::Bytes;
@@ -18,22 +20,27 @@ use http_body_util::BodyExt;
 
 use super::{ApprovedTarget, TransportError, build_client, ssrf::SsrfGuardedResolver};
 use crate::config::{Config, ProxyRules, secrets::load_secret_env_or_file};
-use crate::metrics::ProxyMetrics;
+use crate::metrics::{ProxyMetrics, TransferCounters};
 
-fn record_failure(metrics: &ProxyMetrics, timeout: bool) {
+fn record_failure(metrics: &TransferCounters, timeout: bool) {
     metrics.outbound_proxy_errors.fetch_add(1, Relaxed);
     if timeout {
         metrics.outbound_proxy_timeouts.fetch_add(1, Relaxed);
     }
 }
 
-/// A streaming body can outlive its handler. Keep only its counters alive.
-struct ProxyBody {
-    inner: aioduct::body::RequestBodySend,
-    metrics: Arc<ProxyMetrics>,
+// Ordinary handlers borrow the counters. Only a detached download keeps them
+// after returning its response, and it counts origin bytes as frames arrive.
+pub(crate) struct MeteredBody<M> {
+    inner: ResponseBodySend,
+    pub(crate) metrics: M,
+    proxied: bool,
+    count_origin_bytes: bool,
 }
 
-impl Body for ProxyBody {
+pub(crate) type DownloadBody = MeteredBody<Arc<TransferCounters>>;
+
+impl<M: Borrow<TransferCounters> + Unpin> Body for MeteredBody<M> {
     type Data = Bytes;
     type Error = aioduct::Error;
 
@@ -42,15 +49,20 @@ impl Body for ProxyBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let frame = Pin::new(&mut self.inner).poll_frame(cx);
+        let metrics = self.metrics.borrow();
         match &frame {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(chunk) = frame.data_ref() {
-                    self.metrics
-                        .outbound_proxy_body_bytes
-                        .fetch_add(chunk.len() as u64, Relaxed);
+                    let count = chunk.len() as u64;
+                    if self.proxied {
+                        metrics.outbound_proxy_body_bytes.fetch_add(count, Relaxed);
+                    }
+                    if self.count_origin_bytes {
+                        metrics.origin_body_bytes.fetch_add(count, Relaxed);
+                    }
                 }
             }
-            Poll::Ready(Some(Err(e))) => record_failure(&self.metrics, e.is_timeout()),
+            Poll::Ready(Some(Err(e))) if self.proxied => record_failure(metrics, e.is_timeout()),
             _ => {}
         }
         frame
@@ -67,36 +79,55 @@ impl Body for ProxyBody {
 
 /// Count actual data frames on both buffered and streaming reads. A declared
 /// Content-Length can be missing, incorrect or refer to a HEAD representation.
-pub struct UpstreamResponse {
+pub struct UpstreamResponse<'a> {
     response: aioduct::Response,
-    metrics: Option<Arc<ProxyMetrics>>,
+    metrics: &'a ProxyMetrics,
+    proxied: bool,
 }
 
-impl std::ops::Deref for UpstreamResponse {
+impl std::ops::Deref for UpstreamResponse<'_> {
     type Target = aioduct::Response;
     fn deref(&self) -> &Self::Target {
         &self.response
     }
 }
 
-impl UpstreamResponse {
-    pub(crate) fn into_body(self) -> aioduct::body::RequestBodySend {
-        let body = self.response.into_body();
-        let Some(metrics) = self.metrics else {
-            return body;
+impl MeteredBody<&TransferCounters> {
+    pub(crate) async fn bytes(self) -> Result<Bytes, aioduct::Error> {
+        Ok(self.collect().await?.to_bytes())
+    }
+}
+
+impl<'a> UpstreamResponse<'a> {
+    pub(crate) fn into_parts(self) -> (HeaderMap, MeteredBody<&'a TransferCounters>) {
+        let (parts, inner) = self.response.into_http_response().into_parts();
+        let body = MeteredBody {
+            inner,
+            metrics: self.metrics.transfer.as_ref(),
+            proxied: self.proxied,
+            count_origin_bytes: false,
         };
-        ProxyBody {
-            inner: body,
-            metrics,
+        (parts.headers, body)
+    }
+
+    pub(crate) fn into_body(self) -> MeteredBody<&'a TransferCounters> {
+        self.into_parts().1
+    }
+
+    pub(crate) fn into_download(self) -> DownloadBody {
+        MeteredBody {
+            inner: self.response.into_http_response().into_body(),
+            metrics: self.metrics.transfer.clone(),
+            proxied: self.proxied,
+            count_origin_bytes: true,
         }
-        .boxed_unsync()
     }
 
     pub(crate) async fn bytes(self) -> Result<Bytes, aioduct::Error> {
-        if self.metrics.is_none() {
+        if !self.proxied {
             return self.response.bytes().await;
         }
-        Ok(self.into_body().collect().await?.to_bytes())
+        self.into_body().bytes().await
     }
 }
 
@@ -223,7 +254,7 @@ impl Outbound {
         timeout: ReadTimeout,
         choice: Option<&'a str>,
         private: bool,
-        metrics: &'a Arc<ProxyMetrics>,
+        metrics: &'a ProxyMetrics,
     ) -> RouteClient<'a> {
         let clients = match timeout {
             ReadTimeout::Short => &self.short,
@@ -271,12 +302,12 @@ fn build_pool(proxies: &BTreeMap<String, Proxy>, read_secs: u64) -> Result<Pool,
 pub struct RouteClient<'a> {
     clients: &'a Pool,
     rules: &'a ProxyRules,
-    metrics: &'a Arc<ProxyMetrics>,
+    metrics: &'a ProxyMetrics,
     choice: Option<&'a str>,
     private: bool,
 }
 
-impl RouteClient<'_> {
+impl<'a> RouteClient<'a> {
     pub(crate) fn uses_proxy(self, url: &url::Url) -> bool {
         self.rules.select(self.choice, url) != "direct"
     }
@@ -287,7 +318,7 @@ impl RouteClient<'_> {
         method: Method,
         mut headers: HeaderMap,
         body: Option<Bytes>,
-    ) -> Result<UpstreamResponse, TransportError> {
+    ) -> Result<UpstreamResponse<'a>, TransportError> {
         let name = self.rules.select(self.choice, &target.url);
         let pair = self.clients.get(name).ok_or(TransportError::MissingProxy)?;
         let client = if self.private {
@@ -307,13 +338,14 @@ impl RouteClient<'_> {
         if name == "direct" {
             return Ok(UpstreamResponse {
                 response: request.send().await?,
-                metrics: None,
+                metrics: self.metrics,
+                proxied: false,
             });
         }
         let metrics = self.metrics;
         metrics.outbound_proxy_requests.fetch_add(1, Relaxed);
         let response = request.send().await.map_err(|e| {
-            record_failure(metrics, e.is_timeout());
+            record_failure(&metrics.transfer, e.is_timeout());
             // Do not expose the URL, proxy response or credentials to the caller.
             if e.is_timeout() {
                 TransportError::ProxyTimeout
@@ -323,7 +355,8 @@ impl RouteClient<'_> {
         })?;
         Ok(UpstreamResponse {
             response,
-            metrics: Some(metrics.clone()),
+            metrics,
+            proxied: true,
         })
     }
 }
