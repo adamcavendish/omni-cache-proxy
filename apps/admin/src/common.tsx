@@ -38,7 +38,17 @@ export function Modal({
   );
 }
 
-export function Code({ code, title, file }: { code: string; title: string; file?: string }) {
+export function Code({
+  code,
+  title,
+  file,
+  address,
+}: {
+  code: string;
+  title: string;
+  file?: string;
+  address?: boolean;
+}) {
   const t = useText();
   const [copied, set] = useState<{ code: string; status: string }>();
   const result = copied?.code === code ? copied.status : "";
@@ -60,7 +70,7 @@ export function Code({ code, title, file }: { code: string; title: string; file?
     }
   }
   return (
-    <div className="code">
+    <div className={address ? "code address" : "code"}>
       <div className="spread">
         <span>{title}</span>
         <div className="row">
@@ -75,7 +85,7 @@ export function Code({ code, title, file }: { code: string; title: string; file?
               <Download />
             </a>
           )}
-          <button onClick={() => void copy()}>
+          <button aria-label={t("Copy ", "复制") + title} onClick={() => void copy()}>
             {result === "ok" ? <Check /> : <Copy />}
             <span aria-live="polite">
               {result === "ok" ? t("Copied", "已复制") : t("Copy", "复制")}

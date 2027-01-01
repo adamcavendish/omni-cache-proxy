@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,18 +12,58 @@ use omni_cache_proxy::config::Config;
 use omni_cache_proxy::config::secrets::{AdminScope, AdminTokenEntry, SecretString};
 use omni_cache_proxy::server::spawn_replica;
 
-#[tokio::test]
-async fn admin_api_enforces_auth_scopes_and_serves_catalog_and_metrics() {
-    let spool = tempfile::tempdir().unwrap();
+fn admin_config(spool: &Path) -> Config {
     let mut cfg = Config::from_toml_str(include_str!("../../config.example.toml")).unwrap();
     cfg.listeners.data_plane.bind = "127.0.0.1:0".parse().unwrap();
     cfg.listeners.apt_forward.enabled = false;
     cfg.listeners.apt_forward.bind = None;
     cfg.listeners.admin.bind = "127.0.0.1:0".parse().unwrap();
-    cfg.storage.cache_dir = spool.path().to_path_buf();
+    cfg.storage.cache_dir = spool.to_path_buf();
     // Example APT routes point to system keyring paths that may not exist in dev environments.
     cfg.routes.apt.clear();
     cfg.public_base_url = "https://cache.example.org/base/".into();
+    cfg
+}
+
+#[tokio::test]
+async fn anonymous_browsing_works_without_configured_tokens_and_grants_no_writes() {
+    let spool = tempfile::tempdir().unwrap();
+    let replica = spawn_replica(
+        admin_config(spool.path()),
+        InMemoryObjectStore::new(),
+        MockClock::new(1_750_000_000),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let client = aioduct::TokioClient::builder().build().unwrap();
+    let base = format!("http://{}/admin/api", replica.admin_addr);
+    for path in ["overview", "cache"] {
+        let response = client
+            .get(&format!("{base}/{path}"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
+    for path in ["refresh", "gc"] {
+        let response = client
+            .post(&format!("{base}/{path}"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    replica.abort();
+}
+
+#[tokio::test]
+async fn admin_api_enforces_auth_scopes_and_serves_catalog_and_metrics() {
+    let spool = tempfile::tempdir().unwrap();
+    let cfg = admin_config(spool.path());
     let oci_ids: Vec<_> = cfg.routes.oci.keys().cloned().collect();
 
     let tokens = vec![
@@ -112,14 +153,39 @@ async fn admin_api_enforces_auth_scopes_and_serves_catalog_and_metrics() {
         );
     }
 
-    // 2. Missing or wrong token rejected 401.
+    // 2. Only absent credentials grant anonymous reads. Invalid credentials stay rejected.
     let unauth = client
         .get(&format!("{admin_base}/admin/api/overview"))
         .unwrap()
         .send()
         .await
         .unwrap();
-    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth.status(), StatusCode::OK);
+    assert_eq!(unauth.headers()["cache-control"], "no-store");
+    let guest: serde_json::Value = serde_json::from_slice(&unauth.bytes().await.unwrap()).unwrap();
+    assert_eq!(guest["can_gc"], false);
+    assert_eq!(guest["jobs"], serde_json::json!([]));
+    assert!(
+        guest["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["can_refresh"] == false)
+    );
+    assert_eq!(
+        guest["routes"][0]["endpoint"],
+        "sparse+https://cache.example.org/base/cargo/default/index/"
+    );
+    for value in ["", "Bearer ", "Bearer unknown"] {
+        let response = client
+            .get(&format!("{admin_base}/admin/api/overview"))
+            .unwrap()
+            .header(http::header::AUTHORIZATION, HeaderValue::from_static(value))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
 
     let bad_tok = client
         .get(&format!("{admin_base}/admin/api/cache"))
@@ -149,6 +215,8 @@ async fn admin_api_enforces_auth_scopes_and_serves_catalog_and_metrics() {
     assert_eq!(bearer_ok.headers()["cache-control"], "no-store");
     let overview: serde_json::Value =
         serde_json::from_slice(&bearer_ok.bytes().await.unwrap()).unwrap();
+    assert_eq!(guest["routes"], overview["routes"]);
+    assert_eq!(guest["public_base_url"], overview["public_base_url"]);
     let routes = overview["routes"].as_array().unwrap();
     assert_eq!(
         overview["public_base_url"],
@@ -232,17 +300,30 @@ async fn admin_api_enforces_auth_scopes_and_serves_catalog_and_metrics() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(get("oci").await.unwrap().status(), StatusCode::NOT_FOUND);
-    for path in ["cache", "cache/0/1/versions", "refresh/ref-1"] {
-        assert_eq!(
-            client
-                .get(&format!("{admin_base}/admin/api/{path}"))
-                .unwrap()
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
+    for (path, expected) in [
+        ("cache", StatusCode::OK),
+        ("cache/0/1/versions", StatusCode::NOT_FOUND),
+        ("refresh/ref-1", StatusCode::UNAUTHORIZED),
+    ] {
+        let response = client
+            .get(&format!("{admin_base}/admin/api/{path}"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
+
+    // Admission must reject unauthenticated writes before parsing their bodies.
+    for path in ["refresh", "gc"] {
+        let response = client
+            .post(&format!("{admin_base}/admin/api/{path}"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     // 5. Refresh scope & validation enforcement.

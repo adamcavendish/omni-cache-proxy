@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
     extract::{Request, State},
     http::StatusCode,
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::Response,
 };
 
 use super::{AdminState, error};
@@ -20,43 +19,37 @@ impl AdminScope {
     }
 }
 
+pub(super) async fn require_token(request: Request, next: Next) -> Response {
+    if request.extensions().get::<Principal>().is_none() {
+        return error(StatusCode::UNAUTHORIZED, "missing admin credentials");
+    }
+    next.run(request).await
+}
+
 pub(super) async fn authenticate(
     State(state): State<Arc<AdminState>>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    // Only absence is anonymous. Never downgrade a rejected token to a guest.
     let headers = request.headers();
-    if state.tokens.is_empty() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "no admin tokens configured" })),
-        )
-            .into_response();
-    }
-
-    let raw_token = headers
+    if let Some(header) = headers
         .get(state.auth_header.as_str())
         .or_else(|| headers.get(http::header::AUTHORIZATION))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .map(|s| s.strip_prefix("Bearer ").unwrap_or(s).trim());
-
-    let Some(presented) = raw_token.filter(|t| !t.is_empty()) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "missing admin credentials" })),
-        )
-            .into_response();
-    };
-
-    let Some(principal) = state
-        .tokens
-        .iter()
-        .position(|entry| constant_time_eq(entry.secret.expose().as_bytes(), presented.as_bytes()))
-    else {
-        return error(StatusCode::UNAUTHORIZED, "invalid admin credentials");
-    };
-    request.extensions_mut().insert(Principal(principal));
+    {
+        let Ok(value) = header.to_str() else {
+            return error(StatusCode::UNAUTHORIZED, "invalid admin credentials");
+        };
+        let value = value.trim();
+        let presented = value.strip_prefix("Bearer ").unwrap_or(value).trim();
+        let Some(index) = state.tokens.iter().position(|entry| {
+            !presented.is_empty()
+                && constant_time_eq(entry.secret.expose().as_bytes(), presented.as_bytes())
+        }) else {
+            return error(StatusCode::UNAUTHORIZED, "invalid admin credentials");
+        };
+        request.extensions_mut().insert(Principal(index));
+    }
     let mut response = next.run(request).await;
     response.headers_mut().insert(
         http::header::CACHE_CONTROL,

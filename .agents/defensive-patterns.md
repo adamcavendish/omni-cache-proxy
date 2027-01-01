@@ -150,8 +150,9 @@ conflict. Perform external I/O outside the retried mutation.
 
 ## Admin access and observability
 
-Keep protected routes inside the [authenticated API router](../src/admin/mod.rs).
-A valid token can read all routes. Enforce write scopes in [operations](../src/admin/operations.rs)
+Limit anonymous reads on the private admin listener to overview, inventory
+and versions. Keep job history and writes inside the [authenticated router](../src/admin/mod.rs).
+Reject invalid credentials even on read endpoints. Enforce write scopes in [operations](../src/admin/operations.rs)
 even if a caller bypasses the UI. Test denied actions for zero side effects.
 Keep refresh IDs, idempotency and counters local to the accepting replica.
 

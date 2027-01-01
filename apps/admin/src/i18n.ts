@@ -15,7 +15,7 @@ export function timestamp(seconds: number, t: Text) {
 }
 export function relative(seconds: number, now: number, t: Text) {
   const delta = seconds - now;
-  const format = new Intl.RelativeTimeFormat(t("en", "zh"), { numeric: "auto" });
+  const format = new Intl.RelativeTimeFormat(t("en", "zh"), { numeric: "auto", style: "narrow" });
   for (const [unit, size] of [
     ["day", 86400],
     ["hour", 3600],

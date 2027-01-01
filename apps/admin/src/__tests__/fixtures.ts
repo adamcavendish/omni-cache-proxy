@@ -1,4 +1,4 @@
-import { ecosystems, type Ecosystem, type Route, type Summary, type Item } from "./model";
+import { ecosystems, type Ecosystem, type Route, type Summary, type Item } from "../model";
 
 const base = "https://cache.example.org";
 const now = Math.floor(Date.now() / 1000);
@@ -72,7 +72,7 @@ const rows: [Ecosystem, string, string, number][] = [
   ["crates_io", "crate_archive", "tokio/1.48.0", 865830],
   ["helm", "chart", "charts/cert-manager-v1.16.0.tgz", 75402],
 ];
-const items = rows.map(([ecosystem, surface, resource, size], i): Item => {
+export const items = rows.map(([ecosystem, surface, resource, size], i): Item => {
   const published_at =
     now - [27, 140, 320, 660, 1440, 2340, 4200, 5400, 7400, 9000, 12500, 57000][i];
   const versions_available = [5, 6, 9].includes(i);
@@ -87,30 +87,6 @@ const items = rows.map(([ecosystem, surface, resource, size], i): Item => {
     versions_available,
   };
 });
-export function exampleVersions(id: number) {
-  return id === 125
-    ? ["1.0.226", "1.0.227", "1.0.228"]
-    : id === 124
-      ? ["19.1.0", "19.2.0"]
-      : ["2.32.4", "2.32.5"];
-}
-export function examplePage(params: URLSearchParams) {
-  return {
-    items: items.filter(
-      ({ label }) =>
-        label &&
-        (!params.get("ecosystem") || params.get("ecosystem") === label.ecosystem) &&
-        (!params.get("route") || params.get("route") === label.route_id) &&
-        Object.values(label)
-          .join(" ")
-          .toLowerCase()
-          .includes((params.get("q") ?? "").toLowerCase()),
-    ),
-    sampled_at_secs: now,
-    unreadable_shards: 0,
-    next: null,
-  };
-}
 export const sample: Summary = {
   public_base_url: base,
   storage_epoch: 1,

@@ -7,6 +7,7 @@ export interface Field {
   key: string;
   label: string;
   initial: string;
+  placeholder?: string;
   valid?: RegExp;
 }
 export type Recipe = {
@@ -16,7 +17,7 @@ export type Recipe = {
   fields: Field[];
   generate: (
     values: Record<string, string>,
-  ) => { code: string; verify: string; shortcut?: string } | null;
+  ) => { code: string; verify: string; url?: string; shortcut?: string } | null;
 };
 
 const namePattern = /^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/;
@@ -26,17 +27,19 @@ export function validFields(fields: Field[], values: Record<string, string>) {
 }
 
 export function recipes(r: Route, data: Summary, t: Text, query = ""): Recipe[] {
-  const selected = packageRecipe(r, new URLSearchParams(query), t);
-  const options = defaults(r, data, t);
-  return selected ? [selected, ...options] : options;
+  const params = new URLSearchParams(query);
+  const selected = packageRecipe(r, params, t);
+  const options = defaults(r, data, t, params);
+  if (!selected) return options;
+  return params.has("pkg") ? [selected, ...options] : [...options, selected];
 }
 
-function defaults(r: Route, data: Summary, t: Text): Recipe[] {
+function defaults(r: Route, data: Summary, t: Text, params: URLSearchParams): Recipe[] {
   const url = r.endpoint;
   const id = "omni-" + r.id;
-  const pkg = (initial: string, valid = namePattern) => ({
+  const verificationPackage = (initial: string, valid = namePattern) => ({
     key: "pkg",
-    label: t("Package", "包名"),
+    label: t("Package to verify", "验证用包名"),
     initial,
     valid,
   });
@@ -81,7 +84,7 @@ function defaults(r: Route, data: Summary, t: Text): Recipe[] {
             "Merge into your pip configuration. This applies to future installs.",
             "合并到 pip 配置文件中，后续安装会使用此源。",
           ),
-          [pkg("six")],
+          [verificationPackage("six")],
           (v) => ({
             code: `[global]\nindex-url = ${url}`,
             verify: `python -m pip index versions '${v.pkg}' --no-cache-dir -v`,
@@ -98,7 +101,7 @@ function defaults(r: Route, data: Summary, t: Text): Recipe[] {
             "Set the project registry. Keep authentication in the client credential store.",
             "在项目中设置注册表。认证信息请保留在客户端凭证存储中。",
           ),
-          [pkg("react", /^(?:@[\w.-]+\/)?[a-z0-9][\w.-]*$/i)],
+          [verificationPackage("react", /^(?:@[\w.-]+\/)?[a-z0-9][\w.-]*$/i)],
           (v) => ({
             code: "registry=" + url,
             verify: `npm view '${v.pkg}' version --registry '${url}'`,
@@ -175,6 +178,7 @@ function defaults(r: Route, data: Summary, t: Text): Recipe[] {
             (v) =>
               Number(v.host.split(":").at(-1)) > 0 && Number(v.host.split(":").at(-1)) <= 65535
                 ? {
+                    url: `http://${v.host}/`,
                     code: `Acquire::http::Proxy "http://${v.host}/";\nAcquire::https::Proxy "http://${v.host}/";`,
                     verify: "sudo apt-get update --error-on=any",
                   }
@@ -190,14 +194,15 @@ function defaults(r: Route, data: Summary, t: Text): Recipe[] {
         basic(
           "Git / LFS · Raw · API · Releases",
           t(
-            "Paste a public repository, archive, release asset, raw file or API URL. Install Git LFS before cloning LFS repositories. For private access use your Git credential helper or send Authorization to the API via your client. Authenticated requests bypass shared storage.",
-            "粘贴公开仓库、源码归档、发行附件、原始文件或 API 地址。克隆 LFS 仓库前先安装 Git LFS。访问私有资源时，使用 Git 凭证助手，或由客户端向 API 发送 Authorization 头。带认证的请求仅转发。",
+            "Paste a repository, archive, release asset, raw file or API URL. Use Git LFS for LFS files. Keep private credentials in your client. Authenticated requests bypass shared storage.",
+            "粘贴仓库、源码归档、发行附件、原始文件或 API 地址。LFS 文件需安装 Git LFS。请在客户端配置私有凭证，带认证的请求仅转发。",
           ),
           [
             {
               key: "url",
               label: t("Public GitHub URL", "GitHub 公开地址"),
-              initial: "https://github.com/octocat/Hello-World",
+              initial: "",
+              placeholder: "https://github.com/owner/repo",
               valid: /^https:\/\/.+/,
             },
           ],
@@ -219,6 +224,7 @@ function defaults(r: Route, data: Summary, t: Text): Recipe[] {
             ),
             [],
             () => ({
+              url: url + "prefix/",
               code: `export ASCEND_GITHUB_MIRROR_URLS='${url}prefix/'`,
               verify: check(
                 `${url}prefix/https://github.com/octocat/Hello-World/archive/refs/heads/master.tar.gz`,
@@ -297,8 +303,9 @@ function defaults(r: Route, data: Summary, t: Text): Recipe[] {
             "Enter the read-only repository path relative to the mirror. Push is disabled.",
             "填写相对于镜像的只读仓库路径，不支持推送。",
           ),
-          [path("linux.git")],
+          [{ ...path(params.get("repo") ?? ""), placeholder: "owner/repo.git" }],
           (v) => ({
+            url: url + v.path,
             code: `git clone --depth=1 '${url}${v.path}'`,
             verify: `git ls-remote '${url}${v.path}' HEAD`,
           }),
@@ -386,7 +393,7 @@ function defaults(r: Route, data: Summary, t: Text): Recipe[] {
         basic(
           "Bundler",
           t("Configure the mirror for this project only.", "只在当前项目中配置镜像。"),
-          [pkg("rack")],
+          [verificationPackage("rack")],
           (v) => ({
             code: `bundle config set --local mirror.https://rubygems.org '${url}'`,
             verify: `gem fetch --clear-sources --source '${url}' '${v.pkg}'`,
@@ -429,7 +436,7 @@ function defaults(r: Route, data: Summary, t: Text): Recipe[] {
             "Set the repository for R and check package availability.",
             "设置 R 仓库并查询包信息。",
           ),
-          [pkg("ggplot2")],
+          [verificationPackage("ggplot2")],
           (v) => ({
             code: `options(repos = c(CRAN = "${url}"))`,
             verify: `available.packages()["${v.pkg}", "Version"]`,
@@ -459,7 +466,7 @@ function defaults(r: Route, data: Summary, t: Text): Recipe[] {
             "Register this repository, then search its chart index.",
             "注册此仓库并查询 Chart 索引。",
           ),
-          [pkg("cert-manager")],
+          [verificationPackage("cert-manager")],
           (v) => ({
             code: `helm repo add '${id}' '${url}'`,
             verify: `helm search repo '${id}/${v.pkg}'`,

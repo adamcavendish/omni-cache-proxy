@@ -58,10 +58,12 @@ export function Details({
             </span>
           </div>
         </div>
-        <p className="path">
-          {l?.resource ||
-            t("No public name is recorded for this object.", "此对象未记录可公开显示的名称。")}
-        </p>
+        {(!l?.resource || l.resource !== name) && (
+          <p className="path">
+            {l?.resource ||
+              t("No public name is recorded for this object.", "此对象未记录可公开显示的名称。")}
+          </p>
+        )}
         <dl>
           <Fact label={t("Route", "路由")} value={l?.route_id ?? "—"} />
           <Fact
@@ -88,11 +90,6 @@ export function Details({
                 "最多显示 500 个索引版本，归档文件可能尚未缓存。",
               )}
             </p>
-            {route && name && !!versions?.length && (
-              <p>
-                {t("Choose a version to configure your client.", "选择版本即可生成客户端配置。")}
-              </p>
-            )}
             {error !== undefined ? (
               <p role="alert">{message(error, t)}</p>
             ) : !versions ? (

@@ -7,14 +7,23 @@ Keep this listener private and use TLS for remote access.
 
 ## Access
 
-**Preview** uses sample data and makes no admin API calls. Select **Connect**
-to inspect a deployment. The console stores a successful token in this tab's
-session storage. **Disconnect** clears it. Switch between English and 简体中文
-without losing work.
+Anyone who can reach the private admin listener can read the current
+overview, cache inventory and index versions. This includes package names,
+client URLs, route policies, storage usage and replica counters. Anonymous
+requests omit credentials. The overview returns an empty `jobs` array,
+`can_gc: false` and `can_refresh: false` on every route.
 
-All requests under `/admin/api` require the configured admin header
-(`OCP-Authorization` by default) or `Authorization: Bearer <token>`.
-**Every valid admin token can read all routes, inventory and job history.**
+Select **Sign in** to view refresh history or perform maintenance. The
+console stores a validated admin token in this tab's session storage.
+**Sign out** clears the token and reloads the live read-only view.
+The theme selector follows the system by default. Language and theme
+preferences persist independently of the session.
+
+Use the configured header (`OCP-Authorization` by default) or
+`Authorization: Bearer <token>`. Invalid credentials return 401 even
+on read endpoints. Refresh history and writes require a valid admin
+token. Missing credentials return 401 on those paths. Insufficient
+write scope returns 403. Any valid token can inspect all job results.
 Scopes limit writes. Give CI access to the required route, for example
 `crates_io:default`. Collection requires `gc:*` or `*` and applies to every
 shard. See the [runbook](PRODUCTION_RUNBOOK.md) for secret mounts and scopes.
@@ -25,11 +34,11 @@ The following paths are relative to `/admin/api`.
 
 | Request | Result |
 | --- | --- |
-| `GET /overview` | Client endpoints and policies in `routes[]`, permissions (`can_refresh` and `can_gc`), storage, counters, per-ecosystem `surfaces` and 50 recent jobs. |
+| `GET /overview` | Client endpoints and policies in `routes[]`, permissions (`can_refresh` and `can_gc`), storage, counters, per-ecosystem `surfaces` and up to 50 recent jobs for signed-in readers. |
 | `GET /cache` | Up to 50 live objects per page. Filter by `ecosystem`, `route` or `q` (ASCII case-insensitive substring, up to 256 bytes). Pass `next` as the next `cursor`. Reset it when filtering. |
 | `GET /cache/{shard}/{generation}/versions` | Up to 500 distinct versions from a supported public index up to 2 MiB. Missing or expired generations return 404. Storage or integrity failures return 503. |
 | `POST /refresh` | Refresh 1–256 resources on one route. GitHub performs live validation and has no manual refresh. |
-| `GET /refresh/{id}` | Status and per-resource results on the replica that accepted the job. Use the returned `refresh_id`. |
+| `GET /refresh/{id}` | Authenticated status and per-resource results on the replica that accepted the job. Use the returned `refresh_id`. |
 | `POST /gc` | Retire expired entries and collect eligible objects. Check `failed_shards` even on HTTP 200. |
 
 ## Partial failures
@@ -49,11 +58,13 @@ storage response bodies.
 
 ## Inspect a shared entry
 
-Set `OCP_ADMIN_READ_TOKEN` in your shell to a read token. To inspect the
-[quickstart](../README.md#quickstart) from replica B, run
+With a source build, inspect the [quickstart](../README.md#quickstart) from
+replica B without a token. If you use the published 0.1.3 image, set
+`OCP_ADMIN_READ_TOKEN` to the Compose read token and add
+`-H "OCP-Authorization: $OCP_ADMIN_READ_TOKEN"` to the command.
 
 ```sh
-curl -fsS -H "OCP-Authorization: $OCP_ADMIN_READ_TOKEN" \
+curl -fsS \
   'http://127.0.0.1:9092/admin/api/cache?ecosystem=crates_io&route=default&q=serde'
 ```
 

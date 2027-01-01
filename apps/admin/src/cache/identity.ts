@@ -15,6 +15,7 @@ export function identity({ label }: Item): [string, string] {
   const { ecosystem: eco, resource: path, surface } = label;
   const parts = path.split("/"),
     file = parts.at(-1)!;
+  if (eco === "git") return [path, ""];
   if (eco === "crates_io" && surface === "crate_archive") return [parts[0], parts[1] ?? ""];
   if (eco === "npm" && surface === "packument_raw") return [path, ""];
   if (eco === "nuget" && surface === "flat_versions") return [parts[0], ""];

@@ -4,17 +4,27 @@
   font-weight: 100 900;
   font-display: swap;
 }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+}
 :root {
-  --ink: #19213a;
-  --muted: #58647b;
-  --slate: #38455d;
-  --line: #dce1eb;
-  --wash: #f6f8fc;
-  --soft: #eef0ff;
-  --accent: #5042d6;
-  --hover: #3b2fb0;
-  --green: #08745e;
-  --bad: #ac2e40;
+  color-scheme: light dark;
+  --surface: light-dark(#fff, #181d2b);
+  --raised: light-dark(#fcfcff, #1d2334);
+  --on-accent: light-dark(#fff, #12152a);
+  --focus: light-dark(#7669e8, #b4acff);
+  --ink: light-dark(#19213a, #eff2fc);
+  --muted: light-dark(#58647b, #abb7ce);
+  --slate: light-dark(#38455d, #d2dbed);
+  --line: light-dark(#dce1eb, #323b50);
+  --wash: light-dark(#f6f8fc, #10141e);
+  --soft: light-dark(#eef0ff, #2b3053);
+  --accent: light-dark(#5042d6, #aaa4ff);
+  --hover: light-dark(#3b2fb0, #cdc9ff);
+  --bad: light-dark(#ac2e40, #ff98a7);
   --pad: 24px;
   color: var(--ink);
   background: var(--wash);
@@ -25,7 +35,7 @@
     sans-serif;
   font-variant-numeric: tabular-nums;
   caret-color: var(--accent);
-  scrollbar-color: #b6bfd3 transparent;
+  scrollbar-color: light-dark(#b6bfd3, #525e76) transparent;
 }
 * {
   box-sizing: border-box;
@@ -41,11 +51,11 @@ pre {
   margin: 0;
 }
 ::selection {
-  background: #dddafe;
+  background: light-dark(#dddafe, #474471);
   color: var(--ink);
 }
 :focus-visible {
-  outline: 3px solid #7669e8;
+  outline: 3px solid var(--focus);
   outline-offset: 3px;
 }
 button,
@@ -67,8 +77,8 @@ button,
 input,
 select,
 textarea {
-  border: 1px solid #ccd3e1;
-  background: white;
+  border: 1px solid light-dark(#ccd3e1, #414b63);
+  background: var(--surface);
   min-height: 38px;
   border-radius: 8px;
   padding: 7px 12px;
@@ -114,7 +124,7 @@ svg {
 button:hover:not(:disabled),
 .button:hover {
   background: var(--wash);
-  border-color: #b3bdd0;
+  border-color: light-dark(#b3bdd0, #627493);
 }
 button:disabled {
   cursor: default;
@@ -122,13 +132,12 @@ button:disabled {
 }
 .primary {
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
   border-color: transparent;
 }
-.primary:hover:not(:disabled),
-.button.primary:hover {
+.primary:hover:not(:disabled) {
   background: var(--hover);
-  color: white;
+  color: var(--on-accent);
   border-color: transparent;
 }
 .text,
@@ -173,12 +182,12 @@ select {
 }
 input::placeholder,
 textarea::placeholder {
-  color: #66728a;
+  color: light-dark(#66728a, #98a6bf);
 }
 input:focus,
 textarea:focus,
 select:focus {
-  outline: 2px solid #a49cfa;
+  outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
 label {
@@ -220,7 +229,6 @@ h3 {
   line-height: 1.4;
 }
 p,
-.muted,
 small {
   color: var(--muted);
 }
@@ -240,7 +248,7 @@ main {
   padding: 20px 0 64px;
 }
 header {
-  background: white;
+  background: var(--surface);
   border-bottom: 1px solid var(--line);
 }
 .mast {
@@ -279,52 +287,52 @@ nav a[aria-current] {
   margin-left: auto;
   gap: 12px;
 }
-.context {
-  min-height: 45px;
-  padding: 6px 13px 6px 17px;
-  border-radius: 9px;
-  background: #ebedfc;
-  color: #494c7f;
-  font-size: 13px;
-}
-.context .row {
-  gap: 10px;
-  min-width: 0;
-}
-.context .row span:last-child {
-  overflow-wrap: anywhere;
-  overflow-wrap: anywhere;
-}
-.context b {
-  white-space: nowrap;
-}
-.context .text {
+.theme {
+  position: relative;
   flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
 }
-.dot {
-  border-radius: 50%;
-  width: 8px;
-  height: 8px;
-  background: var(--green);
-  flex: none;
+.theme select {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  margin: 0;
+  min-height: 100%;
 }
-.dot.warn {
-  background: #ad6106;
+.theme:hover {
+  background: var(--soft);
+  color: var(--hover);
+}
+.theme:focus-within {
+  outline: 2px solid var(--focus);
 }
 .title {
-  margin: 29px 0 22px;
+  margin: 6px 0 20px;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.title .row {
+  gap: 16px;
+}
+.sample-time {
+  font-size: 13px;
+  color: var(--muted);
 }
 .capacity,
 .workspace,
 .setup,
 .ops section {
   border: 1px solid var(--line);
-  background: white;
+  background: var(--surface);
   border-radius: 14px;
 }
 .meter {
   height: 12px;
-  background: #edf0f6;
+  background: light-dark(#edf0f6, #30384b);
   border-radius: 4px;
   display: flex;
   gap: 0;
@@ -335,7 +343,7 @@ nav a[aria-current] {
   transition: width 0.24s ease-out;
 }
 .s0 {
-  background: #6556e6;
+  background: light-dark(#6556e6, #9482ff);
 }
 .s1 {
   background: #16a994;
@@ -377,8 +385,8 @@ nav a[aria-current] {
   font-size: 13px;
 }
 .mark {
-  background: #eaeafa;
-  color: #5247a8;
+  background: light-dark(#eaeafa, #343354);
+  color: light-dark(#5247a8, #bab4ff);
   font-size: 12px;
   letter-spacing: -0.03em;
   font-weight: 730;
@@ -390,39 +398,39 @@ nav a[aria-current] {
   border-radius: 9px;
 }
 .crates_io {
-  color: #99451f;
-  background: #feeadc;
+  color: light-dark(#99451f, #ffb889);
+  background: light-dark(#feeadc, #442c26);
 }
 .npm {
-  color: #b32e37;
-  background: #ffeaed;
+  color: light-dark(#b32e37, #ffabad);
+  background: light-dark(#ffeaed, #48242f);
 }
 .pypi {
-  color: #2260a1;
-  background: #e0efff;
+  color: light-dark(#2260a1, #93c9ff);
+  background: light-dark(#e0efff, #1e3753);
 }
 .go_proxy,
 .oci {
-  color: #007487;
-  background: #def6fb;
+  color: light-dark(#007487, #5ad6e8);
+  background: light-dark(#def6fb, #173c48);
 }
 .apt,
 .rubygems {
-  color: #aa265d;
-  background: #fbe4f0;
+  color: light-dark(#aa265d, #ff9bc6);
+  background: light-dark(#fbe4f0, #48273e);
 }
 .maven,
 .helm {
-  color: #5e43aa;
-  background: #ece6ff;
+  color: light-dark(#5e43aa, #c8b0ff);
+  background: light-dark(#ece6ff, #372d56);
 }
 .github,
 .git {
-  color: #2f3c50;
-  background: #e8edf5;
+  color: light-dark(#2f3c50, #c5d7ef);
+  background: light-dark(#e8edf5, #30394e);
 }
 .path {
-  background: #eef1f8;
+  background: light-dark(#eef1f8, #252d42);
   font:
     13px/1.6 ui-monospace,
     monospace;
@@ -456,8 +464,8 @@ dd {
 .notice {
   padding: 14px 16px;
   border-radius: 8px;
-  background: #fff4dd;
-  color: #705018;
+  background: light-dark(#fff4dd, #413321);
+  color: light-dark(#705018, #ffda96);
   margin: 14px 0;
 }
 .notice svg {
@@ -468,9 +476,10 @@ dd {
   color: var(--bad);
 }
 .notice.error {
-  background: #fff1f2;
+  background: light-dark(#fff1f2, #3c242f);
 }
 dialog {
+  background: var(--surface);
   width: min(455px, 92vw);
   border: 0;
   box-shadow: 0 22px 80px #0c133e30;
@@ -479,25 +488,12 @@ dialog {
   color: var(--ink);
 }
 dialog::backdrop {
-  background: #151d4055;
+  background: light-dark(#151d4055, #02040bc4);
 }
 dialog form {
   display: grid;
   gap: 15px;
   margin-top: 20px;
-}
-.guide {
-  padding-left: 22px;
-  display: grid;
-  gap: 16px;
-  margin: 23px 0;
-}
-.guide li {
-  padding-left: 4px;
-}
-.guide li::marker {
-  color: var(--accent);
-  font-weight: 650;
 }
 details {
   padding: 13px 0;

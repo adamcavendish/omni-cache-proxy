@@ -18,7 +18,10 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::cache::engine::inventory::Search;
-use crate::config::{DataPlaneAuthMode, secrets::AdminTokenEntry};
+use crate::config::{
+    DataPlaneAuthMode,
+    secrets::{AdminScope, AdminTokenEntry},
+};
 pub use crate::metrics;
 use crate::server::ReplicaState;
 use auth::Principal;
@@ -56,13 +59,16 @@ fn error(status: StatusCode, message: &str) -> Response {
 
 pub(crate) fn build_admin_router(state: AdminState) -> Router {
     let state = Arc::new(state);
+    let operations = Router::new()
+        .route("/refresh", post(operations::submit))
+        .route("/refresh/{id}", get(operations::status))
+        .route("/gc", post(operations::gc))
+        .route_layer(middleware::from_fn(auth::require_token));
     let api = Router::new()
         .route("/overview", get(overview))
         .route("/cache", get(inventory))
         .route("/cache/{shard}/{generation}/versions", get(versions))
-        .route("/refresh", post(operations::submit))
-        .route("/refresh/{id}", get(operations::status))
-        .route("/gc", post(operations::gc))
+        .merge(operations)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::authenticate,
@@ -101,9 +107,16 @@ async fn versions(
 
 async fn overview(
     State(state): State<Arc<AdminState>>,
-    Extension(Principal(index)): Extension<Principal>,
+    principal: Option<Extension<Principal>>,
 ) -> impl IntoResponse {
-    let scope = &state.tokens[index].scope;
+    // Refresh records contain operator-supplied resource names and diagnostics.
+    let (scope, jobs) = match principal {
+        Some(Extension(Principal(index))) => (
+            &state.tokens[index].scope,
+            state.refresh_manager.recent_jobs(50).await,
+        ),
+        None => (&AdminScope::ReadOnly, Vec::new()),
+    };
     let metrics = state.replica.metrics().snapshot();
     let auth_mode = match state.data_plane_auth {
         DataPlaneAuthMode::Open => "open",
@@ -122,7 +135,7 @@ async fn overview(
         "surfaces": metrics.surfaces().collect::<Vec<_>>(),
         "routes": state.catalog(scope),
         "can_gc": scope.permits("gc:*"),
-        "jobs": state.refresh_manager.recent_jobs(50).await,
+        "jobs": jobs,
     }))
 }
 

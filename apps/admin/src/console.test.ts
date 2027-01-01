@@ -5,8 +5,9 @@ import { Operations } from "./Operations";
 import { resourceType } from "./i18n";
 import { createClient } from "./client";
 import { clients, bytes, duration, ecosystems, resources } from "./model";
-import { sample, examplePage } from "./sample";
+import { sample, items } from "./__tests__/fixtures";
 import { recipes, validFields } from "./setup/recipes";
+import { Setup } from "./setup/Setup";
 import { github } from "./setup/github";
 import { packageRecipe, setupLink } from "./setup/package";
 import { identity } from "./cache/identity";
@@ -30,7 +31,144 @@ it("distinguishes unavailable npm error counts from a measured zero", () => {
   expect(render({ ...previous, npm_errors: 0 })).toContain("npm errors</dt><dd>0</dd>");
 });
 
+describe("Maintenance permissions", () => {
+  function render(signedIn: boolean, refresh: boolean, gc: boolean, route = "") {
+    return renderToStaticMarkup(
+      createElement(Operations, {
+        data: {
+          ...sample,
+          can_gc: gc,
+          routes: [{ ...sample.routes[0], can_refresh: refresh }],
+        },
+        client: createClient(signedIn ? "operator" : ""),
+        reload: vi.fn(),
+        eco: route ? "crates_io" : "",
+        id: route,
+      }),
+    );
+  }
+  it("keeps anonymous operations focused on metrics", () => {
+    const html = render(false, false, false);
+    expect(html).toContain("Shared cache");
+    expect(html).not.toMatch(/Refresh resources|Refresh history|Run collection|ref-8/);
+  });
+  it("does not substitute a different refresh target for a stale route", () => {
+    const html = render(true, true, false, "removed");
+    expect(html).toContain("Refresh is unavailable");
+    expect(html).not.toContain("Review refresh");
+  });
+  it("offers only the actions allowed for the current token", () => {
+    const read = render(true, false, false);
+    expect(read).toContain("Refresh history");
+    expect(read).not.toMatch(/Refresh resources|Run collection/);
+    const refresh = render(true, true, false);
+    expect(refresh).toContain("Review refresh");
+    expect(refresh).not.toContain("Run collection");
+    const gc = render(true, false, true);
+    expect(gc).toContain("Run collection");
+    expect(gc).not.toContain("Refresh resources");
+  });
+});
+
 describe("Client instructions", () => {
+  it("shows the configured endpoint separately and never substitutes a stale route", () => {
+    const endpoint = "sparse+http://proxy.team.svc:8080/cache/cargo/sjtug/index/";
+    const route = { ...sample.routes[0], id: "sjtug", endpoint };
+    const setup = (id: string, routes = [route]) =>
+      renderToStaticMarkup(
+        createElement(Setup, {
+          data: { ...sample, routes },
+          eco: "crates_io",
+          id,
+          query: "",
+        }),
+      );
+    const html = setup("sjtug");
+    expect(html).toContain('aria-label="Copy Route URL"');
+    expect(html).toContain("<code>" + endpoint + "</code>");
+    expect(html).not.toContain("GitHub");
+    expect(html).not.toContain('aria-label="Route"');
+    expect(html).toContain("sjtug");
+    expect(setup("missing")).not.toContain(endpoint);
+    expect(setup("", [])).toContain("No client routes");
+  });
+  it("opens Git setup with the full repository path from the cache", () => {
+    const route = sample.routes.find((r) => r.ecosystem === "git")!;
+    const [name, version] = identity({
+      ...items[0],
+      label: {
+        ecosystem: "git",
+        surface: "object_mirror",
+        route_id: route.id,
+        resource: "org/tool.git",
+      },
+    });
+    const query = setupLink(route, name, version).split("?")[1];
+    const [opt] = recipes(route, sample, en, query);
+    const fields = Object.fromEntries(opt.fields.map((f) => [f.key, f.initial]));
+    expect(validFields(opt.fields, fields)).toBe(true);
+    expect(opt.generate(fields)?.url).toBe(route.endpoint + "org/tool.git");
+    const [bad] = recipes(route, sample, en, "repo=owner%2F..%2Ffoo.git");
+    expect(validFields(bad.fields, { path: bad.fields[0].initial })).toBe(false);
+  });
+  it("waits for a GitHub URL before offering a clone on the selected route", () => {
+    const endpoint = "https://proxy.internal/base/github/official/";
+    const data = { ...sample, routes: [gh, { ...gh, id: "official", endpoint }] };
+    const html = renderToStaticMarkup(
+      createElement(Setup, {
+        data,
+        eco: "github",
+        id: "official",
+        query: "",
+      }),
+    );
+    expect(html).toContain("<code>" + endpoint + "</code>");
+    expect(html).not.toContain("git clone");
+    expect(html).not.toContain('role="alert"');
+    const result = github("https://github.com/user/project", data.routes[1])!;
+    expect(result.url).toBe(endpoint + "git/user/project.git");
+    expect(html).not.toContain(gh.endpoint);
+  });
+  it("warns about remote HTTP pip indexes without changing client trust", () => {
+    const pip = sample.routes.find((r) => r.ecosystem === "pypi")!;
+    const render = (base: string) =>
+      renderToStaticMarkup(
+        createElement(Setup, {
+          data: { ...sample, routes: [{ ...pip, endpoint: base + "/pypi/default/simple/" }] },
+          eco: "pypi",
+          id: pip.id,
+          query: "",
+        }),
+      );
+    const html = render("http://proxy.team.svc:8080");
+    expect(html).toContain("pip ignores this HTTP index by default");
+    expect(html).toContain("[global]");
+    expect(html).not.toContain("six==1.17.0");
+    expect(html).toContain("http://proxy.team.svc:8080/pypi/default/simple/");
+    expect(html).not.toContain("trusted-host");
+    for (const base of [
+      "https://proxy.team.svc",
+      "http://localhost",
+      "http://127.0.0.1:8080",
+      "http://[::1]",
+    ]) {
+      expect(render(base)).not.toContain("pip ignores");
+    }
+  });
+  it("offers no copyable command when the endpoint carries credentials", () => {
+    const data = { ...sample, routes: [{ ...gh, endpoint: "https://user:pass@proxy.invalid/" }] };
+    const html = renderToStaticMarkup(
+      createElement(Setup, {
+        data,
+        eco: "github",
+        id: gh.id,
+        query: "",
+      }),
+    );
+    expect(html).not.toContain("user:pass");
+    expect(html).not.toContain('aria-label="Copy ');
+    expect(html).toContain("Check the proxy endpoint");
+  });
   it("covers all 20 configured ecosystems", () => {
     expect(ecosystems.length).toBe(20);
     expect(new Set(sample.routes.map((r) => r.ecosystem))).toEqual(new Set(Object.keys(clients)));
@@ -39,10 +177,13 @@ describe("Client instructions", () => {
     const options = recipes(r, sample, en);
     expect(options.length).toBeGreaterThan(0);
     for (const opt of options) {
-      const args = Object.fromEntries(opt.fields.map((f) => [f.key, f.initial]));
+      const args = Object.fromEntries(
+        opt.fields.map((f) => [f.key, f.initial || f.placeholder || ""]),
+      );
       expect(validFields(opt.fields, args)).toBe(true);
       const output = opt.generate(args)!;
       expect(output.code).toContain("cache.example.org");
+      if (output.url) expect(output.code).toContain(output.url);
       expect(output.code + output.verify).not.toMatch(/undefined|OCP-Authorization|<package>/);
       expect(output.verify).toBeTruthy();
     }
@@ -110,7 +251,7 @@ describe("Client instructions", () => {
 });
 describe("Inventory and session", () => {
   it("reads archive identities and does not infer a version from an index", () => {
-    const rows = examplePage(new URLSearchParams()).items;
+    const rows = items;
     expect(rows.slice(0, 6).map(identity)).toEqual([
       ["serde", "1.0.228"],
       ["requests", "2.32.5"],
@@ -121,18 +262,39 @@ describe("Inventory and session", () => {
     ]);
     expect(identity({ ...rows[0], label: null })).toEqual(["", ""]);
   });
-  it("isolates sample data and prevents mutations without a token", async () => {
-    const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected call"));
+  it("reads the same live API without a token and never submits anonymous writes", async () => {
+    const network = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ ...sample, config_revision: 42 }))
+      .mockResolvedValueOnce(Response.json({ items: [] }))
+      .mockResolvedValueOnce(Response.json(["2.0.1"]));
     try {
-      const preview = createClient("");
-      expect((await preview.summary()).can_gc).toBe(false);
-      expect(
-        (await preview.inventory(new URLSearchParams({ q: "1.0.228", ecosystem: "crates_io" })))
-          .items,
-      ).toHaveLength(1);
-      await expect(preview.gc()).rejects.toThrow("read-only");
-      await expect(preview.refresh(gh, ["serde"])).rejects.toThrow("read-only");
-      expect(network).not.toHaveBeenCalled();
+      const reader = createClient("");
+      expect(reader.signedIn).toBe(false);
+      expect((await reader.summary()).config_revision).toBe(42);
+      expect((await reader.inventory(new URLSearchParams({ q: "one/two" }))).items).toEqual([]);
+      expect(await reader.versions(3, 14)).toEqual(["2.0.1"]);
+      await expect(reader.gc()).rejects.toThrow("read-only");
+      await expect(reader.refresh(gh, ["serde"])).rejects.toThrow("read-only");
+      expect(network.mock.calls.map(([path]) => path)).toEqual([
+        "/admin/api/overview",
+        "/admin/api/cache?q=one%2Ftwo",
+        "/admin/api/cache/3/14/versions",
+      ]);
+      for (const [, init] of network.mock.calls) {
+        expect(init).toMatchObject({ method: "GET", cache: "no-store", redirect: "error" });
+        expect(new Headers(init?.headers).has("Authorization")).toBe(false);
+      }
+    } finally {
+      network.mockRestore();
+    }
+  });
+  it("surfaces read failures instead of substituting examples", async () => {
+    const network = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(null, { status: 503 }));
+    try {
+      await expect(createClient("").summary()).rejects.toMatchObject({ status: 503 });
     } finally {
       network.mockRestore();
     }
@@ -170,7 +332,7 @@ describe("Package navigation", () => {
     ["npm", "packument_raw", "@types/node", "@types/node", ""],
     ["npm", "tarball", "@types/node/-/node-20.4.9.tgz", "@types/node", "20.4.9"],
   ])("identifies %s %s from the ledger path", (ecosystem, surface, resource, name, version) => {
-    const example = examplePage(new URLSearchParams()).items[0];
+    const example = items[0];
     expect(
       identity({ ...example, label: { ecosystem, surface, resource, route_id: "demo" } }),
     ).toEqual([name, version]);

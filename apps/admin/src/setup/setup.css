@@ -2,9 +2,6 @@
   display: grid;
   grid-template-columns: 285px minmax(0, 1fr);
 }
-.chooser h2 {
-  margin-bottom: 16px;
-}
 .chooser {
   padding: var(--pad) 16px;
 }
@@ -43,10 +40,18 @@
 .recipe {
   padding: 26px clamp(24px, 4vw, 58px) 36px;
 }
-.recipe select {
-  display: block;
-  margin-top: 16px;
-  width: 100%;
+.route-heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.route-heading select {
+  flex: 0 1 auto;
+}
+.route-heading code {
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .policy {
   margin-bottom: 14px;
@@ -55,9 +60,6 @@
 .policy dl {
   border-top: 0;
   margin-top: 0;
-}
-.steps h2 {
-  margin: 12px 0;
 }
 .steps p {
   margin: 6px 0 16px;
@@ -69,17 +71,17 @@
 .switch button[aria-pressed="true"] {
   background: var(--soft);
   color: var(--hover);
-  border-color: #b3acf1;
+  border-color: var(--accent);
 }
 .code {
-  background: #1c233a;
+  background: light-dark(#1c233a, #0e1320);
   border-radius: 10px;
   overflow: hidden;
   margin: 14px 0 22px;
   color: #e5ebff;
 }
 .code > .spread {
-  background: #29314b;
+  background: light-dark(#29314b, #252e45);
   color: #dfe5fa;
   font-size: 13px;
   padding: 6px 12px 6px 18px;
@@ -106,4 +108,32 @@
 .code p {
   color: #fff;
   padding: 0 18px;
+}
+.code.address {
+  margin: 14px 0 0;
+  background: var(--wash);
+  color: var(--ink);
+  border: 1px solid var(--line);
+}
+.address > .spread {
+  background: transparent;
+  padding: 6px 10px 0 14px;
+  color: var(--muted);
+  font-weight: 550;
+}
+.address button {
+  color: var(--accent);
+}
+.address button:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--hover);
+}
+.address pre {
+  padding: 2px 14px 12px;
+  user-select: all;
+}
+.address p {
+  color: var(--muted);
+  padding: 0 14px 12px;
+  margin: 0;
 }

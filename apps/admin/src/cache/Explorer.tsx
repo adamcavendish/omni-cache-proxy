@@ -1,8 +1,15 @@
 import { useState, useEffect } from "react";
-import { ArrowRight, ChevronLeft, ChevronRight, Search, Terminal, Archive } from "lucide-react";
+import { ArrowRight, ChevronLeft, ChevronRight, Search, Archive } from "lucide-react";
 import { type Client, message } from "../client";
 import { useText, relative, timestamp, resourceType } from "../i18n";
-import { bytes, ecosystemName, ecosystems, type Page, type Summary, type Item } from "../model";
+import {
+  bytes,
+  ecosystemName,
+  configuredEcosystems,
+  type Page,
+  type Summary,
+  type Item,
+} from "../model";
 import { Details } from "./Details";
 import { Mark } from "../common";
 import { identity } from "./identity";
@@ -94,7 +101,14 @@ export function Explorer({ data, client, eco, id, tick }: Props) {
   const chosen =
     page?.items.find((row) => keyOf(row) === selection) ??
     (selection === "" ? undefined : page?.items[0]);
-  const filtered = query || group || route;
+  const filtered = Boolean(query.trim() || group || route);
+  const groups = configuredEcosystems(data.routes);
+  const routes = new Set(
+    data.routes.filter((r) => !group || r.ecosystem === group).map((r) => r.id),
+  );
+  // Keep an old selection visible if a route was removed after objects were published.
+  if (route) routes.add(route);
+  const paginated = history.length > 0 || !!page?.next;
   function reset() {
     setQuery("");
     setGroup("");
@@ -110,18 +124,6 @@ export function Explorer({ data, client, eco, id, tick }: Props) {
   }
   return (
     <>
-      <div className="title spread">
-        <div>
-          <h1>{t("Cache explorer", "缓存浏览")}</h1>
-          <p>
-            {t("Browse published objects across all replicas.", "查看所有副本共享的已发布对象。")}
-          </p>
-        </div>
-        <a href="#setup" className="button primary">
-          <Terminal />
-          {t("Set up a client", "配置客户端")}
-        </a>
-      </div>
       <Capacity data={data} />
       <div className={"workspace" + (chosen ? " selected" : "")}>
         <section className="inventory">
@@ -150,7 +152,10 @@ export function Explorer({ data, client, eco, id, tick }: Props) {
               }}
             >
               <option value="">{t("All ecosystems", "全部生态")}</option>
-              {ecosystems.map((e) => (
+              {group && !groups.some((e) => e === group) && (
+                <option value={group}>{ecosystemName(group)}</option>
+              )}
+              {groups.map((e) => (
                 <option key={e} value={e}>
                   {ecosystemName(e)}
                 </option>
@@ -165,16 +170,12 @@ export function Explorer({ data, client, eco, id, tick }: Props) {
               }}
             >
               <option value="">{t("All routes", "全部路由")}</option>
-              {[
-                ...new Set(
-                  data.routes.filter((r) => !group || r.ecosystem === group).map((r) => r.id),
-                ),
-              ].map((v) => (
+              {[...routes].map((v) => (
                 <option key={v}>{v}</option>
               ))}
             </select>
           </div>
-          {page?.unreadable_shards ? (
+          {page?.unreadable_shards && page.items.length > 0 ? (
             <p role="alert" className="notice">
               {t("Partial results. Unreadable shards", "部分结果，不可读分片数")}{" "}
               {page.unreadable_shards}
@@ -193,19 +194,24 @@ export function Explorer({ data, client, eco, id, tick }: Props) {
             <div className="empty">
               <Archive />
               <h3>
-                {filtered
-                  ? t("No matches", "未找到匹配项")
-                  : page.unreadable_shards
-                    ? t("No results from readable shards", "可读分片中暂无结果")
+                {page.unreadable_shards
+                  ? t("Incomplete search. Unreadable shards", "结果不完整，不可读分片数") +
+                    " " +
+                    page.unreadable_shards
+                  : filtered
+                    ? t("No matches", "未找到匹配项")
                     : t("No live objects", "暂无有效对象")}
               </h3>
               {filtered ? (
                 <button onClick={reset}>{t("Clear filters", "清除筛选")}</button>
               ) : (
-                <a href="#setup">
-                  {t("Configure a client to make your first request", "配置客户端并发起首次请求")}
-                  <ArrowRight />
-                </a>
+                !page.unreadable_shards &&
+                data.routes.length > 0 && (
+                  <a href="#setup">
+                    {t("Set up a client", "配置客户端")}
+                    <ArrowRight />
+                  </a>
+                )
               )}
             </div>
           ) : (
@@ -258,39 +264,41 @@ export function Explorer({ data, client, eco, id, tick }: Props) {
               })}
             </div>
           )}
-          <footer className="spread">
-            <span>
-              {page?.items.length
-                ? history.length * 50 + 1 + "–" + (history.length * 50 + page.items.length)
-                : "0"}{" "}
-              {t("· results", "· 条目")}
-            </span>
-            <div className="row">
-              {filtered && (
+          {(paginated || (page && page.items.length > 0 && filtered)) && (
+            <footer className="spread">
+              {filtered && !!page?.items.length && (
                 <button className="text" onClick={reset}>
-                  {t("Reset", "重置")}
+                  {t("Clear filters", "清除筛选")}
                 </button>
               )}
-              <button
-                className="icon"
-                aria-label={t("Previous page", "上一页")}
-                disabled={!history.length}
-                onClick={() => setHistory((h) => h.slice(0, -1))}
-              >
-                <ChevronLeft />
-              </button>
-              <button
-                className="icon"
-                aria-label={t("Next page", "下一页")}
-                disabled={!page?.next}
-                onClick={() => {
-                  if (page?.next) setHistory((h) => [...h, page.next!]);
-                }}
-              >
-                <ChevronRight />
-              </button>
-            </div>
-          </footer>
+              {paginated && (
+                <div className="row">
+                  <button
+                    className="icon"
+                    aria-label={t("Previous page", "上一页")}
+                    disabled={!history.length}
+                    onClick={() => setHistory((h) => h.slice(0, -1))}
+                  >
+                    <ChevronLeft />
+                  </button>
+                  <span>
+                    {t("Page", "页码")} {history.length + 1}
+                  </span>
+                  <button
+                    className="icon"
+                    aria-label={t("Next page", "下一页")}
+                    disabled={!page?.next}
+                    onClick={() => {
+                      const next = page?.next;
+                      if (next) setHistory((h) => [...h, next]);
+                    }}
+                  >
+                    <ChevronRight />
+                  </button>
+                </div>
+              )}
+            </footer>
+          )}
         </section>
         {chosen && (
           <Details
