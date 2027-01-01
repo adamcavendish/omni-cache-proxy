@@ -28,7 +28,7 @@ on separate ports.
 ## Quickstart
 
 The [local stack](deploy/compose/README.md) runs two proxy replicas and
-RustFS on loopback using the `0.1.3` image and demo credentials.
+RustFS on loopback using the `0.1.4` image and demo credentials.
 Run these commands from the repository root with a version of Docker
 Compose that supports `--wait` and curl 7.71 or later. The probe retries
 while RustFS starts.
@@ -114,12 +114,9 @@ for Cargo download redirects and GitHub archive prefixes.
 ## Inspect the cache
 
 Open [replica B](http://127.0.0.1:9092) and search for `serde` in **Cache**.
-Source builds open the live inventory in read-only mode. Use **Sign in**
-for refresh history or maintenance. The console follows your system theme
+You can browse the live inventory without a token. Use **Sign in** for
+refresh history or maintenance. The console follows your system theme
 and remembers a light or dark override.
-
-The published 0.1.3 image still requires **Connect** and the Compose read
-token (`change-me-read-token` unless overridden) to show live data.
 
 ![Read-only cache explorer showing objects from several clients](docs/images/cache-explorer.png)
 
@@ -152,15 +149,16 @@ If a replica needs a proxy to reach GitHub or another upstream, configure an
 [outbound CONNECT proxy](docs/PRODUCTION_RUNBOOK.md#outbound-proxies) for a
 route, a set of domains or all upstreams. Connections default to direct.
 
-The [Linux release](https://github.com/adamcavendish/omni-cache-proxy/releases/tag/0.1.3)
+The [Linux release](https://github.com/adamcavendish/omni-cache-proxy/releases/tag/0.1.4)
 includes x86-64 and ARM64 binaries, a shell installer and a Helm chart.
-The matching image is `ghcr.io/adamcavendish/omni-cache-proxy:0.1.3`.
+The matching image is `ghcr.io/adamcavendish/omni-cache-proxy:0.1.4`.
 See the [upgrade notes](CHANGELOG.md) and the [installation guide](docs/DEVELOPMENT.md).
 
 Before deploying, set `public_base_url` to the address clients can reach,
 use a dedicated non-versioned S3 bucket and replace the demo secrets.
-Restrict client access to a trusted network or configure mTLS. Keep the
-admin listener and object storage private.
+Restrict client access to a trusted network or configure mTLS. Keep object
+storage private. Restrict the admin listener to trusted readers. Anyone
+who can reach it can inspect the cache and route settings.
 
 - [Example configuration](config.example.toml) and [Helm values](deploy/helm/omni-cache-proxy/values.yaml)
 - [Production runbook](docs/PRODUCTION_RUNBOOK.md) and [Prometheus and Grafana configuration](deploy/observability/)

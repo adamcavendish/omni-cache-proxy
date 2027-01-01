@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.4
+
+### Upgrading from 0.1.3
+
+- Restrict the admin listener to trusted readers **before upgrading**.
+  Anyone who can reach it can now read package names, versions, route
+  URLs and policies, storage usage and replica counters, even when no
+  admin tokens are configured.
+- Keep sending a valid admin token for reads during a rolling upgrade.
+  Replicas running 0.1.3 still require it. Refresh history requires
+  a valid token on both versions. Refresh and garbage collection keep
+  their existing write scopes.
+- Keep the existing bucket, `storage_epoch`, client URLs and data plane
+  authentication settings.
+
+### Changes
+
+- The console opens on the live cache and returns to it after sign-out.
+  It distinguishes empty results from unreadable shards and failed
+  requests. Operations shows maintenance actions only when permitted.
+- Client setup lists configured routes with copyable addresses. Opening
+  a package version or Git repository from the cache carries the selection
+  into the generated commands.
+- The console follows the system theme by default and remembers a light
+  or dark override.
+
 ## 0.1.3
 
 ### Upgrading from 0.1.2

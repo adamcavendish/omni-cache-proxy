@@ -58,10 +58,8 @@ storage response bodies.
 
 ## Inspect a shared entry
 
-With a source build, inspect the [quickstart](../README.md#quickstart) from
-replica B without a token. If you use the published 0.1.3 image, set
-`OCP_ADMIN_READ_TOKEN` to the Compose read token and add
-`-H "OCP-Authorization: $OCP_ADMIN_READ_TOKEN"` to the command.
+After the [quickstart](../README.md#quickstart), query replica B for
+the shared `serde` index without a token.
 
 ```sh
 curl -fsS \
