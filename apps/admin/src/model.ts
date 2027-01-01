@@ -109,6 +109,9 @@ export function duration(s: number) {
 export function ecosystemName(eco: string) {
   return Object.hasOwn(clients, eco) ? clients[eco as Ecosystem][1] : eco;
 }
+export function configuredEcosystems(routes: Route[]) {
+  return ecosystems.filter((e) => routes.some((r) => r.ecosystem === e));
+}
 export function routeKey(r: Route) {
   return r.ecosystem + ":" + r.id;
 }

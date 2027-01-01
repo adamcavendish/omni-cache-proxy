@@ -34,9 +34,10 @@ Copy [config.example.toml](../config.example.toml) to `config.toml`. Set
 Check the storage endpoint, bucket, enabled routes and trust files before
 starting. The example expects RustFS on port `9000`.
 
-Provide `OCP_S3_ACCESS_KEY`, `OCP_S3_SECRET_KEY`, `OCP_SIGNING_KEY` and
-`OCP_ADMIN_READ_TOKEN` via the environment or their `_FILE` variants. Use
-the same signing key and key ID across replicas. See the
+Provide `OCP_S3_ACCESS_KEY`, `OCP_S3_SECRET_KEY` and `OCP_SIGNING_KEY`
+via the environment or their `_FILE` variants. Use the same signing key
+and key ID across replicas. The optional `OCP_ADMIN_READ_TOKEN` grants
+read-only access to refresh history. See the
 [production runbook](PRODUCTION_RUNBOOK.md) for rotation and scoped tokens.
 
 ```sh

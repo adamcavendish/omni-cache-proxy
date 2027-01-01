@@ -9,14 +9,14 @@ Edit source files and rebuild the embedded assets.
 ## API and session state
 
 - Model the [admin API](../docs/ADMIN_API.md) with its documented wire
-  names, optional values and status variants. Update sample data and
-  the wire model together.
-- Route requests through a single client. Preview must read local
-  examples and make zero admin requests. Scope credentials to the active
-  session and clear them on disconnect.
-  Keep tokens out of URLs, sample data, generated commands and error messages.
+  names, optional values and status variants. Keep fixtures in tests.
+- Use a single same-origin API client. Read live data on startup and after
+  sign-out. Omit the authorization header for anonymous requests. Preserve
+  empty and error states. Only install a token after successful validation
+  and clear it on sign-out. Keep tokens out of URLs, generated commands,
+  persistent preferences and error messages.
 - Cancel obsolete reads when filters, the selected generation or credentials
-  change. Ignore late results after disconnect. Reset the inventory cursor
+  change. Ignore late results after sign-out. Reset the inventory cursor
   when the query changes.
 - Use `can_refresh` and `can_gc` to offer actions only in an authorized live
   session. Require server authorization for every write. Show running jobs,
@@ -31,8 +31,9 @@ Edit source files and rebuild the embedded assets.
   Simplified Chinese, including errors and accessible names. Preserve command
   syntax, paths, identifiers and protocol terms. Use native controls with
   labels, keyboard focus and a visible selection on compact and wide screens.
+  Check light, dark and system appearance while retaining entered values.
 - Keep command generation separate from rendering. Use the route's
-  advertised endpoint. Validate each editable field for its
+  advertised endpoint and expose it for copying. Validate each editable field for its
   target syntax before offering copy. Keep the verification command separate
   and preserve the client's signature and integrity checks.
 - Distinguish shared inventory from replica-local activity. A version listed

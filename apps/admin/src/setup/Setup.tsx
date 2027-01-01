@@ -4,7 +4,7 @@ import { useText } from "../i18n";
 import {
   clients,
   duration,
-  ecosystems,
+  configuredEcosystems,
   routeKey,
   type Summary,
   type Ecosystem,
@@ -13,27 +13,35 @@ import {
 import { Code, Fact, Mark } from "../common";
 import { recipes, validFields } from "./recipes";
 
-function Wizard({ data, r, query }: { data: Summary; r: Route; query: string }) {
+function validEndpoint(r: Route) {
+  return /^[a-zA-Z0-9:/+._~%[\]-]+$/.test(r.endpoint);
+}
+
+function pipNeedsHttps(r: Route) {
+  if (r.ecosystem !== "pypi") return false;
+  const index = URL.parse(r.endpoint);
+  return (
+    index?.protocol === "http:" && !/^(localhost|127(?:\.\d+){3}|\[::1\])$/.test(index.hostname)
+  );
+}
+
+function Instructions({ data, r, query }: { data: Summary; r: Route; query: string }) {
   const t = useText(),
     options = recipes(r, data, t, query);
   const [index, setIndex] = useState(0),
     [values, edit] = useState<Record<string, string>>({});
-  const option = options[index];
+  const option = options[index] ?? options[0];
   const input = Object.fromEntries(option.fields.map((f) => [f.key, values[f.key] ?? f.initial]));
-  const safe = /^[a-zA-Z0-9:/@+._~%[\]-]+$/.test(r.endpoint);
-  const output = safe && validFields(option.fields, input) ? option.generate(input) : null;
+  const output = validFields(option.fields, input) ? option.generate(input) : null;
   return (
     <div className="steps">
-      <div className="spread">
-        <h2>{t("2. Customize", "2. 调整配置")}</h2>
-        {options.length === 1 && <span className="muted">{option.name}</span>}
-      </div>
+      {options.length === 1 && <h3>{option.name}</h3>}
       {options.length > 1 && (
         <div className="row switch">
           {options.map((o, i) => (
             <button
               key={o.name}
-              aria-pressed={index === i}
+              aria-pressed={option === o}
               onClick={() => {
                 edit({});
                 setIndex(i);
@@ -45,6 +53,14 @@ function Wizard({ data, r, query }: { data: Summary; r: Route; query: string }) 
         </div>
       )}
       <p>{option.note}</p>
+      {pipNeedsHttps(r) && (
+        <p className="notice">
+          {t(
+            "pip ignores this HTTP index by default. Ask your administrator for an HTTPS endpoint before using it.",
+            "pip 默认会忽略这个 HTTP 索引。请联系管理员提供 HTTPS 地址后再使用。",
+          )}
+        </p>
+      )}
       {data.data_plane_auth_mode === "mtls" && (
         <p className="notice">
           <ShieldCheck />
@@ -54,25 +70,27 @@ function Wizard({ data, r, query }: { data: Summary; r: Route; query: string }) 
           )}
         </p>
       )}
-      <div className="fields">
-        {option.fields.map((f) => (
-          <label key={f.key}>
-            {f.label}
-            <input
-              autoComplete="off"
-              spellCheck="false"
-              maxLength={512}
-              value={input[f.key]}
-              onChange={(e) => edit({ ...values, [f.key]: e.target.value })}
-            />
-          </label>
-        ))}
-      </div>
+      {option.fields.length > 0 && (
+        <div className="fields">
+          {option.fields.map((f) => (
+            <label key={f.key}>
+              {f.label}
+              <input
+                autoComplete="off"
+                spellCheck="false"
+                maxLength={512}
+                placeholder={f.placeholder}
+                value={input[f.key]}
+                onChange={(e) => edit({ ...values, [f.key]: e.target.value })}
+              />
+            </label>
+          ))}
+        </div>
+      )}
       {!output ? (
-        <p role="alert" className="error">
-          {!safe
-            ? t("Check the proxy endpoint with your administrator.", "请联系管理员检查代理地址。")
-            : r.ecosystem === "github"
+        option.fields.every((f) => input[f.key]) && (
+          <p role="alert" className="error">
+            {r.ecosystem === "github"
               ? t(
                   "Use a public HTTPS GitHub URL without credentials, query or fragment.",
                   "请使用不含凭证、查询参数或片段的 GitHub 公开 HTTPS 地址。",
@@ -81,31 +99,22 @@ function Wizard({ data, r, query }: { data: Summary; r: Route; query: string }) 
                   "Check required values and remove unsupported characters.",
                   "请填写必填项并移除不支持的字符。",
                 )}
-        </p>
+          </p>
+        )
       ) : (
         <>
-          <Code
-            title={option.file ?? t("Live preview", "实时预览")}
-            file={option.file}
-            code={output.code}
-          />
+          {output.url && <Code address title={t("Client URL", "客户端 URL")} code={output.url} />}
+          <Code title={option.file ?? t("Command", "命令")} file={option.file} code={output.code} />
           {output.shortcut && (
             <Code title={t("Allowed shortcut", "允许的快捷地址")} code={output.shortcut} />
           )}
-          <h2>{t("3. Verify the connection", "3. 验证连接")}</h2>
-          <p>
-            {t(
-              "Run this on your client. Reload the cache after requesting a public package. Some requests only forward or revalidate.",
-              "在客户端执行以下命令。请求公开包后重新加载缓存，部分请求仅转发或需要再验证。",
-            )}
-          </p>
           <Code code={output.verify} title={t("Verification", "验证命令")} />
-          <a className="text" href={"#cache/" + r.ecosystem + "/" + r.id}>
-            {t("Browse this route", "浏览此路由的缓存")}
-            <ArrowRight />
-          </a>
         </>
       )}
+      <a className="text" href={"#cache/" + r.ecosystem + "/" + r.id}>
+        {t("Browse this route", "浏览此路由的缓存")}
+        <ArrowRight />
+      </a>
     </div>
   );
 }
@@ -175,102 +184,124 @@ export function Setup({
 }) {
   const t = useText();
   const [search, setSearch] = useState("");
-  const selected = ecosystems.find((e) => e === eco) ?? data.routes[0]?.ecosystem ?? "crates_io";
+  const available = configuredEcosystems(data.routes);
+  const selected = available.find((e) => e === eco) ?? available[0];
   const routes = data.routes.filter((r) => r.ecosystem === selected);
-  const route = routes.find((r) => r.id === id) ?? routes[0];
-  const matches = ecosystems.filter((e) =>
+  const route = id ? routes.find((r) => r.id === id) : routes[0];
+  const matches = available.filter((e) =>
     [e, ...clients[e].slice(0, 2)].join(" ").toLowerCase().includes(search.toLowerCase().trim()),
   );
   function link(e: Ecosystem) {
     return "#setup/" + e;
   }
-  return (
-    <>
-      <div className="title">
-        <h1>{t("Client setup", "客户端配置")}</h1>
-        <p>
-          {t(
-            "Build and verify a local configuration. No changes are made to the proxy.",
-            "生成并验证客户端本地配置，不会修改代理服务。",
-          )}
+  if (!selected || (eco && eco !== selected)) {
+    return (
+      <>
+        <p className="notice">
+          {selected
+            ? t("This client is not configured.", "此客户端尚未配置。")
+            : t("No client routes are configured.", "此实例尚未配置客户端路由。")}
         </p>
-      </div>
-      <div className="setup">
-        <section className="chooser">
-          <h2>{t("Choose a client", "选择客户端")}</h2>
-          <div className="search">
-            <Search />
-            <input
-              type="search"
-              aria-label={t("Find client", "搜索客户端")}
-              value={search}
-              placeholder={t("Search 20 clients", "搜索 20 种客户端")}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </div>
-          <div className="list">
-            {matches.map((e) => (
-              <a key={e} href={link(e)} aria-current={e === selected ? "page" : undefined}>
-                <Mark eco={e} />
-                {clients[e][0]}
-                <small>{data.routes.filter((r) => r.ecosystem === e).length}</small>
-              </a>
-            ))}
-            {!matches.length && <p>{t("No clients found.", "未找到客户端。")}</p>}
-          </div>
-          <select
-            className="mobile"
-            aria-label={t("Client", "客户端")}
-            value={selected}
-            onChange={(e) => {
-              location.hash = "#setup/" + e.target.value;
-            }}
-          >
-            {ecosystems.map((e) => (
-              <option key={e} value={e}>
-                {clients[e][0]}
-              </option>
-            ))}
-          </select>
-        </section>
-        <section className="recipe">
-          <div className="spread">
-            <h2>{t("1. Select a route", "1. 选择路由")}</h2>
-            <strong>{clients[selected][1]}</strong>
-          </div>
-          {route ? (
-            <>
-              <select
-                aria-label={t("Route", "路由")}
-                value={route.id}
-                onChange={(e) => {
-                  location.hash = link(selected) + "/" + e.target.value;
-                }}
-              >
-                {routes.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.id} · {r.endpoint}
-                  </option>
-                ))}
-              </select>
-              <RouteInfo r={route} data={data} />
-              <Wizard
-                key={routeKey(route) + query}
-                r={route}
-                data={data}
-                query={route.id === id ? query : ""}
-              />
-            </>
+        {selected && <a href="#setup">{t("Show configured clients", "查看已配置的客户端")}</a>}
+      </>
+    );
+  }
+  return (
+    <div className="setup">
+      <section className="chooser">
+        <div className="search">
+          <Search />
+          <input
+            type="search"
+            aria-label={t("Find client", "搜索客户端")}
+            value={search}
+            placeholder={t("Search configured clients", "搜索已配置的客户端")}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
+        <div className="list">
+          {matches.map((e) => (
+            <a key={e} href={link(e)} aria-current={e === selected ? "page" : undefined}>
+              <Mark eco={e} />
+              {clients[e][0]}
+              <small>{data.routes.filter((r) => r.ecosystem === e).length}</small>
+            </a>
+          ))}
+          {!matches.length && <p>{t("No clients found.", "未找到客户端。")}</p>}
+        </div>
+        <select
+          className="mobile"
+          aria-label={t("Client", "客户端")}
+          value={selected}
+          onChange={(e) => {
+            location.hash = "#setup/" + e.target.value;
+          }}
+        >
+          {available.map((e) => (
+            <option key={e} value={e}>
+              {clients[e][0]}
+            </option>
+          ))}
+        </select>
+      </section>
+      <section className="recipe">
+        <div className="route-heading">
+          <h2>{clients[selected][1]}</h2>
+          {route && routes.length === 1 ? (
+            <code>{route.id}</code>
           ) : (
-            <p className="notice">
-              {t(
-                "No route configured. Ask your operator to enable this ecosystem, then reload.",
-                "此生态尚未配置路由，请联系运维人员启用后重新加载。",
+            <select
+              aria-label={t("Route", "路由")}
+              value={route?.id ?? ""}
+              onChange={(e) => {
+                location.hash = link(selected) + "/" + e.target.value;
+              }}
+            >
+              {!route && (
+                <option value="" disabled>
+                  {t("Select a route", "选择路由")}
+                </option>
               )}
-            </p>
+              {routes.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.id}
+                </option>
+              ))}
+            </select>
           )}
-        </section>
-      </div>
-    </>
+        </div>
+        {!route ? (
+          <p className="notice">
+            {t(
+              "This route is unavailable. Select a configured route.",
+              "此路由不可用，请选择已配置的路由。",
+            )}
+          </p>
+        ) : !validEndpoint(route) ? (
+          <p role="alert" className="error">
+            {t("Check the proxy endpoint with your administrator.", "请联系管理员检查代理地址。")}
+          </p>
+        ) : (
+          <>
+            <Code
+              address
+              title={
+                selected === "oci"
+                  ? t("Registry prefix", "镜像仓库前缀")
+                  : t("Route URL", "路由 URL")
+              }
+              code={route.endpoint}
+            />
+            <RouteInfo r={route} data={data} />
+            <Instructions
+              key={routeKey(route) + query}
+              r={route}
+              data={data}
+              query={route.id === id ? query : ""}
+            />
+          </>
+        )}
+      </section>
+    </div>
   );
 }

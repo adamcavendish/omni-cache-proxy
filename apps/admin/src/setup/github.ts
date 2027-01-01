@@ -40,6 +40,7 @@ export function github(input: string, r: Route) {
       ? r.endpoint + "url/" + u.host + "/" + path
       : undefined;
   return {
+    url,
     code: git
       ? `git clone '${url}'`
       : proxy.startsWith("web/")

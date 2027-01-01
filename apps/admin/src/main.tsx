@@ -3,18 +3,17 @@ import { createRoot } from "react-dom/client";
 import {
   Activity,
   ArrowRight,
-  BookOpen,
   Database,
   Globe2,
   LogOut,
-  Plug,
+  LogIn,
   RefreshCw,
   Terminal,
-  Eye,
 } from "lucide-react";
 import { message } from "./client";
-import { language, type Text } from "./i18n";
+import { language, timestamp, type Text } from "./i18n";
 import { Modal } from "./common";
+import { Theme } from "./Theme";
 import { useSession } from "./session";
 import { Explorer } from "./cache/Explorer";
 import { Setup } from "./setup/Setup";
@@ -39,18 +38,23 @@ function App() {
     error,
     tick,
     refresh,
-    disconnect,
-    connect,
-    closeConnection,
+    signOut,
+    signIn,
+    cancelSignIn,
     authError,
-    connecting,
+    signingIn,
   } = useSession();
-  const [modal, setModal] = useState<"connect" | "guide" | null>(null);
+  const [showLogin, setShowLogin] = useState(false);
   const [hash, setHash] = useState(location.hash);
   const [path, query = ""] = hash.slice(1).split("?");
   const [page, eco = "", id = ""] = path.split("/");
   const isSetup = page === "setup",
     isOps = page === "operations";
+  const title = isSetup
+    ? t("Client setup", "客户端配置")
+    : isOps
+      ? t("Operations", "运行管理")
+      : t("Cache explorer", "缓存浏览");
   const nav = [
     [!isSetup && !isOps, "#cache", Database, t("Cache", "缓存浏览")],
     [isSetup, "#setup", Terminal, t("Client setup", "客户端配置")],
@@ -69,8 +73,8 @@ function App() {
     return () => window.removeEventListener("hashchange", navigate);
   }, []);
   function close() {
-    closeConnection();
-    setModal(null);
+    cancelSignIn();
+    setShowLogin(false);
   }
   return (
     <language.Provider value={t}>
@@ -89,81 +93,59 @@ function App() {
             ))}
           </nav>
           <div className="row tools">
-            <button
-              className="quiet"
-              onClick={() => setModal("guide")}
-              aria-label={t("Guide", "使用指南")}
-            >
-              <BookOpen />
-              <span>{t("Guide", "使用指南")}</span>
-            </button>
             <button className="quiet" onClick={() => setLocale(locale === "en" ? "zh" : "en")}>
               <Globe2 />
               {t("中文", "EN")}
             </button>
-            {!client.preview ? (
-              <button onClick={disconnect}>
+            <Theme />
+            {client.signedIn ? (
+              <button onClick={signOut}>
                 <LogOut />
-                {t("Disconnect", "断开连接")}
+                {t("Sign out", "退出登录")}
               </button>
             ) : (
-              <button className="primary" onClick={() => setModal("connect")}>
-                <Plug />
-                {t("Connect", "连接实例")}
+              <button onClick={() => setShowLogin(true)}>
+                <LogIn />
+                {t("Sign in", "登录")}
               </button>
             )}
           </div>
         </div>
       </header>
       <main className="shell">
-        <div className="context spread">
-          {client.preview ? (
-            <div className="row">
-              <Eye />
-              <b>{t("Preview", "预览模式")}</b>
-              <span>
-                {t(
-                  "Sample data only. Connect to inspect your own cache.",
-                  "当前为示例数据，连接实例后可浏览真实缓存。",
-                )}
-              </span>
-            </div>
-          ) : (
-            <div className="row">
-              <span className={"dot " + (!summary || summary.draining ? "warn" : "")} />
-              <b>
-                {summary
-                  ? summary.draining
-                    ? t("Draining", "排空中")
-                    : t("Connected", "已连接")
-                  : t("Live", "实时模式")}
-              </b>
-              <span>{summary?.public_base_url ?? location.host}</span>
-            </div>
-          )}
-          {client.preview ? (
-            <button className="text" onClick={() => setModal("guide")}>
-              {t("Get started", "开始使用")}
-              <ArrowRight />
-            </button>
-          ) : (
-            <button className="text" disabled={busy} onClick={refresh}>
-              <RefreshCw className={busy ? "spin" : ""} />
-              {t("Reload", "重新加载")}
-            </button>
-          )}
-        </div>
         {error !== undefined && (
           <div role="alert" className="notice error">
             {message(error, t)}{" "}
-            <button onClick={() => setModal("connect")}>{t("Reconnect", "重新连接")}</button>
+            <button onClick={refresh} disabled={busy}>
+              {t("Retry", "重试")}
+            </button>
           </div>
         )}
-        {!summary && !error && (
-          <p role="status">{t("Reading the cache ledger…", "正在读取缓存账本…")}</p>
-        )}
+        {!summary && !error && <p role="status">{t("Loading…", "加载中…")}</p>}
         {summary && (
-          <div key={client.preview ? "preview" : "live"}>
+          <div key={client.signedIn ? "authenticated" : "anonymous"}>
+            <div className="title spread">
+              <h1>{title}</h1>
+              <div className="row">
+                {isOps && (
+                  <span className="sample-time">
+                    {t("Updated", "更新于")} {timestamp(summary.cache.sampled_at_secs, t)}
+                  </span>
+                )}
+                <button disabled={busy} onClick={refresh}>
+                  <RefreshCw className={busy ? "spin" : ""} />
+                  {t("Reload", "重新加载")}
+                </button>
+              </div>
+            </div>
+            {summary.draining && (
+              <p className="notice" role="alert">
+                {t(
+                  "This replica is draining and will shut down shortly.",
+                  "当前副本正在排空，即将停止服务。",
+                )}
+              </p>
+            )}
             {summary.cache.degraded && (
               <p className="notice" role="alert">
                 {t(
@@ -175,7 +157,14 @@ function App() {
             {isSetup ? (
               <Setup data={summary} eco={eco} id={id} query={query} />
             ) : isOps ? (
-              <Operations data={summary} client={client} reload={refresh} eco={eco} id={id} />
+              <Operations
+                key={eco + "/" + id}
+                data={summary}
+                client={client}
+                reload={refresh}
+                eco={eco}
+                id={id}
+              />
             ) : (
               <Explorer
                 key={eco + "/" + id}
@@ -189,19 +178,19 @@ function App() {
           </div>
         )}
       </main>
-      {modal === "connect" && (
-        <Modal title={t("Connect to this proxy", "连接当前代理")} close={close}>
+      {showLogin && (
+        <Modal title={t("Sign in", "登录")} close={close}>
           <p>
             {t(
-              "Use the read or refresh token issued by your administrator. It stays in this browser tab until you disconnect or close it.",
-              "使用管理员签发的只读或刷新令牌。令牌仅保存在此标签页中，断开连接或关闭标签页后清除。",
+              "The token stays in this tab until you sign out or close it.",
+              "令牌仅保存在此标签页中，退出登录或关闭标签页后清除。",
             )}
           </p>
           <form
             onSubmit={(e) => {
               e.preventDefault();
               const raw = new FormData(e.currentTarget).get("token");
-              if (typeof raw === "string") void connect(raw, () => setModal(null));
+              if (typeof raw === "string") void signIn(raw, () => setShowLogin(false));
             }}
           >
             <label>
@@ -220,53 +209,11 @@ function App() {
                 {message(authError, t)}
               </p>
             )}
-            <button className="primary" disabled={connecting}>
-              {connecting ? t("Connecting…", "正在连接…") : t("Connect", "连接实例")}
+            <button className="primary" disabled={signingIn}>
+              {signingIn ? t("Signing in…", "正在登录…") : t("Sign in", "登录")}
               <ArrowRight />
             </button>
           </form>
-        </Modal>
-      )}
-      {modal === "guide" && (
-        <Modal title={t("Your first cache hit", "首次命中缓存")} close={close}>
-          <ol className="guide">
-            <li>
-              <b>{t("Connect to the admin listener", "连接管理端口")}</b>
-              <p>
-                {t(
-                  "Use a read token to explore. Preview uses fictional routes and runs no commands.",
-                  "用只读令牌浏览实际数据。预览模式使用示例路由，不会执行命令。",
-                )}
-              </p>
-            </li>
-            <li>
-              <b>{t("Configure one client", "配置一个客户端")}</b>
-              <p>
-                {t(
-                  "Choose a tool and route. Edit the example, then copy the generated command or file to your build environment.",
-                  "选择工具和路由，修改示例，将生成的命令或文件复制到构建环境。",
-                )}
-              </p>
-            </li>
-            <li>
-              <b>{t("Check what was cached", "核对缓存结果")}</b>
-              <p>
-                {t(
-                  "Run the verification step with a fresh client cache. Reload Cache and search for the package. Check replica counters under Operations. Private requests are forwarded only.",
-                  "使用全新的本地缓存执行验证命令。重新加载缓存页并搜索包名，在运行管理中检查副本计数。私有请求仅转发。",
-                )}
-              </p>
-            </li>
-          </ol>
-          <div className="row">
-            {client.preview && (
-              <button onClick={() => setModal("connect")}>{t("Connect", "连接实例")}</button>
-            )}
-            <a className="button primary" href="#setup" onClick={close}>
-              {t("Set up a client", "配置客户端")}
-              <ArrowRight />
-            </a>
-          </div>
         </Modal>
       )}
     </language.Provider>

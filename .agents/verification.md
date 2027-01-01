@@ -105,7 +105,7 @@ Then run `just release-build` and [start the resulting binary](../docs/DEVELOPME
 with a test configuration. The debug build serves the API without the bundle.
 
 Open the release admin listener in a real browser. Check the affected flow
-in Preview and a live session. Compare displayed values with the [API](../docs/ADMIN_API.md),
+as an anonymous reader and in a signed-in session. Compare displayed values with the [API](../docs/ADMIN_API.md),
 exercise the relevant permission and error states, and inspect both locales
-and layouts when changing UI. Capture and review screenshots of the rendered
+and layouts in light and dark themes when changing UI. Capture and review screenshots of the rendered
 result. Report their paths alongside the API observations.

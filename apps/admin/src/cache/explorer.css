@@ -51,7 +51,7 @@
   grid-template-columns: minmax(0, 1fr) minmax(320px, 29%);
 }
 .inspector {
-  background: #fcfcff;
+  background: var(--raised);
   padding: 0;
 }
 .inspect-body {
@@ -82,7 +82,7 @@
   text-align: left;
   border: 0;
   border-radius: 0;
-  border-top: 1px solid #e9ecf3;
+  border-top: 1px solid var(--line);
   padding: 12px var(--pad);
   gap: 12px;
   font-size: 13px;
@@ -114,11 +114,11 @@
   gap: 12px;
 }
 .object svg {
-  color: #818ba0;
+  color: var(--muted);
 }
 .object[aria-pressed="true"],
 .object[aria-pressed="true"]:hover {
-  background: #efefff;
+  background: var(--soft);
 }
 .object[aria-pressed="true"] strong,
 .object[aria-pressed="true"] svg {
@@ -130,7 +130,7 @@
 .headings {
   font-size: 12px;
   font-weight: 580;
-  background: #f8f9fc;
+  background: var(--wash);
   color: var(--muted);
   padding-block: 10px;
 }
@@ -176,7 +176,7 @@
 .versions a:hover code,
 .versions a:focus-visible code {
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
 }
 .versions a {
   max-width: 100%;
@@ -194,6 +194,9 @@ footer {
   color: var(--muted);
   font-size: 13px;
 }
+footer .row {
+  margin-left: auto;
+}
 .empty {
   min-height: 280px;
   display: flex;
@@ -206,5 +209,5 @@ footer {
 .empty > svg {
   width: 36px;
   height: 36px;
-  color: #697593;
+  color: var(--muted);
 }

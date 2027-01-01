@@ -113,18 +113,20 @@ for Cargo download redirects and GitHub archive prefixes.
 
 ## Inspect the cache
 
-Open [replica B](http://127.0.0.1:9092), select **Connect** and enter the
-local Compose read token (`change-me-read-token` unless overridden).
-The initial preview uses sample data. After connecting, search for `serde`
-in **Cache** to see the index from the quickstart. The screenshot shows a
-source build after a Cargo fetch with archive caching enabled.
+Open [replica B](http://127.0.0.1:9092) and search for `serde` in **Cache**.
+Source builds open the live inventory in read-only mode. Use **Sign in**
+for refresh history or maintenance. The console follows your system theme
+and remembers a light or dark override.
 
-![Cache explorer showing the shared Cargo index and serde archive](docs/images/cache-explorer.png)
+The published 0.1.3 image still requires **Connect** and the Compose read
+token (`change-me-read-token` unless overridden) to show live data.
+
+![Read-only cache explorer showing objects from several clients](docs/images/cache-explorer.png)
 
 - **Cache** shows live objects across replicas. An index can list a version
   before anyone downloads its archive.
-- **Client setup** generates commands and configuration files for your
-  routes. You run them on the client.
+- **Client setup** shows copyable addresses, commands and configuration
+  files for the routes on this deployment. You run them on the client.
 - **Operations** shows shared storage usage alongside this replica's counters
   and refresh jobs. CI can [refresh selected resources](docs/ADMIN_API.md#refresh-before-a-ci-build)
   before a batch of builds.

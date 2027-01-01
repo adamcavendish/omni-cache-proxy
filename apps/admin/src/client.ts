@@ -1,5 +1,4 @@
 import type { Job, Page, Summary, Sweep, Route } from "./model";
-import { sample, examplePage, exampleVersions } from "./sample";
 import type { Text } from "./i18n";
 
 class HttpError extends Error {
@@ -12,8 +11,8 @@ export function message(e: unknown, t: Text) {
     switch (e.status) {
       case 401:
         return t(
-          "Token rejected. Check your admin token and reconnect.",
-          "令牌无效，请核对管理令牌并重新连接。",
+          "Token rejected. Check your admin token and sign in again.",
+          "令牌无效，请核对管理令牌并重新登录。",
         );
       case 403:
         return t("This token lacks permission for this action.", "当前令牌没有执行此操作的权限。");
@@ -41,11 +40,11 @@ export function message(e: unknown, t: Text) {
 }
 export function createClient(token: string) {
   async function request<T>(path: string, signal?: AbortSignal, body?: unknown): Promise<T> {
-    if (!token) throw new Error("Preview is read-only");
+    if (!token && body !== undefined) throw new Error("Anonymous access is read-only");
     const res = await fetch("/admin/api/" + path, {
       method: body === undefined ? "GET" : "POST",
       headers: {
-        Authorization: "Bearer " + token,
+        ...(token ? { Authorization: "Bearer " + token } : {}),
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       body: JSON.stringify(body),
@@ -59,17 +58,12 @@ export function createClient(token: string) {
     return (await res.json()) as T;
   }
   return {
-    preview: !token,
-    summary: (signal?: AbortSignal) =>
-      token ? request<Summary>("overview", signal) : Promise.resolve(sample),
+    signedIn: Boolean(token),
+    summary: (signal?: AbortSignal) => request<Summary>("overview", signal),
     inventory: (params: URLSearchParams, signal?: AbortSignal) =>
-      token
-        ? request<Page>("cache?" + params.toString(), signal)
-        : Promise.resolve(examplePage(params)),
+      request<Page>("cache?" + params.toString(), signal),
     versions: (shard: number, generation: number, signal?: AbortSignal) =>
-      token
-        ? request<string[]>(`cache/${shard}/${generation}/versions`, signal)
-        : Promise.resolve(exampleVersions(generation)),
+      request<string[]>(`cache/${shard}/${generation}/versions`, signal),
     refresh: (r: Route, resources: string[]) =>
       request<Job>("refresh?wait=true&timeout_secs=10", undefined, {
         ecosystem: r.ecosystem,

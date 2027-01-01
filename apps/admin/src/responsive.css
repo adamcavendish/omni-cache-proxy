@@ -14,9 +14,6 @@
   .tools {
     gap: 4px;
   }
-  .tools .quiet span {
-    display: none;
-  }
   .object {
     grid-template-columns: minmax(0, 1fr) 17% 15% 16% 14px;
     gap: 8px;
@@ -34,6 +31,9 @@
 @media (max-width: 959px) {
   .shell {
     width: 92%;
+  }
+  .brand {
+    justify-self: start;
   }
   .mast {
     display: grid;
@@ -58,6 +58,12 @@
     grid-row: 1;
     scroll-margin: 12px;
   }
+  .ops {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ops .shared {
+    grid-column: 1 / -1;
+  }
   .setup {
     grid-template-columns: 220px minmax(0, 1fr);
   }
@@ -80,45 +86,19 @@
     width: 24px;
     height: 24px;
   }
-  .tools .quiet svg {
+  .tools button svg {
     display: none;
-  }
-  .tools .quiet:first-child svg {
-    display: block;
   }
   .tools button {
     padding: 5px 8px;
     min-height: 35px;
     font-size: 12px;
   }
-  .tools button.primary svg,
-  .tools > button:last-child svg {
-    display: none;
-  }
   .tools {
     gap: 0;
   }
   .mast {
     gap: 4px;
-  }
-  .context {
-    align-items: start;
-    gap: 3px;
-    padding: 10px;
-    font-size: 12px;
-  }
-  .context .row {
-    display: block;
-  }
-  .context svg {
-    display: none;
-  }
-  .context b {
-    display: block;
-  }
-  .context .text {
-    font-size: 12px;
-    min-height: 26px;
   }
   nav {
     gap: 0;
@@ -132,16 +112,22 @@
     padding-top: 12px;
   }
   .title {
-    margin: 22px 0 16px;
-    align-items: start;
-    flex-wrap: wrap;
-    gap: 12px;
+    margin: 4px 0 14px;
+  }
+  .title .row {
+    display: contents;
+  }
+  .sample-time {
+    order: 1;
+    width: 100%;
   }
   h1 {
-    font-size: 1.65rem;
+    font-size: 1.5rem;
   }
-  .title .button {
+  .title button {
     min-height: 34px;
+    padding: 5px 9px;
+    font-size: 13px;
   }
   p {
     font-size: 13px;
@@ -217,9 +203,6 @@
   .ops section {
     margin-bottom: 14px;
   }
-  .steps .spread {
-    flex-wrap: wrap;
-  }
   .fact {
     font-size: 12px;
   }
@@ -231,9 +214,6 @@
   }
   .code code {
     font-size: 12px;
-  }
-  .guide {
-    padding-left: 16px;
   }
   dialog {
     padding: 20px;

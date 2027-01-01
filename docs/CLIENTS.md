@@ -1,8 +1,11 @@
 # Client setup and cache behavior
 
 For a local test, follow the [two-replica quickstart](../README.md#quickstart).
-For a deployed proxy, open **Client setup** in the connected console. Pick
-an ecosystem and route to generate commands for the configured public URL.
+Open **Client setup** on the private admin listener and select a configured
+client and route. Copy the route address or the generated command. The
+address comes from the deployment's `public_base_url`. It must be reachable
+from the client. A Kubernetes Service name usually resolves only inside
+the cluster. Forwarding the console port does not forward client traffic.
 Supply client certificates or upstream credentials separately. Keep admin
 tokens out of package manager configuration.
 
@@ -67,6 +70,10 @@ python3 -m pip download --no-cache-dir --no-deps \
   --index-url https://cache.internal.example.com/pypi/default/simple/ idna==3.10
 npm ci --registry=https://cache.internal.example.com/npm/default/
 ```
+
+Use HTTPS for remote pip indexes. By default, pip ignores plain HTTP
+indexes on Kubernetes Service names even when the client can reach them.
+Loopback addresses work for local testing.
 
 pip can use an HTML-only Simple index even when it prefers JSON. A client
 that accepts only JSON gets HTTP 406 from that route. On upgrade, the proxy

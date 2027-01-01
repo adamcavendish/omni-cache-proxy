@@ -6,6 +6,7 @@ const packageClients = new Set(["crates_io", "pypi", "npm", "nuget", "pub"]);
 
 export function setupLink(route: Route, pkg: string, version: string) {
   const path = "#setup/" + route.ecosystem + "/" + route.id;
+  if (route.ecosystem === "git" && pkg) return path + "?" + new URLSearchParams({ repo: pkg });
   return pkg && version && packageClients.has(route.ecosystem)
     ? path + "?" + new URLSearchParams({ pkg, version })
     : path;
@@ -15,8 +16,8 @@ export function setupLink(route: Route, pkg: string, version: string) {
 // validation as typed values before rendering any command.
 export function packageRecipe(route: Route, params: URLSearchParams, t: Text): Recipe | undefined {
   const pip = route.ecosystem === "pypi";
-  const pkg = params.get("pkg") ?? (pip ? "six" : null);
-  const version = params.get("version") ?? (pip ? "1.17.0" : null);
+  const pkg = params.get("pkg") ?? (pip ? "" : null);
+  const version = params.get("version") ?? (pip ? "" : null);
   if (!packageClients.has(route.ecosystem) || pkg === null || version === null) return;
   const url = route.endpoint;
   const fields = [
@@ -24,12 +25,14 @@ export function packageRecipe(route: Route, params: URLSearchParams, t: Text): R
       key: "pkg",
       label: t("Package", "包名"),
       initial: pkg,
+      placeholder: pip ? "six" : undefined,
       valid: route.ecosystem === "npm" ? /^(?:@[\w.-]+\/)?[a-z0-9][\w.-]*$/i : undefined,
     },
     {
       key: "version",
       label: t("Version", "版本"),
       initial: version,
+      placeholder: pip ? "1.17.0" : undefined,
       valid: /^[a-zA-Z0-9][\w.+!-]*$/,
     },
   ];

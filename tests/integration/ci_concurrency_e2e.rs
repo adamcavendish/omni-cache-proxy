@@ -609,6 +609,50 @@ async fn run_ci_concurrency_scenario(store: Arc<dyn ObjectStore>) {
     let hits_after_first_refresh = origin.cargo_index_hits.load(Ordering::SeqCst);
     assert_eq!(hits_after_first_refresh, hits_before_refresh + 1);
 
+    // Anonymous readers see the refreshed index, never the operator's job record.
+    let api = format!("http://{}/admin/api", replica_a.admin_addr);
+    let guest = client
+        .get(&format!("{api}/overview"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    let overview: serde_json::Value =
+        serde_json::from_slice(&guest.bytes().await.unwrap()).unwrap();
+    assert_eq!(overview["jobs"], serde_json::json!([]));
+    let job = client
+        .get(&format!("{api}/refresh/{}", job1.refresh_id))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(job.status(), StatusCode::UNAUTHORIZED);
+    let inventory = client
+        .get(&format!("{api}/cache?ecosystem=crates_io&q=serde"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    let page: serde_json::Value =
+        serde_json::from_slice(&inventory.bytes().await.unwrap()).unwrap();
+    let index = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["versions_available"] == true)
+        .unwrap();
+    let versions = client
+        .get(&format!(
+            "{api}/cache/{}/{}/versions",
+            index["shard"], index["generation"]
+        ))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    let versions: Vec<String> = serde_json::from_slice(&versions.bytes().await.unwrap()).unwrap();
+    assert_eq!(versions, ["1.0.202"]);
+
     // Duplicate Idempotency-Key MUST return the exact same refresh_id with 0 extra origin calls!
     let ref_dup = client
         .post(&format!(

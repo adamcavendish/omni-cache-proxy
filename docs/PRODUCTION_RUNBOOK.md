@@ -51,8 +51,8 @@ When `listeners.data_plane.auth_mode = "mtls"`:
 
 ### 2.4 Console access and troubleshooting
 
-- Start with **Connect** using a read token on the private admin listener. The unauthenticated preview contains examples only. No token is needed to view that sample. Keep admin tokens out of client configuration and telemetry.
-- All authenticated users can inspect public package names, route policies and recent job results across the deployment. Issue tokens only to trusted readers. A route scope limits refresh writes. Use a separate `gc:*` token for collection.
+- Before upgrading from 0.1.3, restrict access to the private admin listener. Anyone who can reach it can read live cache labels, versions, route endpoints and policies, storage and metrics, even when no tokens are configured. Enforce any additional reader restrictions at the network or access gateway.
+- Use **Sign in** to view refresh history, including resource names and failures, or perform maintenance. Any valid token can read this replica's recent job results. A route scope limits refresh writes. Use a separate `gc:*` token for collection. Keep admin tokens out of client configuration and telemetry.
 - Inspect **Cache** for live entries. For partial results, compare `unreadable_shards` with the shared storage display and check S3 health before concluding that an object is absent. Search matches recorded labels. Historical hash-only entries cannot be backfilled. Label storage increases the serialized ledger size per entry, so account for this when sizing busy shards.
 - Place the UI and API on the same origin. During upgrades, target one replica for a console session and for each CI job. The API, refresh records and request counters are replica-local. Do not replay a timed-out request against another replica expecting deduplication.
 - See the [console API and migration notes](ADMIN_API.md#pre-release-api-changes) before replacing the pre-release build. Check upstream URLs for embedded credentials, queries or fragments, which configuration validation rejects.
